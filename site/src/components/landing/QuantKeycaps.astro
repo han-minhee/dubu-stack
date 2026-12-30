@@ -20,24 +20,15 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dy
 <section class="dk-section dk-band" id="quantization" aria-labelledby="quant-heading">
   <div class="dk-wrap">
     <div class="dk-mod-head">
-      <div>
-        <div class="dk-mod-id">MOD-04 // QUANTIZATION</div>
-        <h2 id="quant-heading" class="dk-heading">Row-Quad for UMA.</h2>
-      </div>
+      <h2 id="quant-heading" class="dk-heading">Row-Quad for UMA.</h2>
       <div class="dk-head-links">
-        <span class="dk-mono-tag">8× FINER VS E8M0</span>
-        <a class="dk-inline-link" href={withBase('/docs/quantization/')}>QUANTIZATION →</a>
-        <a class="dk-inline-link" href={withBase('/docs/formats/')}>FORMATS →</a>
+        <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization →</a>
+        <a class="dk-inline-link" href={withBase('/docs/formats/')}>Formats →</a>
       </div>
     </div>
 
     <div class="dk-quant-grid" data-quant-keycaps>
-      <!-- OP-1 / Pocket Operator mechanical keypad -->
       <div class="dk-keypad-chassis">
-        <div class="dk-keypad-head">
-          <span>FORMAT KEYPAD</span>
-          <span>9 KEYS</span>
-        </div>
         <div class="dk-keycap-grid" role="group" aria-label="Row-Quad format">
           {formats.map((f) => (
             <button
@@ -54,17 +45,10 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dy
         </div>
       </div>
 
-      <!-- Recessed OLED specimen monitor -->
       <div class="dk-oled-panel dk-specimen" aria-live="polite" data-custom-copy>
         <div class="dk-spec-head">
-          <div>
-            <span class="dk-spec-kicker">BIT-PLANE MONITOR</span>
-            <h3 data-q-title>{defF.id} <span>{defF.bpw} bpw</span></h3>
-          </div>
-          <div class="dk-spec-est">
-            <span>~35B EST</span>
-            <strong data-q-est>{defF.est35b}</strong>
-          </div>
+          <h3 data-q-title>{defF.id} <span>{defF.bpw} bpw</span></h3>
+          <strong class="dk-spec-est" data-q-est>~35B · {defF.est35b}</strong>
         </div>
 
         <div class="dk-plane-strip" role="img" aria-label="Bit-plane layout">
@@ -80,26 +64,24 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dy
         </div>
 
         <dl class="dk-spec-cells">
-          <div><dt>PLANES</dt><dd data-q-planes>{defF.planes}</dd></div>
-          <div><dt>ALIGN</dt><dd data-q-align>{defF.align}</dd></div>
-          <div><dt>ROTATE</dt><dd>FWHT-32</dd></div>
-          <div><dt>ROLE</dt><dd data-q-role>{defF.role}</dd></div>
+          <div><dt>Planes</dt><dd data-q-planes>{defF.planes}</dd></div>
+          <div><dt>Align</dt><dd data-q-align>{defF.align}</dd></div>
+          <div><dt>Rotate</dt><dd>FWHT-32</dd></div>
+          <div><dt>Role</dt><dd data-q-role>{defF.role}</dd></div>
         </dl>
 
         <div class="dk-cmd-well">
           <pre data-no-auto-copy><code data-q-cmd>{defCmd}</code></pre>
           <button type="button" class="dk-cmd-copy" data-q-copy aria-label="Copy quantize command">
-            <span data-copy-label>COPY</span>
+            <span data-copy-label>Copy</span>
           </button>
         </div>
       </div>
     </div>
 
-    <!-- 3-row KV RAM OLED meter -->
     <div class="dk-oled-panel dk-kv-strip" aria-label="KV cache RAM per 128-dim attention head">
       <div class="dk-kv-head">
-        <span>KV CACHE RAM // 128-DIM HEAD</span>
-        <span>LOWER IS SMALLER</span>
+        <span>KV cache / 128-dim head</span>
       </div>
       <div class="dk-kv-rows">
         <div class="dk-kv-item">
@@ -153,7 +135,7 @@ const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dy
           var el = root.querySelector(sel);
           if (el) el.textContent = val;
         };
-        set('[data-q-est]', f.est35b);
+        set('[data-q-est]', '~35B · ' + f.est35b);
         set('[data-q-planes]', f.planes);
         set('[data-q-align]', f.align);
         set('[data-q-role]', f.role);

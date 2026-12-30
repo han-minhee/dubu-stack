@@ -2,122 +2,80 @@
 const tiers = [
   {
     id: 'uma',
-    code: '01',
-    label: 'INTERFACE',
-    metric: 'CLI · OPENAI API · RUST CRATE',
-    detail: 'SINGLE BINARY',
-    bars: [95, 88, 72, 92, 84, 96, 68, 90],
+    label: 'Interface',
+    metric: 'CLI · OpenAI API · Rust crate',
   },
   {
     id: 'kv',
-    code: '02',
-    label: 'ENGINE',
-    metric: 'CUBECL · ROW-QUAD · HETERO SPLIT',
-    detail: 'ZERO PYTHON',
-    bars: [86, 98, 94, 78, 96, 88, 92, 80],
+    label: 'Engine',
+    metric: 'CubeCL kernels · Row-Quad · Hetero split',
   },
   {
     id: 'nvme',
-    code: '03',
-    label: 'HARDWARE',
-    metric: 'GPU · 4/4 NPUS · CPU · NVME · RDMA',
-    detail: 'N-TIER READY',
-    bars: [100, 92, 84, 96, 88, 100, 76, 94],
+    label: 'Hardware',
+    metric: 'GPU · 4/4 NPUs · CPU · NVMe · Cluster',
   },
 ];
 ---
 
 <div class="dk-unit" data-tofu-cube>
-  <!-- Machined corner screw markers -->
-  <span class="dk-screw dk-screw--tl" aria-hidden="true"></span>
-  <span class="dk-screw dk-screw--tr" aria-hidden="true"></span>
-  <span class="dk-screw dk-screw--bl" aria-hidden="true"></span>
-  <span class="dk-screw dk-screw--br" aria-hidden="true"></span>
-
-  <div class="dk-unit-stamp">
-    <span>UNIT: DUBU-01</span>
-    <span class="dk-stamp-dot" aria-hidden="true"></span>
-    <span>PURE RUST // ABI V1</span>
-  </div>
-
-  <!-- Perforated transparent schematic viewport -->
   <div class="dk-unit-viewport">
-    <span class="dk-reg dk-reg--tl" aria-hidden="true">+</span>
-    <span class="dk-reg dk-reg--tr" aria-hidden="true">+</span>
-    <span class="dk-reg dk-reg--bl" aria-hidden="true">+</span>
-    <span class="dk-reg dk-reg--br" aria-hidden="true">+</span>
-
     <svg
       class="dk-cube-svg"
-      viewBox="0 0 360 308"
+      viewBox="0 0 360 300"
       role="img"
-      aria-label="Three-layer DUBU-01 architecture schematic: Interface, Engine, and Hardware"
+      aria-label="Three-layer dubu-stack architecture: Interface, Engine, and Hardware"
     >
-      <!-- Subtle CAD reference axis & trace lines -->
-      <line class="dk-cad-axis" x1="180" y1="16" x2="180" y2="294" />
-      <line class="dk-cad-axis" x1="28" y1="158" x2="332" y2="158" />
-      <path class="dk-cad-trace" d="M28 112 H66 M294 112 H332 M28 164 H66 M294 164 H332 M28 214 H66 M294 214 H332" />
-      <circle class="dk-cad-node" cx="28" cy="112" r="2.2" />
-      <circle class="dk-cad-node" cx="332" cy="112" r="2.2" />
-      <circle class="dk-cad-node" cx="28" cy="164" r="2.2" />
-      <circle class="dk-cad-node" cx="332" cy="164" r="2.2" />
-      <circle class="dk-cad-node" cx="28" cy="214" r="2.2" />
-      <circle class="dk-cad-node" cx="332" cy="214" r="2.2" />
-
-      <!-- Bottom layer: Hardware -->
       <g
-        class="dk-slab dk-slab--nvme"
+        class="dk-slab"
         data-cube-slab="nvme"
         tabindex="0"
         role="button"
-        aria-label="Hardware layer: GPU, 4/4 NPUs, CPU, NVMe, and Multi-node Cluster"
+        aria-label="Hardware layer: GPU, 4/4 NPUs, CPU, NVMe, and Cluster"
         aria-pressed="false"
       >
-        <path class="dk-face-left" d="M76 190 L180 242 L180 272 L76 220 Z" />
-        <path class="dk-face-right" d="M180 242 L284 190 L284 220 L180 272 Z" />
-        <path class="dk-face-top" d="M76 190 L180 138 L284 190 L180 242 Z" />
-        <path class="dk-slab-edge" d="M76 190 L180 138 L284 190 L284 220 L180 272 L76 220 Z" />
-        <path class="dk-glyph-line" d="M84 190 L180 142 L276 190 L180 238 Z" />
-        <text class="dk-slab-label" x="92" y="218">03 HARDWARE</text>
+        <path class="dk-face-left" d="M76 186 L180 238 L180 268 L76 216 Z" />
+        <path class="dk-face-right" d="M180 238 L284 186 L284 216 L180 268 Z" />
+        <path class="dk-face-top" d="M76 186 L180 134 L284 186 L180 238 Z" />
+        <path class="dk-slab-edge" d="M76 186 L180 134 L284 186 L284 216 L180 268 L76 216 Z" />
+        <path class="dk-glyph-line" d="M84 186 L180 138 L276 186 L180 234 Z" />
+        <text class="dk-slab-label" x="96" y="214">Hardware</text>
       </g>
 
-      <!-- Middle layer: Engine -->
       <g
-        class="dk-slab dk-slab--kv"
+        class="dk-slab"
         data-cube-slab="kv"
         tabindex="0"
         role="button"
-        aria-label="Engine layer: pure-Rust CubeCL kernels and Row-Quad quantization"
+        aria-label="Engine layer: CubeCL kernels, Row-Quad, and hetero split"
         aria-pressed="false"
       >
-        <path class="dk-face-left" d="M76 140 L180 192 L180 222 L76 170 Z" />
-        <path class="dk-face-right" d="M180 192 L284 140 L284 170 L180 222 Z" />
-        <path class="dk-face-top" d="M76 140 L180 88 L284 140 L180 192 Z" />
-        <path class="dk-slab-edge" d="M76 140 L180 88 L284 140 L284 170 L180 222 L76 170 Z" />
-        <path class="dk-glyph-line" d="M84 140 L180 92 L276 140 L180 188 Z" />
-        <text class="dk-slab-label" x="92" y="168">02 ENGINE</text>
+        <path class="dk-face-left" d="M76 136 L180 188 L180 218 L76 166 Z" />
+        <path class="dk-face-right" d="M180 188 L284 136 L284 166 L180 218 Z" />
+        <path class="dk-face-top" d="M76 136 L180 84 L284 136 L180 188 Z" />
+        <path class="dk-slab-edge" d="M76 136 L180 84 L284 136 L284 166 L180 218 L76 166 Z" />
+        <path class="dk-glyph-line" d="M84 136 L180 88 L276 136 L180 184 Z" />
+        <text class="dk-slab-label" x="96" y="164">Engine</text>
       </g>
 
-      <!-- Top layer: Interface -->
       <g
-        class="dk-slab dk-slab--uma is-active"
+        class="dk-slab is-active"
         data-cube-slab="uma"
         tabindex="0"
         role="button"
         aria-label="Interface layer: CLI, OpenAI API, and Rust crate"
         aria-pressed="true"
       >
-        <path class="dk-face-left" d="M76 88 L180 140 L180 170 L76 118 Z" />
-        <path class="dk-face-right" d="M180 140 L284 88 L284 118 L180 170 Z" />
-        <path class="dk-face-top" d="M76 88 L180 36 L284 88 L180 140 Z" />
-        <path class="dk-slab-edge" d="M76 88 L180 36 L284 88 L284 118 L180 170 L76 118 Z" />
-        <path class="dk-glyph-line" d="M84 88 L180 40 L276 88 L180 136 Z" />
-        <text class="dk-slab-label" x="92" y="116">01 INTERFACE</text>
+        <path class="dk-face-left" d="M76 84 L180 136 L180 166 L76 114 Z" />
+        <path class="dk-face-right" d="M180 136 L284 84 L284 114 L180 166 Z" />
+        <path class="dk-face-top" d="M76 84 L180 32 L284 84 L180 136 Z" />
+        <path class="dk-slab-edge" d="M76 84 L180 32 L284 84 L284 114 L180 166 L76 114 Z" />
+        <path class="dk-glyph-line" d="M84 84 L180 36 L276 84 L180 132 Z" />
+        <text class="dk-slab-label" x="96" y="112">Interface</text>
       </g>
     </svg>
   </div>
 
-  <!-- Mechanical layer selector keys -->
   <div class="dk-unit-keys" role="group" aria-label="Stack layer">
     {tiers.map((t, i) => (
       <button
@@ -127,23 +85,13 @@ const tiers = [
         aria-pressed={i === 0 ? 'true' : 'false'}
       >
         <span class="dk-led" aria-hidden="true"></span>
-        <span class="dk-mk-code">{t.code}</span>
-        <span class="dk-mk-label">{t.label}</span>
+        <span>{t.label}</span>
       </button>
     ))}
   </div>
 
-  <!-- Recessed dark OLED telemetry bay -->
   <div class="dk-oled-bay" aria-live="polite">
-    <div class="dk-oled-head">
-      <strong data-cube-metric>{tiers[0].metric}</strong>
-      <span data-cube-detail>{tiers[0].detail}</span>
-    </div>
-    <div class="dk-oled-bars" aria-hidden="true" data-cube-bars>
-      {tiers[0].bars.map((v) => (
-        <span class="dk-oled-col"><i style={`block-size: ${v}%`}></i></span>
-      ))}
-    </div>
+    <strong data-cube-metric>{tiers[0].metric}</strong>
   </div>
 
   <script is:inline define:vars={{ tiers }}>
@@ -157,8 +105,6 @@ const tiers = [
       var slabs = Array.from(root.querySelectorAll('[data-cube-slab]'));
       var pills = Array.from(root.querySelectorAll('[data-cube-pick]'));
       var metricEl = root.querySelector('[data-cube-metric]');
-      var detailEl = root.querySelector('[data-cube-detail]');
-      var barEls = Array.from(root.querySelectorAll('[data-cube-bars] i'));
 
       function select(id) {
         var t = byId[id];
@@ -172,10 +118,6 @@ const tiers = [
           p.setAttribute('aria-pressed', p.getAttribute('data-cube-pick') === id ? 'true' : 'false');
         });
         if (metricEl) metricEl.textContent = t.metric;
-        if (detailEl) detailEl.textContent = t.detail;
-        barEls.forEach(function (b, idx) {
-          b.style.blockSize = (t.bars[idx] || 60) + '%';
-        });
       }
 
       slabs.forEach(function (s) {
