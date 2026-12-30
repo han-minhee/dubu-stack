@@ -1,16 +1,16 @@
 # Quantization
 
-dubu-stack runs GGUF directly and adds `.dubu` Row-Quad formats (`DQ2`–`DQ8`) plus rotated KV cache for unified memory.
+dubu-stack runs GGUF directly and adds `.dubu` Row-Quad formats (`DQ2`–`DQ8`) and rotated KV cache for unified memory.
 
 ## Why .dubu
 
-- **GPU-aligned reads:** CPU-oriented GGML layouts cause unpacking overhead and LUT stalls on GPUs.
-- **Finer scales:** OCP `E8M0` restricts scales to powers of two (2× jumps per step).
-- **Mixed precision:** Uniform bit-widths waste RAM on cold MoE experts and under-protect sensitive layers.
+- **GPU-aligned layouts:** Avoids GGML unpacking overhead and lookup-table stalls on GPUs.
+- **Finer scales:** `UE5M3` gives 8× finer resolution than power-of-two `E8M0` at the same 1 byte per 32 weights.
+- **Mixed precision:** Keeps sensitive layers accurate and packs cold MoE experts down to 2 bits.
 
 ## Pareto comparisons vs GGUF
 
-Measured on AMD Strix Halo (`gfx1151`, ROCm HIP, `q8` KV) against `llama.cpp b13559` GGUF baselines.
+Measured on AMD Strix Halo (`gfx1151`, ROCm HIP, `q8` KV) vs `llama.cpp b13559`.
 
 ### Gemma 4 31B (`lm-eval` 4-task suite, `n=117`)
 
@@ -29,13 +29,13 @@ Measured on AMD Strix Halo (`gfx1151`, ROCm HIP, `q8` KV) against `llama.cpp b13
 | **Muse Glimmer 1.5 30B `.dubu 20gb` (`dynamic-hq`)** | **17.90 GiB (`−26.8%` / `−6.54 GiB`)** | **2.8839 (`−0.0031`)** | — | — | **324.2** | **10.85** |
 | Muse Glimmer 1.5 30B `UD-Q6_K_XL` GGUF | 24.44 GiB | 2.8870 | — | — | — | — |
 
-- Small-`n` caveat: on `lm-eval` (`n=117`, `temp=0.0`, `seed=42`, `q8` KV), 1 question shifts a task score by `3.3–3.7 pt`.
-- Gemma 4 31B `Q8_0` reference PPL is `25.02` (`ctx=4096`, `q8` KV). On `dynamic-hq` I6, Top-1 flip improves further to `9.38%`; the separate `v3` prefill kernel reaches `277.4 tok/s` `pp512` (`1.31×` vs `llama.cpp`) and `10.55 tok/s` `tg64`.
-- Matched `UD-Q6_K_XL` `pp512`/`tg64` throughput for Muse Glimmer 1.5 30B was not benchmarked on `llama.cpp`.
+- On `lm-eval` (`n=117`, `temp=0.0`, `seed=42`), 1 item shifts a task score by `3.3–3.7 pt`.
+- Gemma 4 31B `Q8_0` ref PPL is `25.02`. `dynamic-hq` I6 reaches `9.38%` Top-1 flip; the `v3` prefill kernel hits `277.4 tok/s` `pp512` (`1.31×` vs `llama.cpp`) and `10.55 tok/s` `tg64`.
+- Muse Glimmer 1.5 30B `UD-Q6_K_XL` throughput was not measured on `llama.cpp`.
 
 ## Formats
 
-Each block packs 4 rows × 32 weights (4 × 64 for `DQ2_64`) into 128-bit `vec4<u32>` slices (`64 B` resident, `4096 B` SSD-aligned).
+Blocks pack 4 rows × 32 weights (4 × 64 for `DQ2_64`) into 128-bit slices (`64 B` resident, `4096 B` SSD-aligned).
 
 | Format | bpw | Progressive | Role |
 | --- | ---: | --- | --- |
@@ -51,9 +51,9 @@ Each block packs 4 rows × 32 weights (4 × 64 for `DQ2_64`) into 128-bit `vec4<
 
 ## Primitives
 
-- **`UE5M3` scales:** 1 byte per 32 weights (same as `E8M0`), 8× finer resolution over `[2^-16, 30720.0]`, branchless `f32` decode.
-- **Block-32 `FWHT-32`:** Orthogonal Hadamard rotation spreads outliers in GPU registers (`plane_shuffle_xor`), using zero shared memory or barriers.
-- **Progressive planes:** Offset-binary mid-riser coding keeps prefix planes contiguous (`DQ4` 2b+2b, `DQ4R` decoupled draft/verify, `DQ5` 4b+1b, `DQ6` 4b/5b/6b).
+- **`UE5M3` scales:** 1 byte per 32 weights, `[2^-16, 30720.0]` range, branchless `f32` decode.
+- **Block-32 `FWHT-32`:** Register-only Hadamard rotation spreads outliers without shared memory or barriers.
+- **Progressive planes:** Prefix planes stay contiguous (`DQ4` 2b+2b, `DQ4R` draft/verify, `DQ5` 4b+1b, `DQ6` 4b/5b/6b).
 
 ## Budget planner & Dynamic HQ (`--recipe dynamic-hq`)
 
@@ -65,29 +65,25 @@ dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq \
   [--calibration-corpus code=./code.txt] [--lora adapter.gguf]
 ```
 
-- **Targets:** `20gb`–`480gb` size tiers (or host RAM) and workloads `reasoning`, `code`, `json-tools`, `general`, `knowledge`.
-- **Dynamic HQ (`--recipe dynamic-hq`):** Uses Riemannian Constrained Optimization (`RCO`) with tail-aware KLD (`kld_mean + 0.25*kld_p99 + 0.10*kld_max`), auto-enables empirical distortion & kurtosis/peak-to-RMS (`>= 18.0`) super-weight detection, applies GSQ to sub-4-bit (`DQ2`/`DQ3`/`DQ3X`) and fast BlockLDLQ/E2E-QP to `DQ4`/`DQ5`/`DQ6`, and supports native `--auto-calibrate`.
-- **Protection:** Locks norms/biases/routers/SSM in `F32`, `TokenEmbedding` in `Q8_0`, promotes `attn_v`/`attn_output`/`attn_gate`/`ssm_out`/`linear_attn.out_proj`/`ple_key`/`ple_value`/`hc_*_up`/`hc_*_down` to `AttnValueOrOutput` (floor `>= DQ4`, never `DQ3`), and protects `lm_head`, indexers, shared experts, dense leads, and super-weight `ffn_down` (`SuperWeightDownProj`).
-- **Calibration:** Dense `UE5M3` scale search, `--imatrix` diagonal-Hessian coordinate descent, `--block-ldlq`, `--e2e-qp`, `--gsq` (annealed Gumbel-Softmax joint code/scale refinement), `--empirical` sampled-row distortion & super-weight profiling, `--hessians` binary Hessian archive (`DUBUHES1`), `--sensitivity` KLD/Max-KLD JSON overrides, `--auto-calibrate`, and `--lora` fold-in during quantization.
-- **Tiered MoE:** Keeps hot experts pinned in UMA, mid experts in UMA cache, and cold tail experts in `DQ2`/`DQ2_64` on NVMe SSD (`ssd.offload=auto` by default at serve time).
+- **Targets:** `20gb`–`480gb` tiers for `reasoning`, `code`, `json-tools`, `general`, or `knowledge`.
+- **Dynamic HQ:** Optimizes tail-aware KLD (`mean + 0.25×p99 + 0.10×max`), detects super-weights (`peak/RMS >= 18.0`), runs GSQ on sub-4-bit and BlockLDLQ/E2E-QP on `DQ4`–`DQ6`, and supports `--auto-calibrate`.
+- **Protection:** Keeps norms/biases/routers/SSM in `F32` and embeddings in `Q8_0`; floors attention/output/SSM/PLE/HC projections at `DQ4+`; protects `lm_head`, shared experts, dense leads, and super-weight `ffn_down`.
+- **Calibration flags:** `--imatrix`, `--block-ldlq`, `--e2e-qp`, `--gsq`, `--empirical`, `--hessians` (`DUBUHES1`), `--sensitivity`, `--auto-calibrate`, and `--lora`.
+- **Tiered MoE:** Hot experts stay in UMA; cold tails stream from NVMe SSD (`ssd.offload=auto`).
 
 ## Rotated KV
 
-Byte size per 128-dim attention head (shorter = less RAM for long context):
-
 | KV format | Bytes / 128-dim head | RAM vs `f16` |
 | --- | ---: | --- |
-| `f16` | 256 B | 1.0× (baseline) |
+| `f16` | 256 B | 1.0× |
 | `q8` (default) | 136 B | **1.88× smaller** |
 | `q4` (rotated) | 68 B | **3.76× smaller** |
 
-- **`q4` rotated** applies `FWHT-32` Hadamard rotation before 4-bit packing to spread outliers and preserve long-context accuracy.
-- **`k4v3` / `k4v2`:** 4-bit rotated keys paired with 3-bit or 2-bit Gaussian Lloyd-Max values.
-- **Safeguards:** Auto `q8` promotion on MLA layers and automatic `q8 -> q4` step-down under memory pressure.
+`q4` applies `FWHT-32` before packing to preserve long-context quality. `k4v3` and `k4v2` pair 4-bit rotated keys with 3-bit or 2-bit values. MLA layers promote to `q8`; memory pressure steps `q8 -> q4` automatically.
 
 ## Benchmarks
 
 - `dubu bench compare --preset prod-4bit` — PPL drift, KLD P95/P99, and structured-output checks.
-- `dubu bench frontier --include-kv` — Pareto ranking against total resident memory.
+- `dubu bench frontier --include-kv` — Pareto ranking by resident memory.
 
 [Why dubu-stack](why-dubu.md) · [Formats](formats.md) · [Serve models](serving.md) · [Engine spec](engine/quantization.md)

@@ -60,11 +60,6 @@ export const DOCS_NAV: DocNavSection[] = [
         label: 'Media and audio',
         summary: 'ComfyUI image, video, TTS, and STT orchestration in pure Rust.',
       },
-      {
-        slug: 'media/magi2',
-        label: 'MAGI-2 audio-video',
-        summary: 'Native MAGI-2 DiT, TurboVAED, EAR_VAE-44k, and W8A8/FP8 media pipelines.',
-      },
     ],
   },
   {
