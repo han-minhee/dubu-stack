@@ -1,7 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import InstallBar from './InstallBar.astro';
-import TofuCubeHero from './landing/TofuCubeHero.astro';
 import BenchCompare from './landing/BenchCompare.astro';
 import LiveCodeDeck from './landing/LiveCodeDeck.astro';
 import QuantKeycaps from './landing/QuantKeycaps.astro';
@@ -80,7 +79,6 @@ const hardwareRows = [
   <header class="dk-topbar" id="top">
     <div class="dk-wrap dk-topbar-inner">
       <a class="dk-brand" href={withBase('/')} rel="home">
-        <img src={withBase('/dubu-icon.svg')} alt="" width="20" height="20" />
         <span>{SITE_META.name}</span>
       </a>
 
@@ -124,47 +122,60 @@ const hardwareRows = [
   </header>
 
   <section class="dk-hero" id="install" aria-labelledby="hero-title">
-    <div class="dk-wrap dk-hero-grid">
-      <div class="dk-hero-copy">
-        <h1 id="hero-title" class="dk-hero-title">
-          One stack for<br />
-          all inference.
-        </h1>
+    <div class="dk-wrap">
+      <div class="dk-hero-inner">
+        <div class="dk-hero-head">
+          <h1 id="hero-title" class="dk-hero-title">
+            One stack for<br />
+            all inference.
+          </h1>
+          <div class="dk-hero-logo-wrap" aria-hidden="true">
+            <img
+              class="dk-hero-logo"
+              src={withBase('/dubu-icon.svg')}
+              alt=""
+              width="128"
+              height="128"
+              decoding="async"
+            />
+            <span class="dk-hero-logo-shadow"></span>
+          </div>
+        </div>
 
         <div class="dk-hero-install">
           <InstallBar />
         </div>
 
-        <ol class="dk-points" data-hero-points>
-          <li data-tier="kv" tabindex="0">
+        <ol class="dk-points">
+          <li>
             <span class="dk-point-idx" aria-hidden="true">01</span>
             <div class="dk-point-body">
               <strong class="dk-point-main">Up to 3.07× faster TTFT than llama.cpp</strong>
               <span class="dk-point-sub">Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
             </div>
           </li>
-          <li data-tier="nvme" tabindex="0">
+          <li>
             <span class="dk-point-idx" aria-hidden="true">02</span>
             <div class="dk-point-body">
               <strong class="dk-point-main">One engine across N-tier hardware</strong>
               <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
             </div>
           </li>
-          <li data-tier="uma" tabindex="0">
+          <li>
             <span class="dk-point-idx" aria-hidden="true">03</span>
             <div class="dk-point-body">
               <strong class="dk-point-main">B=64 serving built in</strong>
               <span class="dk-point-sub">Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
             </div>
           </li>
-          <li data-tier="kv" tabindex="0">
+          <li>
             <span class="dk-point-idx" aria-hidden="true">04</span>
             <div class="dk-point-body">
               <strong class="dk-point-main">Pure Rust, CubeCL kernels</strong>
               <span class="dk-point-sub">One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
             </div>
           </li>
-          <li data-tier="nvme" tabindex="0">
+          <li>
             <span class="dk-point-idx" aria-hidden="true">05</span>
             <div class="dk-point-body">
               <strong class="dk-point-main">USB4-RDMA and Ethernet clusters</strong>
@@ -177,10 +188,6 @@ const hardwareRows = [
           <a class="dk-inline-link" href={withBase('/docs/')}>Read docs</a>
           <a class="dk-inline-link" href="#benchmarks">View benchmarks</a>
         </div>
-      </div>
-
-      <div class="dk-hero-visual">
-        <TofuCubeHero />
       </div>
     </div>
   </section>
@@ -341,35 +348,6 @@ const hardwareRows = [
           var sec = document.getElementById(id);
           if (sec) spyIo.observe(sec);
         });
-      }
-
-      // Cross-link hero points 01-05 with TofuCubeHero tiers
-      var pointsList = document.querySelector('[data-hero-points]');
-      if (pointsList) {
-        var pointItems = Array.from(pointsList.querySelectorAll('[data-tier]'));
-        function highlightPoints(tier) {
-          pointItems.forEach(function (li) {
-            li.classList.toggle('is-tier-active', li.getAttribute('data-tier') === tier);
-          });
-        }
-        pointItems.forEach(function (li) {
-          var tier = li.getAttribute('data-tier');
-          var send = function () {
-            highlightPoints(tier);
-            window.dispatchEvent(new CustomEvent('dubu:select-tier', { detail: { tier: tier } }));
-          };
-          li.addEventListener('pointerenter', function (e) {
-            if (e.pointerType === 'mouse') send();
-          });
-          li.addEventListener('focus', send);
-          li.addEventListener('click', send);
-        });
-        window.addEventListener('dubu:tier-changed', function (e) {
-          var detail = e && e.detail;
-          if (!detail || !detail.tier) return;
-          highlightPoints(detail.tier);
-        });
-        highlightPoints('uma');
       }
 
       // Interactive hardware ledger rows + install/code jump actions
