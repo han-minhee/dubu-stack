@@ -1,184 +1,92 @@
 ---
-import { withBase } from '../../lib/paths';
-
 const formats = [
-  { id: 'DQ2_64', bpw: '2.125', planes: '1 plane', align: '4096 B · 4×64', est35b: '~9.3 GB', tier: '20gb', scalePct: 8, basePct: 92, refinePct: 0, baseLbl: '2.125 b', refineLbl: '', role: 'NVMe cold MoE' },
-  { id: 'DQ2', bpw: '2.250', planes: '2b prefix', align: '64 B · vec4', est35b: '~9.8 GB', tier: '20gb', scalePct: 11, basePct: 89, refinePct: 0, baseLbl: '2b base', refineLbl: '', role: '2b base plane' },
-  { id: 'DQ3', bpw: '3.250', planes: '2b + 1b', align: '64 B · vec4', est35b: '~14.2 GB', tier: '20gb', scalePct: 8, basePct: 62, refinePct: 30, baseLbl: '2b', refineLbl: '+1b', role: 'Progressive 3b MoE' },
-  { id: 'DQ3X', bpw: '3.44', planes: '2/3b + out', align: '64 B · sidecar', est35b: '~15.1 GB', tier: '20gb', scalePct: 8, basePct: 58, refinePct: 34, baseLbl: '2/3b', refineLbl: '+out', role: 'MoE outlier sidecar' },
-  { id: 'DQ4', bpw: '4.250', planes: '2b + 2b', align: '64 B · vec4', est35b: '~18.6 GB', tier: '28gb', scalePct: 6, basePct: 47, refinePct: 47, baseLbl: '2b base', refineLbl: '+2b', role: 'Default UMA tier' },
-  { id: 'DQ4R', bpw: '4.500', planes: '2.25 / 4.50', align: '64 B · draft', est35b: '~19.7 GB', tier: '28gb', scalePct: 6, basePct: 47, refinePct: 47, baseLbl: '2b draft', refineLbl: '+4b', role: '2b draft / 4b verify' },
-  { id: 'DQ5', bpw: '5.250', planes: '4b + 1b', align: '64 B · vec4', est35b: '~23.0 GB', tier: '42gb', scalePct: 5, basePct: 76, refinePct: 19, baseLbl: '4b base', refineLbl: '+1b', role: 'Prefill shield' },
-  { id: 'DQ6', bpw: '6.250', planes: '4 / 5 / 6b', align: '64 B · vec4', est35b: '~27.3 GB', tier: '42gb', scalePct: 4, basePct: 64, refinePct: 32, baseLbl: '4b', refineLbl: '+2b', role: 'Dense & attention' },
-  { id: 'DQ8', bpw: '8.250', planes: '8b direct', align: '64 B · vec4', est35b: '~36.1 GB', tier: '56gb', scalePct: 3, basePct: 97, refinePct: 0, baseLbl: '8b', refineLbl: '', role: 'Near-lossless' },
+  { id: 'DQ2_64', bpw: '2.125', planes: '1 plane', est35b: '~9.3 GB', scalePct: 8, basePct: 92, refinePct: 0 },
+  { id: 'DQ2', bpw: '2.250', planes: '2b', est35b: '~9.8 GB', scalePct: 11, basePct: 89, refinePct: 0 },
+  { id: 'DQ3', bpw: '3.250', planes: '2b + 1b', est35b: '~14.2 GB', scalePct: 8, basePct: 62, refinePct: 30 },
+  { id: 'DQ3X', bpw: '3.44', planes: '2/3b + out', est35b: '~15.1 GB', scalePct: 8, basePct: 58, refinePct: 34 },
+  { id: 'DQ4', bpw: '4.250', planes: '2b + 2b', est35b: '~18.6 GB', scalePct: 6, basePct: 47, refinePct: 47 },
+  { id: 'DQ4R', bpw: '4.500', planes: '2.25 / 4.50', est35b: '~19.7 GB', scalePct: 6, basePct: 47, refinePct: 47 },
+  { id: 'DQ5', bpw: '5.250', planes: '4b + 1b', est35b: '~23.0 GB', scalePct: 5, basePct: 76, refinePct: 19 },
+  { id: 'DQ6', bpw: '6.250', planes: '4 / 5 / 6b', est35b: '~27.3 GB', scalePct: 4, basePct: 64, refinePct: 32 },
+  { id: 'DQ8', bpw: '8.250', planes: '8b', est35b: '~36.1 GB', scalePct: 3, basePct: 97, refinePct: 0 },
 ];
 
 const defF = formats[4];
-const defCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq';
 ---
 
-<section class="dk-section dk-band" id="quantization" aria-labelledby="quant-heading">
-  <div class="dk-wrap">
-    <div class="dk-mod-head">
-      <h2 id="quant-heading" class="dk-heading">Row-Quad for UMA.</h2>
-      <div class="dk-head-links">
-        <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization →</a>
-        <a class="dk-inline-link" href={withBase('/docs/formats/')}>Formats →</a>
-      </div>
-    </div>
+<article class="dk-card dk-quant-card" data-quant-keycaps>
+  <h3 class="dk-card-title">Row-Quad (.dubu)</h3>
 
-    <div class="dk-quant-grid" data-quant-keycaps>
-      <div class="dk-keypad-chassis">
-        <div class="dk-keycap-grid" role="group" aria-label="Row-Quad format">
-          {formats.map((f) => (
-            <button
-              type="button"
-              class="dk-keycap"
-              data-q-key={f.id}
-              aria-pressed={f.id === 'DQ4' ? 'true' : 'false'}
-            >
-              <span class="dk-key-led" aria-hidden="true"></span>
-              <strong class="dk-key-code">{f.id}</strong>
-              <span class="dk-key-bpw">{f.bpw}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div class="dk-oled-panel dk-specimen" aria-live="polite" data-custom-copy>
-        <div class="dk-spec-head">
-          <h3 data-q-title>{defF.id} <span>{defF.bpw} bpw</span></h3>
-          <strong class="dk-spec-est" data-q-est>~35B · {defF.est35b}</strong>
-        </div>
-
-        <div class="dk-plane-strip" role="img" aria-label="Bit-plane layout">
-          <div class="dk-plane is-scale" data-q-scale style={`flex-grow: ${defF.scalePct};`}>
-            <span>UE5M3</span>
-          </div>
-          <div class="dk-plane is-base" data-q-base style={`flex-grow: ${defF.basePct};`}>
-            <span data-q-base-lbl>{defF.baseLbl}</span>
-          </div>
-          <div class="dk-plane is-refine" data-q-refine style={`flex-grow: ${defF.refinePct}; display: ${defF.refinePct > 0 ? 'flex' : 'none'};`}>
-            <span data-q-refine-lbl>{defF.refineLbl}</span>
-          </div>
-        </div>
-
-        <dl class="dk-spec-cells">
-          <div><dt>Planes</dt><dd data-q-planes>{defF.planes}</dd></div>
-          <div><dt>Align</dt><dd data-q-align>{defF.align}</dd></div>
-          <div><dt>Rotate</dt><dd>FWHT-32</dd></div>
-          <div><dt>Role</dt><dd data-q-role>{defF.role}</dd></div>
-        </dl>
-
-        <div class="dk-cmd-well">
-          <pre data-no-auto-copy><code data-q-cmd>{defCmd}</code></pre>
-          <button type="button" class="dk-cmd-copy" data-q-copy aria-label="Copy quantize command">
-            <span data-copy-label>Copy</span>
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <div class="dk-oled-panel dk-kv-strip" aria-label="KV cache RAM per 128-dim attention head">
-      <div class="dk-kv-head">
-        <span>KV cache / 128-dim head</span>
-      </div>
-      <div class="dk-kv-rows">
-        <div class="dk-kv-item">
-          <span class="dk-kv-name">F16</span>
-          <span class="dk-bar-track"><i class="dk-bar-fill" style="inline-size: 100%"></i></span>
-          <code class="dk-bar-val">256 B</code>
-        </div>
-        <div class="dk-kv-item">
-          <span class="dk-kv-name">Q8</span>
-          <span class="dk-bar-track"><i class="dk-bar-fill is-mid" style="inline-size: 53.1%"></i></span>
-          <code class="dk-bar-val">136 B · 1.88×</code>
-        </div>
-        <div class="dk-kv-item">
-          <strong class="dk-kv-name is-accent">q4 rot</strong>
-          <span class="dk-bar-track"><i class="dk-bar-fill is-accent" style="inline-size: 26.6%"></i></span>
-          <code class="dk-bar-val is-accent">68 B · 3.76×</code>
-        </div>
-      </div>
-    </div>
+  <div class="dk-keycap-grid" role="group" aria-label="Row-Quad format">
+    {formats.map((f) => (
+      <button
+        type="button"
+        class="dk-keycap"
+        data-q-key={f.id}
+        aria-pressed={f.id === 'DQ4' ? 'true' : 'false'}
+      >
+        <span class="dk-key-dot" aria-hidden="true"></span>
+        <span>{f.id}</span>
+      </button>
+    ))}
   </div>
 
-  <script is:inline define:vars={{ formats }}>
-    (function () {
-      var root = document.querySelector('[data-quant-keycaps]');
-      if (!root) return;
-      var byId = {};
-      formats.forEach(function (f) { byId[f.id] = f; });
-      var keys = Array.from(root.querySelectorAll('[data-q-key]'));
-      var copyBtn = root.querySelector('[data-q-copy]');
-      var activeCmd = 'dubu quantize model.gguf -o ./model-28gb --size 28gb --recipe dynamic-hq';
+  <div class="dk-plane-strip" role="img" aria-label="Bit-plane layout">
+    <div class="dk-plane is-scale" data-q-scale style={`flex-grow: ${defF.scalePct};`}>UE5M3</div>
+    <div class="dk-plane is-base" data-q-base style={`flex-grow: ${defF.basePct};`}>base</div>
+    <div class="dk-plane is-refine" data-q-refine style={`flex-grow: ${defF.refinePct}; display: ${defF.refinePct > 0 ? 'flex' : 'none'};`}>refine</div>
+  </div>
 
-      function select(id) {
-        var f = byId[id];
-        if (!f) return;
-        activeCmd = 'dubu quantize model.gguf -o ./model-' + f.tier + ' --size ' + f.tier + ' --recipe dynamic-hq';
+  <p class="dk-quant-readout" aria-live="polite" data-q-readout>
+    {defF.id} · {defF.bpw} bpw · {defF.planes} · {defF.est35b} (35B)
+  </p>
+</article>
 
-        keys.forEach(function (k) {
-          k.setAttribute('aria-pressed', k.getAttribute('data-q-key') === id ? 'true' : 'false');
-        });
+<script is:inline define:vars={{ formats }}>
+  (function () {
+    var root = document.querySelector('[data-quant-keycaps]');
+    if (!root) return;
+    var byId = {};
+    formats.forEach(function (f) { byId[f.id] = f; });
+    var keys = Array.from(root.querySelectorAll('[data-q-key]'));
+    var readout = root.querySelector('[data-q-readout]');
 
-        var titleEl = root.querySelector('[data-q-title]');
-        if (titleEl) {
-          titleEl.textContent = '';
-          titleEl.appendChild(document.createTextNode(f.id + ' '));
-          var sp = document.createElement('span');
-          sp.textContent = f.bpw + ' bpw';
-          titleEl.appendChild(sp);
-        }
-
-        var set = function (sel, val) {
-          var el = root.querySelector(sel);
-          if (el) el.textContent = val;
-        };
-        set('[data-q-est]', '~35B · ' + f.est35b);
-        set('[data-q-planes]', f.planes);
-        set('[data-q-align]', f.align);
-        set('[data-q-role]', f.role);
-        set('[data-q-cmd]', activeCmd);
-        set('[data-q-base-lbl]', f.baseLbl);
-        if (f.refinePct > 0) set('[data-q-refine-lbl]', f.refineLbl);
-
-        var sc = root.querySelector('[data-q-scale]');
-        var bs = root.querySelector('[data-q-base]');
-        var rf = root.querySelector('[data-q-refine]');
-        if (sc) sc.style.flexGrow = String(f.scalePct);
-        if (bs) bs.style.flexGrow = String(f.basePct);
-        if (rf) {
-          rf.style.flexGrow = String(f.refinePct);
-          rf.style.display = f.refinePct > 0 ? 'flex' : 'none';
-        }
-      }
-
-      keys.forEach(function (key, idx) {
-        key.addEventListener('click', function () {
-          select(key.getAttribute('data-q-key'));
-        });
-        key.addEventListener('keydown', function (e) {
-          var nextIdx = -1;
-          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % keys.length;
-          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + keys.length) % keys.length;
-          else if (e.key === 'ArrowDown') nextIdx = (idx + 3) % keys.length;
-          else if (e.key === 'ArrowUp') nextIdx = (idx - 3 + keys.length) % keys.length;
-          if (nextIdx !== -1) {
-            e.preventDefault();
-            keys[nextIdx].focus();
-            select(keys[nextIdx].getAttribute('data-q-key'));
-          }
-        });
+    function select(id) {
+      var f = byId[id];
+      if (!f) return;
+      keys.forEach(function (k) {
+        k.setAttribute('aria-pressed', k.getAttribute('data-q-key') === id ? 'true' : 'false');
       });
-
-      if (copyBtn) {
-        copyBtn.addEventListener('click', function () {
-          if (window.__dubuCopy) {
-            window.__dubuCopy(activeCmd, copyBtn, 'Command copied.');
-          }
-        });
+      if (readout) {
+        readout.textContent = f.id + ' · ' + f.bpw + ' bpw · ' + f.planes + ' · ' + f.est35b + ' (35B)';
       }
-    })();
-  </script>
-</section>
+      var sc = root.querySelector('[data-q-scale]');
+      var bs = root.querySelector('[data-q-base]');
+      var rf = root.querySelector('[data-q-refine]');
+      if (sc) sc.style.flexGrow = String(f.scalePct);
+      if (bs) bs.style.flexGrow = String(f.basePct);
+      if (rf) {
+        rf.style.flexGrow = String(f.refinePct);
+        rf.style.display = f.refinePct > 0 ? 'flex' : 'none';
+      }
+    }
+
+    keys.forEach(function (key, idx) {
+      key.addEventListener('click', function () {
+        select(key.getAttribute('data-q-key'));
+      });
+      key.addEventListener('keydown', function (e) {
+        var nextIdx = -1;
+        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % keys.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + keys.length) % keys.length;
+        else if (e.key === 'ArrowDown') nextIdx = (idx + 3) % keys.length;
+        else if (e.key === 'ArrowUp') nextIdx = (idx - 3 + keys.length) % keys.length;
+        if (nextIdx !== -1) {
+          e.preventDefault();
+          keys[nextIdx].focus();
+          select(keys[nextIdx].getAttribute('data-q-key'));
+        }
+      });
+    });
+  })();
+</script>

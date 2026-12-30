@@ -1,211 +1,124 @@
 ---
-const models = [
-  'qwen4-35b-a3b',
-  'gemma-4-31b',
-  'nemochonk-nano-95b-a7b-preview',
-  'deepseek-4-1-flash',
-];
-
 const modes = [
   { id: 'cli', label: 'CLI' },
   { id: 'autotune', label: 'Autotune' },
-  { id: 'sdk', label: 'OpenAI SDK' },
+  { id: 'sdk', label: 'SDK' },
   { id: 'rust', label: 'Rust' },
   { id: 'cluster', label: 'Cluster' },
 ];
 ---
 
-<section class="dk-section" id="code" aria-labelledby="code-heading">
-  <div class="dk-wrap">
-    <div class="dk-mod-head">
-      <h2 id="code-heading" class="dk-heading">Serve, tune, or embed.</h2>
-      <div class="dk-tab-strip" role="tablist" aria-label="Snippet mode">
-        {modes.map((m, i) => (
-          <button
-            type="button"
-            role="tab"
-            class="dk-mech-tab"
-            data-code-tab={m.id}
-            aria-selected={i === 0 ? 'true' : 'false'}
-          >
-            <span class="dk-led" aria-hidden="true"></span>
-            <span>{m.label}</span>
-          </button>
-        ))}
-      </div>
-    </div>
-
-    <div class="dk-deck" data-live-code data-custom-copy>
-      <div class="dk-deck-body">
-        <button type="button" class="dk-cmd-copy dk-deck-copy" data-deck-copy aria-label="Copy snippet">
-          <span data-copy-label>Copy</span>
+<article class="dk-card dk-code-card" data-live-code data-custom-copy>
+  <div class="dk-card-head">
+    <div class="dk-tab-strip" role="tablist" aria-label="Snippet mode">
+      {modes.map((m, i) => (
+        <button
+          type="button"
+          role="tab"
+          class="dk-tab"
+          data-code-tab={m.id}
+          aria-selected={i === 0 ? 'true' : 'false'}
+        >
+          {m.label}
         </button>
-
-        <div class="dk-deck-pane" data-deck-pane="cli">
-          <pre data-no-auto-copy><code><span class="dk-ln">01</span><span class="tk-kw">dubu</span> pull <span class="tk-str" data-typed-model>qwen4-35b-a3b</span>
-<span class="dk-ln">02</span><span class="tk-kw">dubu</span> serve <span class="tk-str" data-typed-model>qwen4-35b-a3b</span> --port <span class="tk-num">13828</span>
-<span class="dk-ln">03</span>
-<span class="dk-ln">04</span><span class="tk-id">curl</span> http://127.0.0.1:13828/v1/chat/completions \
-<span class="dk-ln">05</span>  -H <span class="tk-str">"Content-Type: application/json"</span> \
-<span class="dk-ln">06</span>  -d <span class="tk-str">'&#123;"model":"<span data-typed-model>qwen4-35b-a3b</span>","messages":[...]&#125;'</span></code></pre>
-        </div>
-
-        <div class="dk-deck-pane" data-deck-pane="autotune" hidden>
-          <pre data-no-auto-copy><code><span class="dk-ln">01</span><span class="tk-kw">dubu</span> doctor --fix deps
-<span class="dk-ln">02</span><span class="tk-kw">dubu</span> bench hardware autotune --save-calibration
-<span class="dk-ln">03</span><span class="tk-kw">dubu</span> bench hardware npu --save-calibration
-<span class="dk-ln">04</span><span class="tk-kw">dubu</span> config recipes</code></pre>
-        </div>
-
-        <div class="dk-deck-pane" data-deck-pane="sdk" hidden>
-          <pre data-no-auto-copy><code><span class="dk-ln">01</span><span class="tk-kw">import</span> <span class="tk-id">OpenAI</span> <span class="tk-kw">from</span> <span class="tk-str">'openai'</span>;
-<span class="dk-ln">02</span>
-<span class="dk-ln">03</span><span class="tk-kw">const</span> <span class="tk-id">client</span> = <span class="tk-kw">new</span> <span class="tk-id">OpenAI</span>(&#123;
-<span class="dk-ln">04</span>  baseURL: <span class="tk-str">'http://127.0.0.1:13828/v1'</span>,
-<span class="dk-ln">05</span>  apiKey: <span class="tk-str">'local'</span>,
-<span class="dk-ln">06</span>&#125;);
-<span class="dk-ln">07</span>
-<span class="dk-ln">08</span><span class="tk-kw">const</span> <span class="tk-id">res</span> = <span class="tk-kw">await</span> <span class="tk-id">client</span>.chat.completions.create(&#123;
-<span class="dk-ln">09</span>  model: <span class="tk-str">'<span data-typed-model>qwen4-35b-a3b</span>'</span>,
-<span class="dk-ln">10</span>  messages: [&#123; role: <span class="tk-str">'user'</span>, content: <span class="tk-str">'Hello'</span> &#125;],
-<span class="dk-ln">11</span>&#125;);</code></pre>
-        </div>
-
-        <div class="dk-deck-pane" data-deck-pane="rust" hidden>
-          <pre data-no-auto-copy><code><span class="dk-ln">01</span><span class="tk-kw">let</span> <span class="tk-id">model</span> = dubu::<span class="tk-id">Model</span>::load(path)?;
-<span class="dk-ln">02</span><span class="tk-kw">let</span> <span class="tk-id">params</span> = dubu::<span class="tk-id">GenerateParams</span> &#123;
-<span class="dk-ln">03</span>    max_tokens: <span class="tk-num">64</span>,
-<span class="dk-ln">04</span>    ..Default::default()
-<span class="dk-ln">05</span>&#125;;
-<span class="dk-ln">06</span><span class="tk-kw">let</span> <span class="tk-id">out</span> = model.generate(<span class="tk-str">"Paris is"</span>, &amp;params)?;
-<span class="dk-ln">07</span><span class="tk-kw">let</span> <span class="tk-id">app</span> = dubu_server::router(&amp;model, <span class="tk-str">"local"</span>);</code></pre>
-        </div>
-
-        <div class="dk-deck-pane" data-deck-pane="cluster" hidden>
-          <pre data-no-auto-copy><code><span class="dk-ln">01</span><span class="tk-kw">dubu</span> -s cluster.mode=auto \
-<span class="dk-ln">02</span>     -s cluster.transport=auto \
-<span class="dk-ln">03</span>     -s cluster.world_size=<span class="tk-num">2</span> \
-<span class="dk-ln">04</span>     -s cluster.rank=<span class="tk-num">0</span> \
-<span class="dk-ln">05</span>     -s cluster.bootstrap=<span class="tk-str">&lt;HEAD_IP&gt;:42100</span> \
-<span class="dk-ln">06</span>     serve model.dubu</code></pre>
-        </div>
-      </div>
-
-      <div class="dk-deck-foot" data-deck-foot>
-        <div class="dk-deck-chips" role="group" aria-label="Model">
-          {models.map((m, i) => (
-            <button
-              type="button"
-              class="dk-chip-key"
-              data-deck-model={m}
-              aria-pressed={i === 0 ? 'true' : 'false'}
-            >
-              {m}
-            </button>
-          ))}
-        </div>
-      </div>
+      ))}
     </div>
+    <button type="button" class="dk-copy-sm" data-deck-copy aria-label="Copy snippet">
+      <span data-copy-label>Copy</span>
+    </button>
   </div>
 
-  <script is:inline define:vars={{ models }}>
-    (function () {
-      var section = document.getElementById('code');
-      if (!section) return;
+  <div class="dk-code-body">
+    <div data-deck-pane="cli">
+      <pre data-no-auto-copy><code><span class="tk-kw">dubu</span> pull qwen4-35b-a3b
+<span class="tk-kw">dubu</span> serve qwen4-35b-a3b --port <span class="tk-num">13828</span>
 
-      var tabs = Array.from(section.querySelectorAll('[data-code-tab]'));
-      var panes = Array.from(section.querySelectorAll('[data-deck-pane]'));
-      var foot = section.querySelector('[data-deck-foot]');
-      var copyBtn = section.querySelector('[data-deck-copy]');
-      var chips = Array.from(section.querySelectorAll('[data-deck-model]'));
-      var typedEls = Array.from(section.querySelectorAll('[data-typed-model]'));
+curl http://127.0.0.1:13828/v1/chat/completions \
+  -H <span class="tk-str">"Content-Type: application/json"</span> \
+  -d <span class="tk-str">'&#123;"model":"qwen4-35b-a3b","messages":[...]&#125;'</span></code></pre>
+    </div>
 
-      var activeMode = 'cli';
-      var modelIdx = 0;
+    <div data-deck-pane="autotune" hidden>
+      <pre data-no-auto-copy><code><span class="tk-kw">dubu</span> doctor --fix deps
+<span class="tk-kw">dubu</span> bench hardware autotune --save-calibration
+<span class="tk-kw">dubu</span> bench hardware npu --save-calibration
+<span class="tk-kw">dubu</span> config recipes</code></pre>
+    </div>
 
-      function setMode(id) {
-        activeMode = id;
-        tabs.forEach(function (t) {
-          t.setAttribute('aria-selected', t.getAttribute('data-code-tab') === id ? 'true' : 'false');
-        });
-        panes.forEach(function (p) {
-          p.hidden = p.getAttribute('data-deck-pane') !== id;
-        });
-        if (foot) {
-          foot.hidden = id !== 'cli' && id !== 'sdk';
-        }
-      }
+    <div data-deck-pane="sdk" hidden>
+      <pre data-no-auto-copy><code><span class="tk-kw">import</span> OpenAI <span class="tk-kw">from</span> <span class="tk-str">'openai'</span>;
 
-      tabs.forEach(function (t, idx) {
-        t.addEventListener('click', function () {
-          setMode(t.getAttribute('data-code-tab') || 'cli');
-        });
-        t.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-            e.preventDefault();
-            var dir = e.key === 'ArrowRight' ? 1 : -1;
-            var next = tabs[(idx + dir + tabs.length) % tabs.length];
-            next.focus();
-            setMode(next.getAttribute('data-code-tab') || 'cli');
-          }
-        });
+<span class="tk-kw">const</span> client = <span class="tk-kw">new</span> OpenAI(&#123;
+  baseURL: <span class="tk-str">'http://127.0.0.1:13828/v1'</span>,
+  apiKey: <span class="tk-str">'local'</span>,
+&#125;);
+<span class="tk-kw">const</span> res = <span class="tk-kw">await</span> client.chat.completions.create(&#123;
+  model: <span class="tk-str">'qwen4-35b-a3b'</span>,
+  messages: [&#123; role: <span class="tk-str">'user'</span>, content: <span class="tk-str">'Hello'</span> &#125;],
+&#125;);</code></pre>
+    </div>
+
+    <div data-deck-pane="rust" hidden>
+      <pre data-no-auto-copy><code><span class="tk-kw">let</span> model = dubu::Model::load(path)?;
+<span class="tk-kw">let</span> params = dubu::GenerateParams &#123;
+    max_tokens: <span class="tk-num">64</span>,
+    ..Default::default()
+&#125;;
+<span class="tk-kw">let</span> out = model.generate(<span class="tk-str">"Paris is"</span>, &amp;params)?;
+<span class="tk-kw">let</span> app = dubu_server::router(&amp;model, <span class="tk-str">"local"</span>);</code></pre>
+    </div>
+
+    <div data-deck-pane="cluster" hidden>
+      <pre data-no-auto-copy><code><span class="tk-kw">dubu</span> -s cluster.mode=auto \
+     -s cluster.transport=auto \
+     -s cluster.world_size=<span class="tk-num">2</span> \
+     -s cluster.rank=<span class="tk-num">0</span> \
+     -s cluster.bootstrap=<span class="tk-str">&lt;HEAD_IP&gt;:42100</span> \
+     serve model.dubu</code></pre>
+    </div>
+  </div>
+</article>
+
+<script is:inline>
+  (function () {
+    var card = document.querySelector('[data-live-code]');
+    if (!card) return;
+    var tabs = Array.from(card.querySelectorAll('[data-code-tab]'));
+    var panes = Array.from(card.querySelectorAll('[data-deck-pane]'));
+    var copyBtn = card.querySelector('[data-deck-copy]');
+    var activeMode = 'cli';
+
+    function setMode(id) {
+      activeMode = id;
+      tabs.forEach(function (t) {
+        t.setAttribute('aria-selected', t.getAttribute('data-code-tab') === id ? 'true' : 'false');
       });
-
-      chips.forEach(function (c) {
-        c.addEventListener('click', function () {
-          var id = c.getAttribute('data-deck-model');
-          var found = models.indexOf(id);
-          if (found === -1) return;
-          modelIdx = found;
-          chips.forEach(function (x) {
-            x.setAttribute('aria-pressed', x === c ? 'true' : 'false');
-          });
-          typedEls.forEach(function (el) { el.textContent = models[found]; });
-        });
+      panes.forEach(function (p) {
+        p.hidden = p.getAttribute('data-deck-pane') !== id;
       });
+    }
 
-      function snippetText() {
-        var m = models[modelIdx];
-        if (activeMode === 'autotune') {
-          return (
-            'dubu doctor --fix deps\n' +
-            'dubu bench hardware autotune --save-calibration\n' +
-            'dubu bench hardware npu --save-calibration\n' +
-            'dubu config recipes'
-          );
+    tabs.forEach(function (t, idx) {
+      t.addEventListener('click', function () {
+        setMode(t.getAttribute('data-code-tab') || 'cli');
+      });
+      t.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          var next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+          next.focus();
+          setMode(next.getAttribute('data-code-tab') || 'cli');
         }
-        if (activeMode === 'sdk') {
-          return (
-            "import OpenAI from 'openai';\n\n" +
-            "const client = new OpenAI({ baseURL: 'http://127.0.0.1:13828/v1', apiKey: 'local' });\n" +
-            "const res = await client.chat.completions.create({ model: '" + m + "', messages: [{ role: 'user', content: 'Hello' }] });"
-          );
-        }
-        if (activeMode === 'rust') {
-          return (
-            'let model = dubu::Model::load(path)?;\n' +
-            'let params = dubu::GenerateParams { max_tokens: 64, ..Default::default() };\n' +
-            'let out = model.generate("Paris is", &params)?;\n' +
-            'let app = dubu_server::router(&model, "local");'
-          );
-        }
-        if (activeMode === 'cluster') {
-          return (
-            'dubu -s cluster.mode=auto -s cluster.transport=auto \\\n' +
-            '     -s cluster.world_size=2 -s cluster.rank=0 \\\n' +
-            '     -s cluster.bootstrap=<HEAD_IP>:42100 serve model.dubu'
-          );
-        }
-        return 'dubu pull ' + m + '\ndubu serve ' + m + ' --port 13828';
-      }
+      });
+    });
 
-      if (copyBtn) {
-        copyBtn.addEventListener('click', function () {
-          if (window.__dubuCopy) window.__dubuCopy(snippetText(), copyBtn, 'Copied.');
-        });
-      }
-
-      setMode('cli');
-    })();
-  </script>
-</section>
+    if (copyBtn) {
+      copyBtn.addEventListener('click', function () {
+        var pane = card.querySelector('[data-deck-pane="' + activeMode + '"] pre');
+        if (pane && window.__dubuCopy) {
+          window.__dubuCopy(pane.textContent || '', copyBtn, 'Copied.');
+        }
+      });
+    }
+  })();
+</script>

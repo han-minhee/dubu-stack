@@ -3,9 +3,8 @@ import BaseLayout from '../layouts/BaseLayout.astro';
 import InstallBar from './InstallBar.astro';
 import TofuCubeHero from './landing/TofuCubeHero.astro';
 import BenchCompare from './landing/BenchCompare.astro';
-import EngineShowcase from './landing/EngineShowcase.astro';
-import QuantKeycaps from './landing/QuantKeycaps.astro';
 import LiveCodeDeck from './landing/LiveCodeDeck.astro';
+import QuantKeycaps from './landing/QuantKeycaps.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/landing.css';
 
@@ -18,12 +17,12 @@ interface Props {
 const { title, description, canonicalPath } = Astro.props;
 
 const hardwareRows = [
-  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP · XDNA 2 NPU', cat: 'uma dgpu npu' },
-  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal · Apple ANE', cat: 'uma npu' },
-  { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU', cat: 'uma dgpu' },
-  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU · Hexagon V81', cat: 'uma npu' },
-  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan · Intel NPU', cat: 'uma dgpu npu' },
-  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP', cat: 'cluster' },
+  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backend: 'ROCm HIP · XDNA 2 NPU' },
+  { name: 'Apple Silicon', os: 'macOS', backend: 'Metal · Apple ANE' },
+  { name: 'NVIDIA', os: 'Linux / Windows', backend: 'CUDA · WGPU' },
+  { name: 'Snapdragon X Series', os: 'Windows Arm64', backend: 'WGPU · Hexagon V81' },
+  { name: 'Intel GPU', os: 'Windows / Linux', backend: 'WGPU · Vulkan · Intel NPU' },
+  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backend: 'usb4-rdma · usb4-ip · TCP' },
 ];
 ---
 
@@ -45,11 +44,9 @@ const hardwareRows = [
       </div>
 
       <nav class="dk-nav-links" id="dk-nav-links" aria-label="Primary">
-        <a href="#benchmarks" data-spy-link="benchmarks">Bench</a>
-        <a href="#engine" data-spy-link="engine">Engine</a>
-        <a href="#quantization" data-spy-link="quantization">Quant</a>
-        <a href="#code" data-spy-link="code">Code</a>
-        <a href="#hardware" data-spy-link="hardware">Hardware</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#code">Code</a>
+        <a href="#hardware">Hardware</a>
         <a href={withBase('/docs/')}>Docs</a>
         <a class="nav-external" href={SITE_META.repoUrl} target="_blank" rel="noopener noreferrer">
           <span>GitHub</span>
@@ -67,7 +64,6 @@ const hardwareRows = [
             <path d="m20 20-3.5-3.5" />
           </svg>
           <span class="dk-search-label">Search</span>
-          <kbd class="search-kbd">Ctrl K</kbd>
         </button>
 
         <button
@@ -88,26 +84,17 @@ const hardwareRows = [
 
   <section class="dk-hero" id="install" aria-labelledby="hero-title">
     <div class="dk-wrap dk-hero-grid">
-      <div class="dk-hero-copy">
+      <div>
         <h1 id="hero-title" class="dk-hero-title">
           One stack for<br />
-          all inference<span class="dk-title-dot" aria-hidden="true">.</span>
+          all inference<span class="dk-dot" aria-hidden="true">.</span>
         </h1>
 
         <div class="dk-hero-install">
           <InstallBar />
         </div>
 
-        <div class="dk-hero-actions">
-          <a class="dk-btn-primary" href={withBase('/docs/')}>
-            <span>Docs</span>
-            <span aria-hidden="true">→</span>
-          </a>
-          <a class="dk-btn-secondary" href="#benchmarks">
-            <span>Benchmarks</span>
-            <span aria-hidden="true">↓</span>
-          </a>
-        </div>
+        <a class="dk-inline-link" href={withBase('/docs/')}>Read docs →</a>
       </div>
 
       <div class="dk-hero-visual">
@@ -118,43 +105,36 @@ const hardwareRows = [
 
   <BenchCompare />
 
-  <EngineShowcase />
-
-  <QuantKeycaps />
-
-  <LiveCodeDeck />
-
-  <section class="dk-section dk-band" id="hardware" aria-labelledby="hardware-heading">
+  <section class="dk-section" id="code" aria-labelledby="code-heading">
     <div class="dk-wrap">
       <div class="dk-mod-head">
-        <h2 id="hardware-heading" class="dk-heading">Verified targets.</h2>
+        <h2 id="code-heading" class="dk-heading">Code &amp; quantization</h2>
+        <div class="dk-head-links">
+          <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture →</a>
+          <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization →</a>
+        </div>
+      </div>
+
+      <div class="dk-two-col">
+        <LiveCodeDeck />
+        <QuantKeycaps />
+      </div>
+    </div>
+  </section>
+
+  <section class="dk-section" id="hardware" aria-labelledby="hardware-heading">
+    <div class="dk-wrap">
+      <div class="dk-mod-head">
+        <h2 id="hardware-heading" class="dk-heading">Hardware</h2>
         <div class="dk-head-links">
           <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems →</a>
           <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Matrix →</a>
         </div>
       </div>
 
-      <div class="dk-key-row dk-hw-filters" role="group" aria-label="Filter hardware" data-hw-filters>
-        <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="all" aria-pressed="true">
-          <span class="dk-led" aria-hidden="true"></span><span>All</span>
-        </button>
-        <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="uma" aria-pressed="false">
-          <span class="dk-led" aria-hidden="true"></span><span>UMA</span>
-        </button>
-        <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="dgpu" aria-pressed="false">
-          <span class="dk-led" aria-hidden="true"></span><span>dGPU</span>
-        </button>
-        <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="npu" aria-pressed="false">
-          <span class="dk-led" aria-hidden="true"></span><span>NPU</span>
-        </button>
-        <button type="button" class="dk-mech-key dk-mech-key--sm" data-hw-filter="cluster" aria-pressed="false">
-          <span class="dk-led" aria-hidden="true"></span><span>Cluster</span>
-        </button>
-      </div>
-
-      <div class="dk-ledger" role="list" data-hw-ledger>
+      <div class="dk-ledger" role="list">
         {hardwareRows.map((hw) => (
-          <div class="dk-ledger-row" role="listitem" data-hw-cat={hw.cat}>
+          <div class="dk-ledger-row" role="listitem">
             <span class="dk-ledger-name">{hw.name}</span>
             <span class="dk-ledger-os">{hw.os}</span>
             <code class="dk-ledger-backend">{hw.backend}</code>
@@ -167,7 +147,7 @@ const hardwareRows = [
   <footer class="dk-footer" id="start">
     <div class="dk-wrap dk-footer-inner">
       <div class="footer-brand">
-        <img src={withBase('/dubu-icon.svg')} alt="" width="18" height="18" />
+        <img src={withBase('/dubu-icon.svg')} alt="" width="16" height="16" />
         <span>{SITE_META.name}</span>
         <span aria-hidden="true">·</span>
         <span>MIT / Apache-2.0</span>
@@ -202,40 +182,6 @@ const hardwareRows = [
             menuBtn.focus();
           }
         });
-      }
-
-      var hwWrap = document.querySelector('[data-hw-filters]');
-      var hwLedger = document.querySelector('[data-hw-ledger]');
-      if (hwWrap && hwLedger) {
-        var chips = Array.from(hwWrap.querySelectorAll('[data-hw-filter]'));
-        var rows = Array.from(hwLedger.querySelectorAll('[data-hw-cat]'));
-        chips.forEach(function (chip) {
-          chip.addEventListener('click', function () {
-            var cat = chip.getAttribute('data-hw-filter') || 'all';
-            chips.forEach(function (c) { c.setAttribute('aria-pressed', c === chip ? 'true' : 'false'); });
-            rows.forEach(function (row) {
-              var cats = (row.getAttribute('data-hw-cat') || '').split(/\s+/);
-              row.hidden = cat !== 'all' && cats.indexOf(cat) === -1;
-            });
-          });
-        });
-      }
-
-      var spyLinks = Array.from(document.querySelectorAll('[data-spy-link]'));
-      if (spyLinks.length && typeof IntersectionObserver !== 'undefined') {
-        var targets = spyLinks
-          .map(function (a) { return document.getElementById(a.getAttribute('data-spy-link')); })
-          .filter(Boolean);
-        var spyIo = new IntersectionObserver(function (entries) {
-          entries.forEach(function (entry) {
-            if (!entry.isIntersecting) return;
-            var id = entry.target.id;
-            spyLinks.forEach(function (a) {
-              a.classList.toggle('is-active', a.getAttribute('data-spy-link') === id);
-            });
-          });
-        }, { rootMargin: '-38% 0px -52% 0px' });
-        targets.forEach(function (t) { spyIo.observe(t); });
       }
     })();
   </script>
