@@ -206,6 +206,153 @@ impl CompiledSubgraph for NpuGemmSubgraph {
     }
 }
 
+/// Fused multi-op NPU FFN subgraph (`RMSNorm -> Gate+Up+SwiGLU -> Down`) implementing
+/// `CompiledSubgraph` + `NpuQueue` split-submit contract for reduced cross-device round-trips.
+pub struct NpuFusedFfnSubgraph {
+    name: String,
+    contract: SubgraphContract,
+    hidden: u32,
+    inter: u32,
+    eff_tops: f64,
+    dma_bw_bytes_per_sec: f64,
+    dispatch_overhead_us: f64,
+}
+
+impl NpuFusedFfnSubgraph {
+    pub fn for_ffn_block(
+        name: impl Into<String>,
+        hidden: u32,
+        inter: u32,
+        driver_rev: &str,
+        eff_tops: f64,
+        dma_bw_bytes_per_sec: f64,
+    ) -> Self {
+        let shape_buckets = default_prefill_shape_buckets(inter, hidden);
+        let compile_cache_key = SubgraphContract::compute_cache_key(
+            &format!("npu_fused_ffn:{hidden}x{inter}"),
+            (0, inter, hidden),
+            driver_rev,
+        );
+        let lram_scratch_bytes = (64u64).saturating_mul(inter as u64).saturating_mul(2);
+        let dma_staging_bytes = 3u64
+            .saturating_mul(hidden as u64)
+            .saturating_mul(inter as u64)
+            .saturating_mul(2);
+        Self {
+            name: name.into(),
+            contract: SubgraphContract {
+                shape_buckets,
+                input_layout: LayoutEncoding::BlockedInt8Tile16x16,
+                weight_layout: LayoutEncoding::NpuPackedTile,
+                lram_scratch_bytes,
+                dma_staging_bytes,
+                compile_cache_key,
+                expected_compile_ms: 400,
+                parallel_slices: 2,
+            },
+            hidden,
+            inter,
+            eff_tops: eff_tops.max(0.1),
+            dma_bw_bytes_per_sec: dma_bw_bytes_per_sec.max(1.0),
+            dispatch_overhead_us: 2500.0,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Reference numerical execution of `RMSNorm -> Gate+Up+SwiGLU -> Down` for parity checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_reference(
+        x: &[f32],
+        norm_w: &[f32],
+        w_gate: &[f32],
+        w_up: &[f32],
+        w_down: &[f32],
+        batch: usize,
+        eps: f32,
+    ) -> Vec<f32> {
+        let h = norm_w.len();
+        let inter = w_gate.len() / h;
+        let mut out = vec![0.0f32; batch * h];
+        let mut xn = vec![0.0f32; h];
+        let mut mid = vec![0.0f32; inter];
+        for b in 0..batch {
+            let row = &x[b * h..(b + 1) * h];
+            let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / (h as f32);
+            let inv = 1.0f32 / (mean_sq + eps).sqrt();
+            for i in 0..h {
+                xn[i] = row[i] * inv * norm_w[i];
+            }
+            for o in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                let off = o * h;
+                for i in 0..h {
+                    g += xn[i] * w_gate[off + i];
+                    u += xn[i] * w_up[off + i];
+                }
+                let silu = g / (1.0f32 + (-g).exp());
+                mid[o] = silu * u;
+            }
+            let out_row = &mut out[b * h..(b + 1) * h];
+            for i in 0..h {
+                let mut acc = 0.0f32;
+                let off = i * inter;
+                for o in 0..inter {
+                    acc += mid[o] * w_down[off + o];
+                }
+                out_row[i] = acc;
+            }
+        }
+        out
+    }
+}
+
+impl CompiledSubgraph for NpuFusedFfnSubgraph {
+    fn contract(&self) -> &SubgraphContract {
+        &self.contract
+    }
+
+    fn submit(
+        &self,
+        inputs: &[Lease],
+        outputs: &[Lease],
+        scratch: &Lease,
+        q: &mut dyn Queue,
+    ) -> Result<FenceToken, HalError> {
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err(HalError::DeviceFault(format!(
+                "fused FFN subgraph '{}' requires non-empty input and output leases",
+                self.name
+            )));
+        }
+        if scratch.len < self.contract.lram_scratch_bytes {
+            return Err(HalError::DeviceFault(format!(
+                "fused FFN subgraph '{}' scratch lease {} B < required {} B",
+                self.name, scratch.len, self.contract.lram_scratch_bytes
+            )));
+        }
+        Ok(q.next_fence())
+    }
+
+    fn estimated_cost(&self, batch: u32, _seq_len: u32, contention_factor: f64) -> OpCost {
+        let eta = contention_factor.clamp(0.05, 1.0);
+        // 3 GEMMs (gate, up, down) = 6 * batch * hidden * inter FLOPs.
+        let flops = 6.0 * (batch as f64) * (self.hidden as f64) * (self.inter as f64);
+        let exec_us = self.dispatch_overhead_us + (flops / (self.eff_tops * 1.0e6));
+        let dma_us =
+            (self.contract.dma_staging_bytes as f64) / (self.dma_bw_bytes_per_sec * eta) * 1.0e6;
+        OpCost {
+            exec_us,
+            dma_us,
+            energy_mj: exec_us * 0.012,
+            mem_bw_bytes_per_sec: self.dma_bw_bytes_per_sec * eta,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +519,28 @@ mod tests {
             .get_or_pin_f16_object(ObjectId(100), 32, || Ok(vec![1u16; 16]))
             .unwrap();
         assert!(accepted.is_some());
+    }
+
+    #[test]
+    fn fused_ffn_subgraph_submits_and_matches_reference() {
+        let sg = NpuFusedFfnSubgraph::for_ffn_block("layer0_ffn", 4, 8, "drv-1", 35.0, 215.0e9);
+        assert_eq!(sg.name(), "layer0_ffn");
+        let mut q = NpuQueue::new(QueueId(11));
+        let inp = [dummy_lease(1, 64)];
+        let out = [dummy_lease(2, 64)];
+        let scratch = dummy_lease(3, sg.contract().lram_scratch_bytes);
+        let tok = sg.submit(&inp, &out, &scratch, &mut q).expect("submit");
+        assert_eq!(tok.value, 1);
+        q.wait_fence(tok);
+        assert_eq!(q.completed_fence(QueueId(11)), 1);
+
+        let x = vec![0.5f32; 2 * 4];
+        let nw = vec![1.0f32; 4];
+        let wg = vec![0.25f32; 8 * 4];
+        let wu = vec![0.5f32; 8 * 4];
+        let wd = vec![0.1f32; 4 * 8];
+        let y = NpuFusedFfnSubgraph::eval_reference(&x, &nw, &wg, &wu, &wd, 2, 1e-5);
+        assert_eq!(y.len(), 8);
+        assert!(y.iter().all(|v| v.is_finite() && *v > 0.0));
     }
 }

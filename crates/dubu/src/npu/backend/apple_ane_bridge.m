@@ -7,6 +7,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -546,5 +547,47 @@ int32_t dubu_ane_plan_preferred_device(
         }
         snprintf(out_buf, out_cap, "unknown");
         return 0;
+    }
+}
+
+// Create a zero-copy Metal texture backed directly by the plan's 64B-aligned IOSurface
+// so Metal GPU pre/post-processing shaders share activation memory with ANE with zero copy.
+void *dubu_ane_surface_metal_texture(
+    DubuAneCompiledPlan *plan,
+    void *mtl_device_ptr,
+    int32_t slot
+) {
+    if (!plan || !mtl_device_ptr) {
+        return NULL;
+    }
+    @autoreleasepool {
+        DubuAneSurface *s = &plan->x;
+        if (slot == 1) s = &plan->w0;
+        else if (slot == 2) s = &plan->y0;
+        else if (slot == 3 && plan->is_dual) s = &plan->w1;
+        else if (slot == 4 && plan->is_dual) s = &plan->y1;
+        if (!s->pb) {
+            return NULL;
+        }
+        IOSurfaceRef surf = CVPixelBufferGetIOSurface(s->pb);
+        if (!surf) {
+            return NULL;
+        }
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device_ptr;
+        MTLTextureDescriptor *desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                               width:(NSUInteger)s->cols
+                                                              height:(NSUInteger)s->rows
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surf plane:0];
+        return (__bridge_retained void *)tex;
+    }
+}
+
+void dubu_ane_release_objc_object(void *obj) {
+    if (obj) {
+        CFRelease(obj);
     }
 }

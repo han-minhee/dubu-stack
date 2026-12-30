@@ -38,6 +38,45 @@ pub trait GemmExecutor: Send + Sync {
         false
     }
 
+    /// Returns `true` when this executor supports native quantized weight graphs (`W4A16` / `INT4` / `W8A8`).
+    fn supports_quantized_gemm(&self, _dtype: DType) -> bool {
+        false
+    }
+
+    /// Execute `Y[batch, rows] = X[batch, cols] * dequant(W_q4)^T` using block-quantized 4-bit weights.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_f32_with_q4_weights(
+        &self,
+        _x_f32: &[f32],
+        _w_q4_packed: &[u8],
+        _w_scales_f16: &[u16],
+        _batch: usize,
+        _cols: usize,
+        _rows: usize,
+        _block_size: usize,
+    ) -> Result<Vec<f32>> {
+        Err(crate::npu::error::NpuError::UnsupportedDType(
+            "native Q4 quantized GEMM not supported by this NPU executor".into(),
+        ))
+    }
+
+    /// Execute `Y[batch, rows] = X[batch, cols] * dequant(W_q8)^T` using block-quantized INT8 weights.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_f32_with_q8_weights(
+        &self,
+        _x_f32: &[f32],
+        _w_q8: &[i8],
+        _w_scales_f16: &[u16],
+        _batch: usize,
+        _cols: usize,
+        _rows: usize,
+        _block_size: usize,
+    ) -> Result<Vec<f32>> {
+        Err(crate::npu::error::NpuError::UnsupportedDType(
+            "native Q8 quantized GEMM not supported by this NPU executor".into(),
+        ))
+    }
+
     /// Execute `Y[batch, rows] = X[batch, cols] * W[cols, rows]` in IEEE-754 `f16` bits (`u16`).
     fn gemm_f16(
         &self,
@@ -639,6 +678,55 @@ impl NpuSession {
         }
     }
 
+    /// Compute token-dimension (`M`-split) `(m_gpu, m_npu)` partition for overlapping a single
+    /// prefill GEMM across GPU and NPU weighted by calibrated throughput and handoff overhead.
+    /// Returns `None` when splitting is disabled or predicted not to beat GPU-only execution.
+    pub fn compute_m_split(
+        &self,
+        dtype: DType,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(usize, usize)> {
+        if batch < 2
+            || !self.config.parallel_split
+            || !self.should_parallel_split_gemm(dtype, batch, rows, cols)
+        {
+            return None;
+        }
+        let g_gf = self.calibration.gpu_prefill_gflops.max(1.0);
+        let n_gf = self.calibration.npu_prefill_gflops;
+        if !n_gf.is_finite() || n_gf <= 0.0 {
+            return None;
+        }
+        let align = match self.capability.backend {
+            NpuBackendKind::AmdXrt => 64usize,
+            NpuBackendKind::QualcommQnnHtp | NpuBackendKind::IntelOpenVino => 32usize,
+            _ => 16usize,
+        };
+        let npu_share = n_gf / (g_gf + n_gf);
+        let raw_npu = ((batch as f64) * npu_share).round() as usize;
+        let m_npu =
+            ((raw_npu / align) * align).clamp(align.min(batch / 2), batch.saturating_sub(1));
+        if m_npu == 0 || m_npu >= batch {
+            return None;
+        }
+        let m_gpu = batch - m_npu;
+        let flop_per_tok = 2.0 * (rows as f64) * (cols as f64);
+        let t_gpu_only_us = (flop_per_tok * (batch as f64)) / (g_gf * 1.0e3);
+        let t_gpu_slice_us = (flop_per_tok * (m_gpu as f64)) / (g_gf * 1.0e3);
+        let t_npu_slice_us =
+            self.calibration.handoff_overhead_us + (flop_per_tok * (m_npu as f64)) / (n_gf * 1.0e3);
+        let t_split_us = t_gpu_slice_us.max(t_npu_slice_us);
+        if self.config.mode == NpuMode::Prefill
+            || t_split_us * self.config.effective_min_speedup_ratio() < t_gpu_only_us
+        {
+            Some((m_gpu, m_npu))
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_gemm_q8_0_soa(
         &self,
@@ -1197,5 +1285,33 @@ mod tests {
             ..Default::default()
         });
         assert!(off_session.should_skip_warmup_calibration());
+    }
+
+    #[test]
+    fn compute_m_split_weights_slices_and_respects_alignment() {
+        let mut session = NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Prefill,
+            parallel_split: true,
+            prefill_min_batch: 16,
+            ..Default::default()
+        });
+        session.calibration.gpu_prefill_gflops = 4000.0;
+        session.calibration.npu_prefill_gflops = 4000.0;
+        session.calibration.handoff_overhead_us = 0.0;
+        let split = session.compute_m_split(DType::Q8_0, 256, 4096, 4096);
+        assert_eq!(split, Some((128, 128)));
+
+        session.calibration.gpu_prefill_gflops = 9000.0;
+        session.calibration.npu_prefill_gflops = 3000.0;
+        let (mg, mn) = session
+            .compute_m_split(DType::Q8_0, 256, 4096, 4096)
+            .expect("25/75 split");
+        assert_eq!(mg + mn, 256);
+        assert!(mg > mn);
+
+        // Disabled when parallel_split is false or batch is 1.
+        assert_eq!(session.compute_m_split(DType::Q8_0, 1, 4096, 4096), None);
+        session.config.parallel_split = false;
+        assert_eq!(session.compute_m_split(DType::Q8_0, 256, 4096, 4096), None);
     }
 }

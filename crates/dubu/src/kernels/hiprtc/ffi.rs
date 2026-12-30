@@ -8,7 +8,27 @@ pub type HipModule = *mut c_void;
 pub type HipFunction = *mut c_void;
 pub type HipDevicePtr = *mut c_void;
 pub type HipEvent = *mut c_void;
+pub type HipExternalMemory = *mut c_void;
 pub type HiprtcProgram = *mut c_void;
+
+pub const HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: c_int = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipExternalMemoryHandleDesc {
+    pub handle_type: c_int,
+    pub fd: c_int,
+    pub size: u64,
+    pub flags: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipExternalMemoryBufferDesc {
+    pub offset: u64,
+    pub size: u64,
+    pub flags: c_uint,
+}
 
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_ERROR_NOT_READY: HipError = 600;
@@ -110,6 +130,21 @@ pub struct HipApi {
         Option<unsafe extern "C" fn(event: HipEvent, stream: HipStream) -> HipError>,
     pub hip_event_query: Option<unsafe extern "C" fn(event: HipEvent) -> HipError>,
     pub hip_event_synchronize: Option<unsafe extern "C" fn(event: HipEvent) -> HipError>,
+    pub hip_import_external_memory: Option<
+        unsafe extern "C" fn(
+            ext_mem_out: *mut HipExternalMemory,
+            mem_handle_desc: *const HipExternalMemoryHandleDesc,
+        ) -> HipError,
+    >,
+    pub hip_external_memory_get_mapped_buffer: Option<
+        unsafe extern "C" fn(
+            dev_ptr: *mut *mut c_void,
+            ext_mem: HipExternalMemory,
+            buffer_desc: *const HipExternalMemoryBufferDesc,
+        ) -> HipError,
+    >,
+    pub hip_destroy_external_memory:
+        Option<unsafe extern "C" fn(ext_mem: HipExternalMemory) -> HipError>,
 }
 
 // SAFETY: Loaded shared library handles and function pointers are process-global and thread-safe.
@@ -201,6 +236,12 @@ impl HipApi {
                 hip_event_record: try_load_sym(hip_lib, "hipEventRecord"),
                 hip_event_query: try_load_sym(hip_lib, "hipEventQuery"),
                 hip_event_synchronize: try_load_sym(hip_lib, "hipEventSynchronize"),
+                hip_import_external_memory: try_load_sym(hip_lib, "hipImportExternalMemory"),
+                hip_external_memory_get_mapped_buffer: try_load_sym(
+                    hip_lib,
+                    "hipExternalMemoryGetMappedBuffer",
+                ),
+                hip_destroy_external_memory: try_load_sym(hip_lib, "hipDestroyExternalMemory"),
             })
         }
     }

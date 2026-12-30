@@ -29,4 +29,4 @@ pub use probe::{
     probe_npu,
 };
 pub use registry::{Provider, ProviderRegistry};
-pub use subgraph::{NpuGemmSubgraph, NpuQueue, default_prefill_shape_buckets};
+pub use subgraph::{NpuFusedFfnSubgraph, NpuGemmSubgraph, NpuQueue, default_prefill_shape_buckets};

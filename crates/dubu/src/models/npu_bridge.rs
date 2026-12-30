@@ -516,6 +516,78 @@ fn read_x_for_npu(
     Some(x_h)
 }
 
+/// Execute a single linear projection split along the token (`M`) dimension concurrently across
+/// GPU (`[0..m_gpu]`) and NPU (`[m_gpu..batch]`) when calibrated throughput predicts overlap speedup.
+/// Returns `true` when executed via `M`-split, or `false` so the caller falls through cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn try_linear_m_split_gpu_npu(
+    dev: &Device,
+    npu: Option<&NpuSession>,
+    weight: &WeightMatrix,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    partial_scratch: &GpuBuffer,
+    batch: usize,
+    x_is_pre_fwht: bool,
+) -> bool {
+    let Some(session) = npu else {
+        return false;
+    };
+    if !session.supports_f16_gemm() {
+        return false;
+    }
+    let rows = weight.rows();
+    let cols = weight.cols();
+    let Some((m_gpu, m_npu)) = session.compute_m_split(DType::F16, batch, rows, cols) else {
+        return false;
+    };
+    let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
+        return false;
+    };
+    let Some(x_full) = read_x_for_npu(
+        dev,
+        x,
+        batch,
+        cols,
+        x_is_pre_fwht,
+        weight.expects_fwht_input(),
+    ) else {
+        return false;
+    };
+    let x_npu = &x_full[m_gpu * cols..batch * cols];
+    let x_gpu_slice = dev.empty_f32(m_gpu * cols);
+    let out_gpu_slice = dev.empty_f32(m_gpu * rows);
+    crate::models::arch::copy_slice(dev, x, &x_gpu_slice, 0, 0, m_gpu * cols);
+
+    let npu_res: Option<Vec<f32>> = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            session.try_gemm_f32_with_f16_weights_split(
+                weight.dtype(),
+                x_npu,
+                &w_kn,
+                m_npu,
+                rows,
+                cols,
+            )
+        });
+        if x_is_pre_fwht {
+            weight.linear_pre_fwht(dev, &x_gpu_slice, &out_gpu_slice, partial_scratch, m_gpu);
+        } else {
+            weight.linear(dev, &x_gpu_slice, &out_gpu_slice, partial_scratch, m_gpu);
+        }
+        let _ = dev.sync();
+        h.join().ok().flatten()
+    });
+    let Some(res_npu) = npu_res else {
+        return false;
+    };
+    crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
+    let tmp_npu = dev.create_f32(&res_npu);
+    crate::models::arch::copy_slice(dev, &tmp_npu, out, 0, m_gpu * rows, res_npu.len());
+    session.record_concurrent_branch_op();
+    true
+}
+
 /// Attempt to execute `out = x * weight^T` on the active [`NpuSession`], returning `true` if
 /// NPU execution succeeded and wrote `out` back to GPU.
 pub fn try_linear_npu(

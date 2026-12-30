@@ -1561,6 +1561,103 @@ pub mod linux_xrt {
             &self.xclbin_path
         }
 
+        /// Probe whether a BO can be imported into ROCm HIP via `hipImportExternalMemory`
+        /// (preferred zero-copy `dma-buf` path) or mapped via `hipHostRegister(MAPPED)` fallback.
+        /// Returns `"dmabuf"`, `"host_mapped"`, or `"host_copy"`.
+        #[cfg(not(feature = "hip"))]
+        pub fn probe_hip_interop_mode(&self, _bytes: usize) -> &'static str {
+            "host_copy"
+        }
+
+        /// Probe whether a BO can be imported into ROCm HIP via `hipImportExternalMemory`
+        /// (preferred zero-copy `dma-buf` path) or mapped via `hipHostRegister(MAPPED)` fallback.
+        /// Returns `"dmabuf"`, `"host_mapped"`, or `"host_copy"`.
+        #[cfg(feature = "hip")]
+        pub fn probe_hip_interop_mode(&self, bytes: usize) -> &'static str {
+            let Some(api) = crate::kernels::hiprtc::ffi::get_api() else {
+                return "host_copy";
+            };
+            let Ok(mut st) = self.state.lock() else {
+                return "host_copy";
+            };
+            let fns = Arc::clone(&st.fns);
+            let ctx = st.ctx;
+            let grp = st.grp_x;
+            let sz = bytes.max(4096);
+            if st.bo_x.ensure(&fns, ctx, grp, sz).is_err() {
+                return "host_copy";
+            }
+            if let (Some(import_fn), Some(map_fn), Some(destroy_fn)) = (
+                api.hip_import_external_memory,
+                api.hip_external_memory_get_mapped_buffer,
+                api.hip_destroy_external_memory,
+            ) {
+                let fd = unsafe { (fns.bo_export)(st.bo_x.handle) };
+                if fd >= 0 {
+                    let hdesc = crate::kernels::hiprtc::ffi::HipExternalMemoryHandleDesc {
+                        handle_type:
+                            crate::kernels::hiprtc::ffi::HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+                        fd,
+                        size: sz as u64,
+                        flags: 0,
+                    };
+                    let mut ext: crate::kernels::hiprtc::ffi::HipExternalMemory =
+                        std::ptr::null_mut();
+                    let rc = unsafe { import_fn(&raw mut ext, &raw const hdesc) };
+                    if rc == crate::kernels::hiprtc::ffi::HIP_SUCCESS && !ext.is_null() {
+                        let bdesc = crate::kernels::hiprtc::ffi::HipExternalMemoryBufferDesc {
+                            offset: 0,
+                            size: sz as u64,
+                            flags: 0,
+                        };
+                        let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                        let rc2 = unsafe { map_fn(&raw mut dptr, ext, &raw const bdesc) };
+                        unsafe {
+                            let _ = destroy_fn(ext);
+                        }
+                        if rc2 == crate::kernels::hiprtc::ffi::HIP_SUCCESS && !dptr.is_null() {
+                            return "dmabuf";
+                        }
+                    } else {
+                        unsafe { libc::close(fd) };
+                    }
+                }
+            }
+            if let (Some(reg_fn), Some(unreg_fn), Some(get_dev_fn)) = (
+                api.hip_host_register,
+                api.hip_host_unregister,
+                api.hip_host_get_device_pointer,
+            ) {
+                let rc = unsafe {
+                    reg_fn(
+                        st.bo_x.ptr.cast(),
+                        sz,
+                        crate::kernels::hiprtc::ffi::HIP_HOST_REGISTER_MAPPED,
+                    )
+                };
+                if rc == crate::kernels::hiprtc::ffi::HIP_SUCCESS {
+                    let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let rc2 = unsafe { get_dev_fn(&raw mut dptr, st.bo_x.ptr.cast(), 0) };
+                    unsafe {
+                        let _ = unreg_fn(st.bo_x.ptr.cast());
+                    }
+                    if rc2 == crate::kernels::hiprtc::ffi::HIP_SUCCESS && !dptr.is_null() {
+                        return "host_mapped";
+                    }
+                }
+            }
+            "host_copy"
+        }
+
+        fn packed_w_cache_key(w_key: u64, k_pad: usize, n_pad: usize) -> crate::npu::ArtifactKey {
+            crate::npu::ArtifactKey {
+                model_sha256: format!("xdna2_w_{w_key:016x}"),
+                hw_fingerprint: "amd-xdna2-aie2p".to_owned(),
+                shape_bucket: format!("k{k_pad}_n{n_pad}"),
+                quant_tag: "bfp16ebs8".to_owned(),
+            }
+        }
+
         /// Export the X BO as a Linux `dma-buf` fd (returns `fd >= 0` for ROCm HIP interop check).
         pub fn test_export_dmabuf(&self, bytes: usize) -> Result<i32> {
             let mut st = self
@@ -1678,7 +1775,22 @@ pub mod linux_xrt {
                 };
                 slot.ensure(&fns, ctx, grp_w, w_bytes)?;
                 let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
-                pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                let art_cache =
+                    crate::npu::ArtifactCache::new(crate::npu::ArtifactCache::default_cache_dir());
+                let art_key = Self::packed_w_cache_key(w_key, k_pad, n_pad);
+                if let Ok(Some(hit)) = art_cache.get(&art_key)
+                    && hit.payload.len() == w_bytes
+                {
+                    w_slice.copy_from_slice(&hit.payload);
+                } else {
+                    pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                    if w_bytes <= 64 * 1024 * 1024 {
+                        let _ = art_cache.put(&crate::npu::CompiledArtifact {
+                            key: art_key,
+                            payload: w_slice.to_vec(),
+                        });
+                    }
+                }
                 let rc_w = unsafe { (fns.bo_sync)(slot.handle, 1) };
                 if rc_w != 0 {
                     unsafe { (fns.bo_free)(slot.handle) };
