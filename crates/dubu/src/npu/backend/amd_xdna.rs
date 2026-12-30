@@ -2731,6 +2731,31 @@ pub mod linux_xrt {
             }
         }
 
+        #[cfg(feature = "hip")]
+        fn try_gemm_gpu_buffers_ex(
+            &self,
+            dev: &crate::kernels::Device,
+            x: &crate::kernels::GpuBuffer,
+            out: &crate::kernels::GpuBuffer,
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> crate::npu::backend::ZeroCopyGemmStatus {
+            match self.try_exec_hip_buffers(dev, x, out, w_kn_f16, batch, cols, rows) {
+                Ok(true) => crate::npu::backend::ZeroCopyGemmStatus::Executed,
+                Ok(false) => crate::npu::backend::ZeroCopyGemmStatus::Unavailable,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("outlier guard") || msg.contains("bfp16ebs8") {
+                        crate::npu::backend::ZeroCopyGemmStatus::NumericalDecline
+                    } else {
+                        crate::npu::backend::ZeroCopyGemmStatus::Unavailable
+                    }
+                }
+            }
+        }
+
         fn gemm_f16(
             &self,
             x_f16: &[u16],

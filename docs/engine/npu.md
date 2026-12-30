@@ -13,11 +13,12 @@ Every target UMA platform pairs an integrated GPU with an on-die NPU on the same
 
 Single-token decode (`batch == 1`) is memory-bandwidth-bound and stays on the GPU. `dubu::npu` targets compute-bound and parallel work:
 
-- **Prefill and parallel split (`npu.mode=prefill|hybrid`):** Offloads large GEMMs (`batch >= npu.prefill_min_batch`) and overlaps `Gate || Up`, `K || V`, and MoE shared experts alongside the GPU. Automatic cost gating and a Hexagon VTCM spill guard prevent slowdowns on small shapes.
-- **Speculative drafting (`npu.mode=draft|hybrid`):** Generates `1..=K` drafts via a local eco-mode model, an external draft server (`npu.draft_url` with `npu.async_draft`), or n-grams, then verifies them in one GPU pass with exact KV rollback.
-- **Eco mode and overflow (`npu.mode=eco`):** Favors NPU execution for battery-constrained devices or tail layers exceeding WDDM GPU heap limits (`--npu-overflow-layers`).
-- **Zero-copy, quantized graphs, and safety guards:** Persistent host/device staging avoids repeated copies. QNN and OpenVINO support quantized `MatMulNBits`/`W4A16`/`W8A8` graphs with automatic FP16 fallback (`DUBU_NPU_QUANT_GRAPHS=0` disables). An outlier guard rejects extreme activations on XDNA 2 `bfp16ebs8` (`DUBU_XDNA_DISABLE_OUTLIER_GUARD=1` opts out) and a circuit breaker falls back cleanly to GPU after consecutive declines.
-- **Non-blocking startup & CPU MoE:** `npu.mode=auto` skips cold-prompt dequant stalls (`DUBU_NPU_SYNC_DEQUANT=1` forces sync; `DUBU_NPU_PREWARM=1` prewarms at load). Cold host-spilled MoE experts run on CPU with grouped 4-token SIMD (`AVX-512F`, `AVX2+FMA+F16C`, `ARM64 NEON+DotProd`), controlled by `DUBU_HYBRID_CPU_MOE=auto|1|0`.
+- **Prefill and parallel split (`npu.mode=prefill|hybrid`):** Offloads large GEMMs (`batch >= npu.prefill_min_batch`) and overlaps `Gate || Up`, `K || V`, and MoE shared experts (`SharedExpert || RoutedMoE` inside `PackedMoe`) alongside the GPU across all 11 supported LLM architectures (`Standard`, `Gemma4`, `Qwen4`, `DeepSeekV41`, `Ernie55`, `Hy4Flash`, `Inkling2`, `Ling3`, `MiniMaxM3`, `MuseGlimmer`, `NemoChonk`), plus cached transposed FP16 weights for EarVAE. Reusable `NpuSliceScratch` buffers eliminate per-projection GPU allocations. Automatic cost gating and a Hexagon VTCM spill guard prevent slowdowns on small shapes.
+- **Power-Pareto coordination (`npu.power_profile`, `npu.power_budget_watts`):** Profiles live power, energy, thermal, and battery state (`EnergyMeter` / `sample_power_telemetry`: Linux `amdgpu` PPT / `amdxdna` / `intel_vpu` / RAPL / `power_supply`, macOS `pmset` + thermal level, Windows `GetSystemPowerStatus`). Shared-SoC `ContentionKind::PackageTdp` coupling applies DVFS derating in `solve_hetero_m_split_pareto()` across four operating profiles: `max-perf`, `balanced` (default EDP knee; auto-shifts to `eco` on battery or thermal throttle), `max-efficiency`, and `eco`. Backends map the active profile to native clock/power modes (OpenVINO `PERFORMANCE_HINT`/`NPU_TURBO`, QNN `htp_performance_mode`, XDNA 2 concurrent-split gating in `eco`).
+- **Speculative drafting (`npu.mode=draft|hybrid`):** Generates `1..=K` drafts via a local eco-mode model, an external draft server (`npu.draft_url` with `npu.async_draft`), or n-grams, then verifies them in one GPU pass with exact KV rollback. Optional MoE-Spec global expert budgeting (`engine.speculative.expert_budget`) caps unique routed experts during verification and remaps dropped slots cleanly.
+- **Eco mode and overflow (`npu.mode=eco`):** Favors NPU execution for battery-constrained devices (disabling concurrent GPU+NPU power spikes) or tail layers exceeding WDDM GPU heap limits (`--npu-overflow-layers`). On AMD XDNA 2, `eco` runs native `bfp16ebs8` (`max_abs_err ≈ 0.008`), which can shift greedy output on outlier-sensitive MoE/DeltaNet models compared to `auto`/`hybrid` (exact greedy parity).
+- **Zero-copy, quantized graphs, and safety guards:** Persistent host/device staging avoids repeated copies. QNN and OpenVINO support quantized `MatMulNBits`/`W4A16`/`W8A8` graphs with automatic FP16 fallback (`DUBU_NPU_QUANT_GRAPHS=0` disables). An outlier guard rejects extreme activations on XDNA 2 `bfp16ebs8` (`DUBU_XDNA_DISABLE_OUTLIER_GUARD=1` opts out); `ZeroCopyGemmStatus::NumericalDecline` fast-skips wasted GPU→CPU readbacks and a circuit breaker falls back cleanly to GPU after consecutive declines.
+- **Non-blocking startup & CPU MoE:** `npu.mode=auto` skips cold-prompt dequant stalls (`DUBU_NPU_SYNC_DEQUANT=1` forces sync; `DUBU_NPU_PREWARM=1` runs uncapped sync prewarm across all 11 architectures; `npu.prewarm_budget_ms > 0` caps prewarm wall time). Cold host-spilled MoE experts run on CPU with grouped 4-token SIMD (`AVX-512F`, `AVX2+FMA+F16C`, `ARM64 NEON+DotProd`), controlled by `DUBU_HYBRID_CPU_MOE=auto|1|0`.
 - **Optional overrides:** Force fused FFN subgraphs with `DUBU_NPU_FUSED_FFN=1`, enable per-stage timing with `DUBU_NPU_PROFILE=1`, and load custom accelerators via `DUBU_ACCEL_ABI_V1` (`DUBU_ACCEL_PLUGINS` or `~/.local/share/dubu/plugins`).
 
 ## Supported backends & runtime setup
@@ -60,8 +61,8 @@ dubu bench hardware npu --save-calibration
 # Automatic offload (default)
 dubu -s npu.mode=auto run -m model.gguf -p "Hello"
 
-# Concurrent split with external draft server and capped FP16 weight RAM
-dubu -s npu.mode=hybrid -s npu.parallel_split=true \
+# Concurrent split with external draft server, power profile, and capped FP16 weight RAM
+dubu -s npu.mode=hybrid -s npu.power_profile=balanced -s npu.parallel_split=true \
   -s npu.draft_url=http://127.0.0.1:52625 -s npu.async_draft=true \
   -s npu.max_ram_mb=2048 run -m target.gguf -p "Explain UMA"
 ```

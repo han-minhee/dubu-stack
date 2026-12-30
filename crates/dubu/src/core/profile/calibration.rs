@@ -207,13 +207,15 @@ impl HardwareCalibration {
         latency_us: f64,
     ) {
         self.schema_version = self.schema_version.max(Self::CURRENT_SCHEMA_VERSION);
-        self.tiers.get_or_insert_with(Vec::new).push(TierCalibration {
-            tier_name: tier_name.into(),
-            backing_kind: backing_kind.into(),
-            read_gbs,
-            write_gbs,
-            latency_us,
-        });
+        self.tiers
+            .get_or_insert_with(Vec::new)
+            .push(TierCalibration {
+                tier_name: tier_name.into(),
+                backing_kind: backing_kind.into(),
+                read_gbs,
+                write_gbs,
+                latency_us,
+            });
     }
 
     /// Append a measured v3 accelerator entry and bump `schema_version` to v3.
@@ -354,8 +356,8 @@ impl HardwareCalibration {
 
         let prefer_hetero_prefill = self.accelerators.as_ref().is_some_and(|accels| {
             accels.iter().any(|a| {
-                let accel_tflops = positive_finite(a.fp16_tflops)
-                    .max(positive_finite(a.int8_tops) * 0.5);
+                let accel_tflops =
+                    positive_finite(a.fp16_tflops).max(positive_finite(a.int8_tops) * 0.5);
                 if accel_tflops <= 0.0 {
                     return false;
                 }
@@ -553,7 +555,8 @@ mod tests {
 
     #[test]
     fn v3_roundtrips_and_synthesizes_hints_for_unseen_hardware() {
-        let mut cal = HardwareCalibration::new_v3("synth_2030_soc", "Acme TensorPod X9", 640.0, 580.0);
+        let mut cal =
+            HardwareCalibration::new_v3("synth_2030_soc", "Acme TensorPod X9", 640.0, 580.0);
         cal.measured_tflops_fp16 = Some(160.0);
         cal.measured_tflops_int8 = Some(320.0);
         cal.cpu = Some(CpuCalibration {

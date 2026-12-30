@@ -285,7 +285,7 @@ impl NpuFusedFfnSubgraph {
             for i in 0..h {
                 xn[i] = row[i] * inv * norm_w[i];
             }
-            for o in 0..inter {
+            for (o, mid_slot) in mid.iter_mut().enumerate().take(inter) {
                 let mut g = 0.0f32;
                 let mut u = 0.0f32;
                 let off = o * h;
@@ -294,16 +294,16 @@ impl NpuFusedFfnSubgraph {
                     u += xn[i] * w_up[off + i];
                 }
                 let silu = g / (1.0f32 + (-g).exp());
-                mid[o] = silu * u;
+                *mid_slot = silu * u;
             }
             let out_row = &mut out[b * h..(b + 1) * h];
-            for i in 0..h {
+            for (i, out_slot) in out_row.iter_mut().enumerate().take(h) {
                 let mut acc = 0.0f32;
                 let off = i * inter;
                 for o in 0..inter {
                     acc += mid[o] * w_down[off + o];
                 }
-                out_row[i] = acc;
+                *out_slot = acc;
             }
         }
         out

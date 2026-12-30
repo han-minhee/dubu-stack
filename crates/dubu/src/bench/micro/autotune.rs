@@ -307,7 +307,10 @@ pub fn run_hardware_autotune(
     let peak_bw = dev.profile.estimated_bandwidth_gbs.max(1e-6);
     let peak_tf = dev.profile.estimated_tflops_fp16.max(1e-6);
 
-    println!("=== DUBU Hardware Autotune (schema v{}) ===", HardwareCalibration::CURRENT_SCHEMA_VERSION);
+    println!(
+        "=== DUBU Hardware Autotune (schema v{}) ===",
+        HardwareCalibration::CURRENT_SCHEMA_VERSION
+    );
     println!(
         "  Adapter          : {} ({}, fingerprint={})",
         dev.profile.name, dev.profile.backend_name, dev.fingerprint
@@ -482,12 +485,12 @@ pub fn run_hardware_autotune(
                 let iso_s = t_iso.elapsed().as_secs_f64().max(1e-9) / iso_iters as f64;
                 let npu_tf = (flops / iso_s) / 1e12;
                 let after = session.stats();
-                let d_handoff = after.handoff_us.saturating_sub(before.handoff_us) as f64
-                    / iso_iters as f64;
+                let d_handoff =
+                    after.handoff_us.saturating_sub(before.handoff_us) as f64 / iso_iters as f64;
                 let dispatch_us = if d_handoff > 0.0 {
                     d_handoff
                 } else {
-                    session.calibration.handoff_overhead_us
+                    session.calibration_snapshot().handoff_overhead_us
                 };
 
                 // Concurrent GPU || NPU pass when within budget.
@@ -517,7 +520,8 @@ pub fn run_hardware_autotune(
                     eta = (conc_tf / denom).clamp(0.0, 1.5);
                 }
 
-                let mb = ((m * AUTOTUNE_K + AUTOTUNE_K * AUTOTUNE_N) * 2) as f64 / (1024.0 * 1024.0);
+                let mb =
+                    ((m * AUTOTUNE_K + AUTOTUNE_K * AUTOTUNE_N) * 2) as f64 / (1024.0 * 1024.0);
                 let handoff_us_per_mb = if mb > 0.0 { dispatch_us / mb } else { 0.0 };
                 let zero_copy = session.capability.zero_copy != crate::core::NpuZeroCopyKind::None;
                 cal.push_accelerator_metrics(
@@ -554,7 +558,10 @@ pub fn run_hardware_autotune(
         hints.cpu_moe_crossover_bw_gbs,
         hints.prefer_hetero_prefill,
     );
-    println!("  Elapsed          : {:.2} s", t_suite.elapsed().as_secs_f64());
+    println!(
+        "  Elapsed          : {:.2} s",
+        t_suite.elapsed().as_secs_f64()
+    );
 
     if save {
         let path = cal.save_cached()?;

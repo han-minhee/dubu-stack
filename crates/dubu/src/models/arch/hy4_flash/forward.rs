@@ -656,18 +656,7 @@ pub(super) fn gpu_forward_hy4_flash_core(
     if run_embed {
         let t_e = Instant::now();
         hy4_embed_tokens_into_cur(dev, cfg, token_embd, tokens, scratch, tp_dist)?;
-        for s in 0..hc {
-            for t in 0..batch {
-                copy_slice(
-                    dev,
-                    &scratch.hy4_cur,
-                    &scratch.x,
-                    t * h,
-                    (t * hc + s) * h,
-                    h,
-                );
-            }
-        }
+        hyperconn::hc_expand_init(dev, &scratch.hy4_cur, &scratch.x, batch, hc, h);
         if sync_prof && let Some(sc) = scoped.as_deref_mut() {
             let _ = dev.sync();
             sc.profile.embed_ms = t_e.elapsed().as_secs_f64() * 1e3;

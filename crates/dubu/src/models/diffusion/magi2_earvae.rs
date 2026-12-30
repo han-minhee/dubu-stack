@@ -1982,17 +1982,33 @@ impl GpuEarVaeDecoder {
                 crate::npu::lane::NpuLaneKind::Audio,
                 crate::core::DType::F16,
             )
-            && let (Ok(x_h), Ok(w_h)) = (self.dev.read_f32(x), self.dev.read_f32(w))
+            && let Ok(x_h) = self.dev.read_f32(x)
             && x_h.len() == rows * id
-            && w_h.len() == od * id
         {
-            let mut w_kn = vec![0u16; id * od];
-            for r in 0..od {
-                for c in 0..id {
-                    w_kn[c * od + r] = half::f16::from_f32(w_h[r * id + c]).to_bits();
-                }
-            }
-            if let Some(mut y) = try_earvae_linear_npu(session, &x_h, &w_kn, rows, od, id) {
+            // Cache transposed [K, N] FP16 weight inside NpuSession instead of reading & transposing every call.
+            let w_key = (w as *const GpuBuffer as usize as u64)
+                ^ ((od as u64).rotate_left(17))
+                ^ ((id as u64).rotate_left(37));
+            let expected_bytes = (od as u64).saturating_mul(id as u64).saturating_mul(2);
+            let w_kn_opt = session
+                .get_or_pin_f16_object(crate::objects::ObjectId(w_key), expected_bytes, || {
+                    let w_h = self.dev.read_f32(w).map_err(|e| e.to_string())?;
+                    if w_h.len() != od * id {
+                        return Err("ear_vae weight length mismatch".into());
+                    }
+                    let mut w_kn = vec![0u16; id * od];
+                    for r in 0..od {
+                        for c in 0..id {
+                            w_kn[c * od + r] = half::f16::from_f32(w_h[r * id + c]).to_bits();
+                        }
+                    }
+                    Ok(w_kn)
+                })
+                .ok()
+                .flatten();
+            if let Some(w_kn) = w_kn_opt
+                && let Some(mut y) = try_earvae_linear_npu(session, &x_h, &w_kn, rows, od, id)
+            {
                 if let Some(bias_buf) = b
                     && let Ok(bias) = self.dev.read_f32(bias_buf)
                     && bias.len() == od

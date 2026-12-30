@@ -702,6 +702,31 @@ pub fn gpu_forward_ffn_with_npu(
                 prof.router_ms += t0.elapsed().as_secs_f64() * 1e3;
             }
 
+            if batch > 1
+                && !dev.is_capturing()
+                && let Some(b_exp) = scratch.moe_spec_expert_budget
+                && scratch.q4_moe_top_idx.len >= batch * k
+                && scratch.q4_moe_top_w.len >= batch * k
+                && let (Ok(mut top_idx), Ok(mut top_w)) = (
+                    dev.read_u32(&scratch.q4_moe_top_idx.slice_elems(0, batch * k)),
+                    dev.read_f32(&scratch.q4_moe_top_w.slice_elems(0, batch * k)),
+                )
+            {
+                let before_w = top_w.clone();
+                super::apply_moe_spec_expert_budget(
+                    &mut top_idx,
+                    &mut top_w,
+                    batch,
+                    k,
+                    cfg.n_experts,
+                    b_exp,
+                );
+                if top_w != before_w {
+                    dev.write_u32_inplace(&scratch.q4_moe_top_idx, &top_idx);
+                    dev.write_f32_inplace(&scratch.q4_moe_top_w, &top_w);
+                }
+            }
+
             let (act_kind, p0, p1) = match cfg.frontier.ffn_activation {
                 FfnActivation::SwiGlu => (0u32, 0.0f32, 0.0f32),
                 FfnActivation::SwiGluOai => (
@@ -727,6 +752,114 @@ pub fn gpu_forward_ffn_with_npu(
 
             let router_preserves_q8 = matches!(router, WeightMatrix::F32 { .. });
             let prequant_shexp = prequant_x_q8 && router_preserves_q8;
+
+            // Concurrent Shared Expert (NPU) || Routed MoE (GPU) when weights are cached and
+            // parallel split is approved (avoids serializing shared expert before routed MoE).
+            let mut concurrent_sh_out: Option<Vec<f32>> = None;
+            let concurrent_sh_attempted = if batch > 1
+                && shared_gate_inp.is_none()
+                && let (Some(n), Some(sg), Some(su), Some(sd)) =
+                    (npu_prefill, shared_gate, shared_up, shared_down)
+                && n.should_parallel_split_gemm(
+                    crate::core::DType::F16,
+                    batch,
+                    sg.rows(),
+                    sg.cols(),
+                )
+                && let Some(sh_weights) =
+                    crate::models::npu_bridge::prepare_shared_expert_weights(dev, n, sg, su, sd)
+            {
+                let x_host_opt = dev.read_f32(&inp.slice_elems(0, batch * h)).ok();
+                if let Some(x_host) = x_host_opt {
+                    let use_geglu = cfg.frontier.ffn_activation == FfnActivation::GeGlu;
+                    let mut gpu_res = Ok(false);
+                    std::thread::scope(|s| {
+                        let h_npu = s.spawn(|| {
+                            crate::models::npu_bridge::run_shared_expert_host(
+                                n,
+                                &x_host,
+                                sg,
+                                su,
+                                sd,
+                                &sh_weights,
+                                batch,
+                                use_geglu,
+                            )
+                        });
+                        gpu_res = gpu_forward_packed_moe_exec(
+                            dev,
+                            gate,
+                            up,
+                            down,
+                            inp,
+                            out_buf,
+                            batch,
+                            h,
+                            *d_ff_local,
+                            k,
+                            act_kind,
+                            p0,
+                            p1,
+                            None,
+                            None,
+                            moe_prof.as_deref_mut(),
+                            scratch,
+                        );
+                        let _ = dev.sync();
+                        concurrent_sh_out = h_npu.join().ok().flatten();
+                    });
+                    gpu_res?;
+                    if let Some(sh_vec) = concurrent_sh_out.as_ref() {
+                        ExecutionScratch::ensure_gpu_f32(
+                            dev,
+                            &mut scratch.hy4_shexp_out,
+                            batch * h,
+                        );
+                        let sh_buf = scratch.hy4_shexp_out.clone();
+                        let tmp = dev.create_f32(sh_vec);
+                        copy_slice(dev, &tmp, &sh_buf, 0, 0, sh_vec.len().min(batch * h));
+                        add_inplace(dev, out_buf, &sh_buf, batch * h);
+                        return Ok(());
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if concurrent_sh_attempted {
+                // GPU routed MoE already ran; finish shared expert on GPU since NPU returned None.
+                if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
+                    let sh_inter = sg.rows();
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_shexp_out, batch * h);
+                    let sh_out = scratch.hy4_shexp_out.clone();
+                    let g_buf = scratch.gate.clone();
+                    let u_buf = scratch.up.clone();
+                    linear_normed_group_prequant_fwht(
+                        dev,
+                        scratch,
+                        inp,
+                        batch,
+                        h,
+                        prequant_shexp,
+                        &[(sg, &g_buf), (su, &u_buf)],
+                    );
+                    apply_ffn_activation_gpu(
+                        dev,
+                        cfg,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * sh_inter,
+                    );
+                    linear_blocksum(dev, scratch, sd, &g_buf, &sh_out, batch);
+                    add_inplace(dev, out_buf, &sh_out, batch * h);
+                }
+                return Ok(());
+            }
+
             let (sh_out_opt, sh_gate_opt) =
                 if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
                     let t_sh = moe_prof.as_ref().map(|_| std::time::Instant::now());

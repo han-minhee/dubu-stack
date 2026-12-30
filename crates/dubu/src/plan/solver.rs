@@ -151,11 +151,7 @@ impl PlacementPlanner {
                     placed_bases.insert(unit.id);
                     placed_domain.insert(unit.id, cand.domain);
                     total_placed_bytes = total_placed_bytes.saturating_add(bytes);
-                    let requires_copy = if is_uma {
-                        false
-                    } else {
-                        !cand.is_aliased
-                    };
+                    let requires_copy = if is_uma { false } else { !cand.is_aliased };
                     decisions.push(ObjectPlacementDecision {
                         obj_id: unit.id,
                         domain: cand.domain,
@@ -181,14 +177,14 @@ impl PlacementPlanner {
                     for cand in tier_slice {
                         let phys_id = PhysicalAllocId(phys_seq);
                         if ledger
-                            .try_reserve(
-                                &ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                            .try_reserve(&ReservationTxn::new().push(
+                                ReservationOp::AllocatePhysical {
                                     phys_id,
                                     domain: cand.domain,
                                     bytes,
                                     kind,
-                                }),
-                            )
+                                },
+                            ))
                             .is_ok()
                         {
                             phys_seq += 1;

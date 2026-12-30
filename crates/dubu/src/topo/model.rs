@@ -95,7 +95,10 @@ impl BackingKind {
     }
 
     pub const fn is_storage(self) -> bool {
-        matches!(self, Self::Nvme | Self::CustomStorage | Self::Sata | Self::Hdd)
+        matches!(
+            self,
+            Self::Nvme | Self::CustomStorage | Self::Sata | Self::Hdd
+        )
     }
 
     pub const fn is_remote(self) -> bool {

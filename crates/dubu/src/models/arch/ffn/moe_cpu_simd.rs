@@ -2751,16 +2751,17 @@ mod tests {
         let (q4k_u, q4k_ud) = make_q4_k_raw_proj(&up_f32, n_exp, d_ff, in_dim);
         let (q4k_d, q4k_dd) = make_q4_k_raw_proj(&down_f32, n_exp, in_dim, d_ff);
 
-        let variants: Vec<(
-            &str,
-            &HostSpilledMoeProj,
-            &HostSpilledMoeProj,
-            &HostSpilledMoeProj,
-            &[f32],
-            &[f32],
-            &[f32],
+        type TrioVariant<'a> = (
+            &'a str,
+            &'a HostSpilledMoeProj,
+            &'a HostSpilledMoeProj,
+            &'a HostSpilledMoeProj,
+            &'a [f32],
+            &'a [f32],
+            &'a [f32],
             f32,
-        )> = vec![
+        );
+        let variants: Vec<TrioVariant<'_>> = vec![
             (
                 "F32",
                 &f32_trio.0,

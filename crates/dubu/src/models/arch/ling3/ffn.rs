@@ -22,6 +22,7 @@ pub(super) fn gpu_forward_ling3_ffn(
     batch: usize,
     can_graph: bool,
     scratch: &mut ExecutionScratch,
+    npu_prefill: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let h = cfg.hidden_size;
     let use_q8 = ling3_use_q8_blocksum(h);
@@ -37,6 +38,56 @@ pub(super) fn gpu_forward_ling3_ffn(
             let run_dense = |scratch: &mut ExecutionScratch| -> Result<()> {
                 let g_buf = scratch.gate.clone();
                 let u_buf = scratch.up.clone();
+                if batch > 1
+                    && let Some(n) = npu_prefill
+                {
+                    if expert_limit <= 0.0
+                        && crate::models::npu_bridge::try_ffn_npu_fused(
+                            dev, n, cfg, gate, up, down, normed_in, o_out, batch, false,
+                        )
+                    {
+                        return Ok(());
+                    }
+                    crate::models::npu_bridge::linear_pair_gpu_npu(
+                        dev,
+                        Some(n),
+                        gate,
+                        up,
+                        normed_in,
+                        &g_buf,
+                        &u_buf,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    );
+                    if expert_limit > 0.0 {
+                        activation::fused_swiglu_post_clamped(
+                            dev,
+                            &g_buf,
+                            &u_buf,
+                            &g_buf,
+                            batch * inter,
+                            expert_limit,
+                        );
+                    } else {
+                        activation::fused_swiglu(dev, &g_buf, &u_buf, &g_buf, batch * inter);
+                    }
+                    if !crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                        dev,
+                        Some(n),
+                        down,
+                        &g_buf,
+                        o_out,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ) && !crate::models::npu_bridge::try_linear_npu(
+                        dev, n, down, &g_buf, o_out, batch, false,
+                    ) {
+                        ling3_linear(dev, scratch, down, &g_buf, o_out, batch, use_q8);
+                    }
+                    return Ok(());
+                }
                 ling3_linear_group(
                     dev,
                     scratch,

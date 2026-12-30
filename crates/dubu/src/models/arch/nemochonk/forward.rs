@@ -42,6 +42,44 @@ pub fn gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
         None,
         None,
         verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_into_scratch_with_lora_dist_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        lora,
+        1,
+        npu,
     )
 }
 
@@ -76,6 +114,7 @@ pub fn gpu_forward_nemochonk_into_scratch_dist(
         None,
         None,
         1,
+        None,
     )
 }
 
@@ -111,6 +150,7 @@ pub fn gpu_forward_nemochonk_into_scratch_with_lora_dist(
         None,
         lora,
         1,
+        None,
     )
 }
 
@@ -146,6 +186,7 @@ pub fn gpu_forward_nemochonk_scoped(
         Some(scoped),
         None,
         1,
+        None,
     )
 }
 
@@ -182,6 +223,45 @@ pub fn gpu_forward_nemochonk_scoped_with_lora(
         Some(scoped),
         lora,
         1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_nemochonk_scoped_with_lora_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &NemoChonkWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_nemochonk_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        lora,
+        1,
+        npu,
     )
 }
 
@@ -202,9 +282,11 @@ pub(super) fn gpu_forward_nemochonk_core(
     scoped: Option<&mut ScopedRunControl<'_>>,
     lora: Option<LoraRuntimeContext<'_>>,
     verify_k: usize,
+    npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let mut scoped = scoped;
     let batch = tokens.len();
+    let npu_prefill = npu.filter(|n| batch > 1 && lora.is_none() && n.supports_f16_gemm());
     if batch == 0 {
         return Ok(());
     }
@@ -280,7 +362,8 @@ pub(super) fn gpu_forward_nemochonk_core(
         let is_gdp = matches!(layer.attn, NemoChonkAttnWeights::Gdp { .. });
         let layer_kind = if is_gdp { "gdp" } else { "mqa-dsa" };
 
-        let graph_enabled = std::env::var("DUBU_NEMOCHONK_GPU_GRAPH").ok().as_deref() != Some("0");
+        let graph_enabled =
+            crate::kernels::env::env_bool("DUBU_NEMOCHONK_GPU_GRAPH", dev.recipe_gpu_graph());
         let can_graph_base = batch == 1
             && dev.supports_graph_capture()
             && graph_enabled
@@ -785,6 +868,7 @@ pub(super) fn gpu_forward_nemochonk_core(
                         tp_dist,
                         lora,
                         scoped_opt,
+                        npu_prefill,
                     )?;
                     hyperconn::wide_res_write_inplace(
                         dev,

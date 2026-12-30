@@ -53,8 +53,9 @@ pub use gsq::{
     quantize_uprog46_gsq_hessian, quantize_uspq3_ldlq_gsq, quantize_uspq3_ldlq_gsq_hessian,
 };
 pub use host::{
-    AdmissionDecision, AdmissionLimits, CoordinationState, MemorySnapshot, RestartTracker,
-    evaluate_admission, now_epoch_ms, write_coordination_state,
+    AdmissionDecision, AdmissionLimits, CoordinationState, EnergyMeasurement, EnergyMeter,
+    MemorySnapshot, PowerTelemetrySnapshot, RestartTracker, evaluate_admission, now_epoch_ms,
+    sample_power_telemetry, write_coordination_state,
 };
 pub use imatrix::{ImatrixEntry, ImatrixTable};
 pub use memory::{
@@ -66,8 +67,8 @@ pub use memory::{
     reset_wddm_commit_limit,
 };
 pub use npu::{
-    NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuRuntimeStats,
-    NpuVendor, NpuZeroCopyKind,
+    NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig, NpuPowerProfile,
+    NpuRuntimeStats, NpuVendor, NpuZeroCopyKind,
 };
 pub use profile::{
     APPLE_LARGE_MODEL_PREFILL_MIN_BYTES, APPLE_SMALL_MODEL_PREFILL_BATCH,

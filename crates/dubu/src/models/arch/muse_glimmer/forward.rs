@@ -144,7 +144,13 @@ fn try_muse_hiprtc_b1_gate_up_swiglu(
 ) -> bool {
     #[cfg(all(feature = "hip", target_os = "linux"))]
     {
-        if std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_some() {
+        if !dev.recipe_fused_gate_up_b1()
+            || matches!(
+                dev.recipe_hiprtc_gemv_policy(),
+                crate::core::HiprtcGemvPolicy::Off
+            )
+            || std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_some()
+        {
             return false;
         }
         match (gate, up) {
@@ -223,6 +229,7 @@ fn gpu_forward_muse_glimmer_core(
     lora: Option<LoraRuntimeContext<'_>>,
     compute_logits: bool,
     verify_k: usize,
+    npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     // Muse-Glimmer's DQ4/DQ5/DQ6 prefill hits a Q8_1 drift basin (<|eom|>/lone-byte
     // token at step 0) and is faster on FP16 WMMA at both pp66 and pp512.
@@ -230,6 +237,7 @@ fn gpu_forward_muse_glimmer_core(
     let _fp16_rq_guard = (dev.recipe_rq_wmma_policy() == crate::core::RqWmmaPolicy::Fp16Only)
         .then(crate::kernels::hiprtc::enter_fp16_rq_wmma);
     let batch = tokens.len();
+    let npu_prefill = npu.filter(|n| batch > 1 && lora.is_none() && n.supports_f16_gemm());
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let post_eps = if cfg.frontier.post_norm_eps > 0.0 {
@@ -276,7 +284,8 @@ fn gpu_forward_muse_glimmer_core(
         let v_buf = scratch.v.clone();
         let gate_buf = scratch.gate.clone();
         let early_wgate = gate_buf.len >= batch * q_dim_local;
-        let muse_graph_enabled = std::env::var("DUBU_MUSE_GPU_GRAPH").ok().as_deref() != Some("0");
+        let muse_graph_enabled =
+            crate::kernels::env::env_bool("DUBU_MUSE_GPU_GRAPH", dev.recipe_gpu_graph());
         let attn_fwht_b1_graph_ok = batch == 1
             && early_wgate
             && muse_graph_enabled
@@ -825,13 +834,27 @@ fn gpu_forward_muse_glimmer_core(
                 // O-proj + post-attention RMSNorm (eps=1e-8) + residual add.
                 let attn_out_buf = scratch.attn_out.clone();
                 if fuse_wo_fwht {
-                    if !try_muse_hiprtc_fp16_linear_pre_fwht(
-                        dev,
-                        &layer.wo,
-                        &attn_out_buf,
-                        &x_buf,
-                        batch,
-                    ) {
+                    if !(batch > 1
+                        && !hook_wo
+                        && npu_prefill.is_some_and(|n| {
+                            crate::models::npu_bridge::try_linear_npu(
+                                dev,
+                                n,
+                                &layer.wo,
+                                &attn_out_buf,
+                                &x_buf,
+                                batch,
+                                true,
+                            )
+                        }))
+                        && !try_muse_hiprtc_fp16_linear_pre_fwht(
+                            dev,
+                            &layer.wo,
+                            &attn_out_buf,
+                            &x_buf,
+                            batch,
+                        )
+                    {
                         layer.wo.linear_pre_fwht(
                             dev,
                             &attn_out_buf,
@@ -840,7 +863,29 @@ fn gpu_forward_muse_glimmer_core(
                             batch,
                         );
                     }
-                } else {
+                } else if !(batch > 1
+                    && !hook_wo
+                    && npu_prefill.is_some_and(|n| {
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            &layer.wo,
+                            &attn_out_buf,
+                            &x_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) || crate::models::npu_bridge::try_linear_npu(
+                            dev,
+                            n,
+                            &layer.wo,
+                            &attn_out_buf,
+                            &x_buf,
+                            batch,
+                            false,
+                        )
+                    }))
+                {
                     linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
                 }
             }
@@ -1728,6 +1773,19 @@ fn gpu_forward_muse_glimmer_core(
                                     batch,
                                 );
                             }
+                        } else if batch > 1 && npu_prefill.is_some() {
+                            crate::models::npu_bridge::linear_pair_gpu_npu(
+                                dev,
+                                npu_prefill,
+                                &layer.ffn_gate,
+                                &layer.ffn_up,
+                                &normed_ffn,
+                                &ffn_gate_buf,
+                                &ffn_up_buf,
+                                &scratch.partial_scratch,
+                                batch,
+                                false,
+                            );
                         } else {
                             linear_normed_group(
                                 dev,
@@ -1989,6 +2047,7 @@ pub fn gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
         None,
         true,
         verify_k,
+        None,
     )
 }
 
@@ -2025,6 +2084,7 @@ pub fn gpu_forward_muse_glimmer_into_scratch_dist(
         None,
         compute_logits,
         1,
+        None,
     )
 }
 
@@ -2062,6 +2122,46 @@ pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
         lora,
         compute_logits,
         1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_muse_glimmer_into_scratch_with_lora_dist_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &MuseGlimmerWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    compute_logits: bool,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_muse_glimmer_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        lora,
+        compute_logits,
+        1,
+        npu,
     )
 }
 
@@ -2133,5 +2233,45 @@ pub fn gpu_forward_muse_glimmer_scoped_with_lora(
         lora,
         true,
         1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_muse_glimmer_scoped_with_lora_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &MuseGlimmerWeights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl,
+    lora: Option<LoraRuntimeContext<'_>>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_muse_glimmer_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        lora,
+        true,
+        1,
+        npu,
     )
 }

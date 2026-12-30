@@ -39,6 +39,7 @@ pub fn gpu_forward_ling3_into_scratch_dist(
         dist,
         None,
         1,
+        None,
     )
 }
 
@@ -73,6 +74,42 @@ pub fn gpu_forward_ling3_verify_last_k_into_scratch_dist(
         dist,
         None,
         verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ling3_into_scratch_dist_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_ling3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        1,
+        npu,
     )
 }
 
@@ -107,6 +144,43 @@ pub fn gpu_forward_ling3_scoped(
         dist,
         Some(scoped),
         1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ling3_scoped_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_ling3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        1,
+        npu,
     )
 }
 
@@ -126,8 +200,10 @@ fn gpu_forward_ling3_core(
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     verify_k: usize,
+    npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let batch = tokens.len();
+    let npu_prefill = npu.filter(|n| batch > 1 && n.supports_f16_gemm());
     if batch == 0 {
         return Ok(());
     }
@@ -192,7 +268,8 @@ fn gpu_forward_ling3_core(
     // Ensure KV cache blocks cover start_pos + batch for CSA layers.
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
-    let ling3_graph_enabled = std::env::var("DUBU_LING3_GPU_GRAPH").ok().as_deref() != Some("0");
+    let ling3_graph_enabled =
+        crate::kernels::env::env_bool("DUBU_LING3_GPU_GRAPH", dev.recipe_gpu_graph());
     let can_graph = batch == 1
         && dev.supports_graph_capture()
         && ling3_graph_enabled
@@ -282,6 +359,7 @@ fn gpu_forward_ling3_core(
             batch,
             can_graph,
             scratch,
+            npu_prefill,
         )?;
 
         // Fuse FFN TP2 RDMA AllReduce + Residual Add + next layer Attn RMSNorm (or final output_norm).

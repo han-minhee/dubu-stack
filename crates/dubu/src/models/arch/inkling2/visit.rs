@@ -1310,9 +1310,17 @@ pub(super) fn gpu_inkling2_visit(
         } else if let Some(n0) = &n0_rot_buf
             && layer.wq.expects_fwht_input()
         {
-            layer
-                .wq
-                .linear_pre_fwht(dev, n0, &scratch.q, &scratch.partial_scratch, batch);
+            if !(batch > 1
+                && npu_prefill.is_some_and(|n| {
+                    crate::models::npu_bridge::try_linear_npu(
+                        dev, n, &layer.wq, n0, &scratch.q, batch, true,
+                    )
+                }))
+            {
+                layer
+                    .wq
+                    .linear_pre_fwht(dev, n0, &scratch.q, &scratch.partial_scratch, batch);
+            }
         } else {
             layer.wq.linear_maybe_npu(
                 dev,
@@ -1917,8 +1925,18 @@ pub(super) fn gpu_inkling2_visit(
     let ffn_in = scratch.normed.clone();
     match &layer.ffn {
         Inkling2FfnWeights::Frontier(f) => {
-            crate::models::arch::gpu_forward_ffn(
-                dev, cfg, f, &ffn_in, None, &moe_raw, batch, scratch,
+            crate::models::arch::gpu_forward_ffn_with_npu(
+                dev,
+                cfg,
+                f,
+                &ffn_in,
+                None,
+                &moe_raw,
+                batch,
+                scratch,
+                false,
+                None,
+                npu_prefill,
             )?;
         }
         Inkling2FfnWeights::PackedMoe {

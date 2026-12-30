@@ -183,6 +183,42 @@ pub fn gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
         dist,
         None,
         verify_k,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_deepseek41_into_scratch_dist_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &DeepSeekV41Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_deepseek41_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        None,
+        1,
+        npu,
     )
 }
 
@@ -216,6 +252,7 @@ pub fn gpu_forward_deepseek41_into_scratch_dist(
         dist,
         None,
         1,
+        None,
     )
 }
 
@@ -250,6 +287,43 @@ pub fn gpu_forward_deepseek41_scoped(
         dist,
         Some(scoped),
         1,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_deepseek41_scoped_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &DeepSeekV41Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    npu: Option<&crate::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_deepseek41_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        1,
+        npu,
     )
 }
 
@@ -269,10 +343,12 @@ pub(super) fn gpu_forward_deepseek41_core(
     dist: Option<&DistContext>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     verify_k: usize,
+    npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let tp_dist = dist.filter(|d| d.is_tp());
     let tp_ws = tp_dist.map_or(1, DistContext::world_size);
     let batch = tokens.len();
+    let npu_prefill = npu.filter(|n| batch > 1 && n.supports_f16_gemm());
     static DSV41_PROF_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let env_prof = batch == 1
         && tp_dist.is_none_or(|d| d.rank() == 0)
@@ -561,7 +637,7 @@ pub(super) fn gpu_forward_deepseek41_core(
 
         // Single-pass mHC attention sublayer
         let dsv41_graph_enabled =
-            std::env::var("DUBU_DSV41_GPU_GRAPH").ok().as_deref() != Some("0");
+            crate::kernels::env::env_bool("DUBU_DSV41_GPU_GRAPH", dev.recipe_gpu_graph());
         let attn_in_prequant = batch == 1
             && layer.wq_a.supports_fwht_q8_1_dp4a(dev)
             && h.is_multiple_of(32)
@@ -1622,7 +1698,7 @@ pub(super) fn gpu_forward_deepseek41_core(
                 norm::rms_norm(dev, &cur, &layer.ffn_norm, &scratch.normed, batch, h, eps);
             }
             let ffn_in = scratch.normed.clone();
-            crate::models::arch::gpu_forward_ffn_ex(
+            crate::models::arch::gpu_forward_ffn_with_npu(
                 dev,
                 cfg,
                 &layer.ffn,
@@ -1633,6 +1709,7 @@ pub(super) fn gpu_forward_deepseek41_core(
                 scratch,
                 ffn_in_prequant,
                 moe_prof,
+                npu_prefill,
             )?;
             Ok(())
         };
@@ -1762,56 +1839,59 @@ pub(super) fn gpu_forward_deepseek41_core(
         let rc = if res_alt { &next_streams } else { &res_base };
         hyperconn::dsv41_mhc_pre(dev, rc, &ffn_pre, &cur, batch, hc, h);
     }
-    let k = verify_k.clamp(1, batch);
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * h);
-    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
-    let last_h = scratch.x.clone();
-    copy_slice(dev, &cur, &last_h, (batch - k) * h, 0, k * h);
-    if k == 1
-        && batch == 1
-        && output_head.supports_fwht_q8_1_dp4a(dev)
-        && h.is_multiple_of(32)
-        && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
-        && scratch.x_q8_scales.len >= h / 32
-        && scratch.x_q8_sums.len >= h / 32
-    {
-        norm::rms_norm_fwht_q8_1_blocksum(
-            dev,
-            &last_h,
-            output_norm,
-            &scratch.normed,
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            1,
-            h,
-            eps,
-        );
-        output_head.linear_prequantized_fwht_q8_1_blocksum(
-            dev,
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            &scratch.logits,
-        );
-    } else {
-        norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, k, h, eps);
-        let logits_buf = if k == 1 {
-            scratch.logits.clone()
+    let run_lm_head = scoped.as_deref().is_none_or(|sc| sc.opts.run_lm_head);
+    if run_lm_head {
+        let k = verify_k.clamp(1, batch);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * h);
+        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
+        let last_h = scratch.x.clone();
+        copy_slice(dev, &cur, &last_h, (batch - k) * h, 0, k * h);
+        if k == 1
+            && batch == 1
+            && output_head.supports_fwht_q8_1_dp4a(dev)
+            && h.is_multiple_of(32)
+            && scratch.x_q8_qs.len >= (h / 4).next_multiple_of(4)
+            && scratch.x_q8_scales.len >= h / 32
+            && scratch.x_q8_sums.len >= h / 32
+        {
+            norm::rms_norm_fwht_q8_1_blocksum(
+                dev,
+                &last_h,
+                output_norm,
+                &scratch.normed,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                1,
+                h,
+                eps,
+            );
+            output_head.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &scratch.logits,
+            );
         } else {
-            scratch.ensure_verify_logits(dev, k, output_head.rows());
-            scratch.verify_logits.clone()
-        };
-        output_head.linear_with_q8_1_blocksum(
-            dev,
-            &scratch.normed,
-            &logits_buf,
-            &scratch.partial_scratch,
-            &scratch.x_q8_qs,
-            &scratch.x_q8_scales,
-            &scratch.x_q8_sums,
-            k,
-        );
+            norm::rms_norm(dev, &last_h, output_norm, &scratch.normed, k, h, eps);
+            let logits_buf = if k == 1 {
+                scratch.logits.clone()
+            } else {
+                scratch.ensure_verify_logits(dev, k, output_head.rows());
+                scratch.verify_logits.clone()
+            };
+            output_head.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.normed,
+                &logits_buf,
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                k,
+            );
+        }
     }
 
     seq.seq_len = start_pos + batch;

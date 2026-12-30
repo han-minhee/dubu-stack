@@ -326,10 +326,11 @@ pub(crate) fn gpu_forward_qwen4_core(
 
     let qwen4_graph_enabled = crate::kernels::env::env_bool(
         "DUBU_QWEN4_GPU_GRAPH",
-        cfg!(any(
-            all(feature = "hip", target_os = "linux"),
-            feature = "cuda"
-        )),
+        dev.recipe_gpu_graph()
+            && cfg!(any(
+                all(feature = "hip", target_os = "linux"),
+                feature = "cuda"
+            )),
     );
     let qwen4_graph_base_ok = batch == 1
         && !is_batched
@@ -795,7 +796,16 @@ pub(crate) fn gpu_forward_qwen4_core(
                         && npu.is_some_and(|n| {
                             batch >= n.config.effective_prefill_min_batch()
                                 && lora.is_none()
-                                && crate::models::npu_bridge::try_linear_npu(
+                                && (crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                                    dev,
+                                    Some(n),
+                                    m,
+                                    &scratch.q4_cur,
+                                    &scratch.q,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                    false,
+                                ) || crate::models::npu_bridge::try_linear_npu(
                                     dev,
                                     n,
                                     m,
@@ -803,7 +813,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                                     &scratch.q,
                                     batch,
                                     false,
-                                )
+                                ))
                         }))
                     {
                         if attn_cur_f32_fwht
@@ -888,7 +898,16 @@ pub(crate) fn gpu_forward_qwen4_core(
                             && npu.is_some_and(|n| {
                                 batch >= n.config.effective_prefill_min_batch()
                                     && lora.is_none()
-                                    && crate::models::npu_bridge::try_linear_npu(
+                                    && (crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                                        dev,
+                                        Some(n),
+                                        mat,
+                                        &scratch.q4_cur,
+                                        dst,
+                                        &scratch.partial_scratch,
+                                        batch,
+                                        false,
+                                    ) || crate::models::npu_bridge::try_linear_npu(
                                         dev,
                                         n,
                                         mat,
@@ -896,7 +915,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                                         dst,
                                         batch,
                                         false,
-                                    )
+                                    ))
                             }))
                         {
                             if attn_cur_f32_fwht
@@ -1957,7 +1976,16 @@ pub(crate) fn gpu_forward_qwen4_core(
                         && npu.is_some_and(|n| {
                             batch > 1
                                 && batch >= n.config.effective_prefill_min_batch()
-                                && crate::models::npu_bridge::try_linear_npu(
+                                && (crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                                    dev,
+                                    Some(n),
+                                    ssm_out,
+                                    &scratch.attn_out,
+                                    &scratch.q4_block_out,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                    false,
+                                ) || crate::models::npu_bridge::try_linear_npu(
                                     dev,
                                     n,
                                     ssm_out,
@@ -1965,7 +1993,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                                     &scratch.q4_block_out,
                                     batch,
                                     false,
-                                )
+                                ))
                         }))
                     {
                         ssm_out.linear_with_q8_1_blocksum(

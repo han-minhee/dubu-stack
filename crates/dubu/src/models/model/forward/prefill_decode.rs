@@ -346,13 +346,9 @@ impl TransformerModel {
                         if batch == 1 {
                             add_residual(&self.dev, &scratch.residual, &scratch.moe_accum, h);
                         } else {
-                            // Add into row `t` of residual via host slice update for simplicity.
-                            let mut res_host = self.dev.read_f32(&scratch.residual)?;
-                            let acc_host = self.dev.read_f32(&scratch.moe_accum)?;
-                            for i in 0..h {
-                                res_host[t * h + i] += acc_host[i];
-                            }
-                            scratch.residual = self.dev.create_f32(&res_host);
+                            // Accumulate token row directly on GPU (avoids full residual round-trip).
+                            let row_slice = scratch.residual.slice_elems(t * h, h);
+                            add_residual(&self.dev, &row_slice, &scratch.moe_accum, h);
                         }
                     }
                 }
@@ -490,6 +486,7 @@ impl TransformerModel {
                     | ModelWeightsVariant::NemoChonk(_)
                     | ModelWeightsVariant::MuseGlimmer(_)
                     | ModelWeightsVariant::Ling3(_)
+                    | ModelWeightsVariant::DeepSeekV41(_)
             )
         {
             if lora.is_some()
@@ -572,7 +569,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::DeepSeekV41(w) => {
-                crate::models::arch::deepseek41::gpu_forward_deepseek41_into_scratch_dist(
+                crate::models::arch::deepseek41::gpu_forward_deepseek41_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -585,6 +582,7 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
@@ -662,7 +660,7 @@ impl TransformerModel {
                 return Ok(());
             }
             ModelWeightsVariant::NemoChonk(w) => {
-                crate::models::arch::nemochonk::gpu_forward_nemochonk_into_scratch_with_lora_dist(
+                crate::models::arch::nemochonk::gpu_forward_nemochonk_into_scratch_with_lora_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -676,11 +674,12 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     lora,
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::Ling3(w) => {
-                crate::models::arch::ling3::gpu_forward_ling3_into_scratch_dist(
+                crate::models::arch::ling3::gpu_forward_ling3_into_scratch_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -693,11 +692,12 @@ impl TransformerModel {
                     start_pos,
                     scratch,
                     self.dist.as_ref(),
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
             ModelWeightsVariant::MuseGlimmer(w) => {
-                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_with_lora_dist(
+                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_with_lora_dist_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -712,13 +712,15 @@ impl TransformerModel {
                     self.dist.as_ref(),
                     lora,
                     compute_logits,
+                    self.npu.as_deref(),
                 )?;
                 return Ok(());
             }
         }
 
         let batch = tokens.len();
-        let standard_graph_on = crate::kernels::cuda::should_enable_standard_gpu_graph(&self.dev);
+        let standard_graph_on = self.dev.recipe_gpu_graph()
+            && crate::kernels::cuda::should_enable_standard_gpu_graph(&self.dev);
         let can_graph_standard = batch == 1
             && self.dev.supports_graph_capture()
             && !seq.gpu_graph_disabled
@@ -1662,7 +1664,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::Ling3(w) => {
-                crate::models::arch::ling3::gpu_forward_ling3_scoped(
+                crate::models::arch::ling3::gpu_forward_ling3_scoped_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1676,10 +1678,11 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::MuseGlimmer(w) => {
-                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_scoped_with_lora(
+                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_scoped_with_lora_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1694,6 +1697,7 @@ impl TransformerModel {
                     self.dist.as_ref(),
                     &mut ctrl,
                     lora,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::DeepSeekV41(w) => {
@@ -1701,17 +1705,13 @@ impl TransformerModel {
                     idx.len() == self.config.n_layers
                         && idx.iter().enumerate().all(|(i, &l)| l == i)
                 });
-                if !is_full_layers
-                    || !opts.run_embed
-                    || !opts.run_lm_head
-                    || opts.capture_layer_hidden
-                {
+                if !is_full_layers || !opts.run_embed || opts.capture_layer_hidden {
                     return Err(crate::models::config::ModelError::Unsupported(format!(
                         "per-layer slicing and hidden capture are not yet supported for {:?}",
                         self.config.arch
                     )));
                 }
-                crate::models::arch::deepseek41::gpu_forward_deepseek41_scoped(
+                crate::models::arch::deepseek41::gpu_forward_deepseek41_scoped_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1725,6 +1725,7 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    self.npu.as_deref(),
                 )?;
                 ctrl.profile.active_bytes = self.bytes_per_decode_token();
             }

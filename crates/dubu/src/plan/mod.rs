@@ -22,7 +22,10 @@ pub use cost::{
     TIER_STORAGE, TIER_VOLATILE, TaskProfile, rank_domain_candidates, score_tier_candidate,
     task_exec_time_sec, waterfill_contention_group,
 };
-pub use hetero::{HeteroEngineSpec, HeteroSplitPlan, solve_hetero_m_split};
+pub use hetero::{
+    HeteroEngineSpec, HeteroSplitPlan, PowerParetoObjective, solve_hetero_m_split,
+    solve_hetero_m_split_pareto,
+};
 pub use solver::{
     InitialPlacementPlan, NpuThrottleDecision, ObjectPlacementDecision, PlacementPlanner, PlanError,
 };

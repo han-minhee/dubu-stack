@@ -1187,7 +1187,16 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         );
         if !(!has_wo_lora
             && npu_prefill.is_some_and(|n| {
-                crate::models::npu_bridge::try_linear_npu(
+                crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                    dev,
+                    Some(n),
+                    wo,
+                    &scratch.q,
+                    &scratch.q4_block_out,
+                    &scratch.partial_scratch,
+                    batch,
+                    false,
+                ) || crate::models::npu_bridge::try_linear_npu(
                     dev,
                     n,
                     wo,
