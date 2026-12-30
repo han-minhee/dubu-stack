@@ -109,7 +109,7 @@ const dubuRows = [
       <div id="bench-panel-serving" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-serving" data-bench-panel="serving">
         <div class="dk-bench-grid">
           {servingGroups.map((g, gi) => (
-            <article class="dk-card" data-reveal style={`--reveal-i: ${gi + 1}`}>
+            <article class="dk-card" data-reveal={gi === 0 ? 'slide-left' : 'slide-right'} style={`--reveal-i: ${gi}`}>
               <div class="dk-card-head">
                 <h3 class="dk-card-title">{g.host}</h3>
                 <span class="dk-card-sub">{g.model}</span>
