@@ -1,4 +1,6 @@
 ---
+import { withBase } from '../../lib/paths';
+
 const summary = [
   { val: '+3.33 pt', label: 'Higher eval vs Q8_0' },
   { val: '1.67×', label: 'Faster decode vs MXFP4' },
@@ -30,60 +32,68 @@ const models = [
 ];
 ---
 
-<article class="dk-card dk-quant-card" data-reveal style="--reveal-i: 1">
-  <div class="dk-card-head">
-    <h3 class="dk-card-title">.dubu quantization</h3>
-    <span class="dk-card-sub">Higher eval accuracy with faster inference and less RAM</span>
-  </div>
-
-  <dl class="dk-q-summary">
-    {summary.map((s) => (
-      <div>
-        <dt>{s.label}</dt>
-        <dd>{s.val}</dd>
-      </div>
-    ))}
-  </dl>
-
-  <div class="dk-q-list" role="list">
-    {models.map((m) => (
-      <div class="dk-q-row" role="listitem">
-        <div class="dk-q-row-head">
-          <strong class="dk-q-model">{m.name}</strong>
-          <span class="dk-q-peer">{m.peer}</span>
+<section class="dk-section" id="quantization" aria-labelledby="quant-heading">
+  <div class="dk-wrap">
+    <div class="dk-quant-split">
+      <div class="dk-quant-aside" data-reveal>
+        <div>
+          <h2 id="quant-heading" class="dk-heading">Quantization</h2>
+          <p class="dk-section-lead">Higher eval accuracy with faster inference and less RAM.</p>
         </div>
 
-        {m.bars.length > 0 && (
-          <div class="dk-q-bars">
-            {m.bars.map((b) => (
-              <div class="dk-bar-line">
-                <span class="dk-bar-name">{b.label}</span>
-                <span class="dk-bar-track">
-                  <i
-                    class={b.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
-                    style={`--bar-scale: ${(b.pct / 100).toFixed(4)}`}
-                  ></i>
-                </span>
-                <code class={b.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{b.val}</code>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div class="dk-q-chips">
-          {m.chips.map((chip) => (
-            <code>{chip}</code>
+        <dl class="dk-q-summary">
+          {summary.map((s) => (
+            <div>
+              <dt>{s.label}</dt>
+              <dd>{s.val}</dd>
+            </div>
           ))}
-        </div>
-      </div>
-    ))}
-  </div>
+        </dl>
 
-  <div class="dk-q-kv">
-    <span class="dk-q-kv-label">Rotated KV vs f16</span>
-    <div class="dk-q-chips">
-      <code>1.88× smaller (q8)</code>
-      <code>3.76× smaller (q4)</code>
+        <div class="dk-q-kv">
+          <span class="dk-q-kv-label">Rotated KV vs f16</span>
+          <div class="dk-q-chips">
+            <code>1.88× smaller (q8)</code>
+            <code>3.76× smaller (q4)</code>
+          </div>
+        </div>
+
+        <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization docs</a>
+      </div>
+
+      <div class="dk-quant-proof" role="list" data-reveal style="--reveal-i: 1">
+        {models.map((m) => (
+          <div class="dk-q-row" role="listitem">
+            <div class="dk-q-row-head">
+              <strong class="dk-q-model">{m.name}</strong>
+              <span class="dk-q-peer">{m.peer}</span>
+            </div>
+
+            {m.bars.length > 0 && (
+              <div class="dk-q-bars">
+                {m.bars.map((b) => (
+                  <div class="dk-bar-line">
+                    <span class="dk-bar-name">{b.label}</span>
+                    <span class="dk-bar-track">
+                      <i
+                        class={b.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
+                        style={`--bar-scale: ${(b.pct / 100).toFixed(4)}`}
+                      ></i>
+                    </span>
+                    <code class={b.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{b.val}</code>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div class="dk-q-chips">
+              {m.chips.map((chip) => (
+                <code>{chip}</code>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   </div>
-</article>
+</section>

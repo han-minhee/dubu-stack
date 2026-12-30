@@ -2,8 +2,8 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import InstallBar from './InstallBar.astro';
 import BenchCompare from './landing/BenchCompare.astro';
-import LiveCodeDeck from './landing/LiveCodeDeck.astro';
 import QuantKeycaps from './landing/QuantKeycaps.astro';
+import LiveCodeDeck from './landing/LiveCodeDeck.astro';
 import { SITE_META, withBase } from '../lib/paths';
 import '../styles/landing.css';
 
@@ -84,6 +84,7 @@ const hardwareRows = [
 
       <nav class="dk-nav-links" id="dk-nav-links" aria-label="Primary">
         <a href="#benchmarks" data-spy-link="benchmarks">Benchmarks</a>
+        <a href="#quantization" data-spy-link="quantization">Quantization</a>
         <a href="#code" data-spy-link="code">Code</a>
         <a href="#hardware" data-spy-link="hardware">Hardware</a>
         <a href={withBase('/docs/')}>Docs</a>
@@ -123,98 +124,77 @@ const hardwareRows = [
 
   <section class="dk-hero" id="install" aria-labelledby="hero-title">
     <div class="dk-wrap">
-      <div class="dk-hero-inner">
-        <div class="dk-hero-head">
-          <h1 id="hero-title" class="dk-hero-title">
-            One stack for<br />
-            all inference.
-          </h1>
-          <div class="dk-hero-logo-wrap" aria-hidden="true">
-            <img
-              class="dk-hero-logo"
-              src={withBase('/dubu-icon.svg')}
-              alt=""
-              width="128"
-              height="128"
-              decoding="async"
-            />
-            <span class="dk-hero-logo-shadow"></span>
-          </div>
+      <div class="dk-hero-opening">
+        <h1 id="hero-title" class="dk-hero-title">
+          One stack for<br />
+          all inference.
+        </h1>
+
+        <div class="dk-hero-logo-wrap" aria-hidden="true">
+          <img
+            class="dk-hero-logo"
+            src={withBase('/dubu-icon.svg')}
+            alt=""
+            width="128"
+            height="128"
+            decoding="async"
+          />
+          <span class="dk-hero-logo-shadow"></span>
         </div>
 
         <div class="dk-hero-install">
           <InstallBar />
         </div>
 
-        <ol class="dk-points">
-          <li>
-            <span class="dk-point-idx" aria-hidden="true">01</span>
-            <div class="dk-point-body">
-              <strong class="dk-point-main">Up to 3.07× faster TTFT than llama.cpp</strong>
-              <span class="dk-point-sub">Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
-            </div>
-          </li>
-          <li>
-            <span class="dk-point-idx" aria-hidden="true">02</span>
-            <div class="dk-point-body">
-              <strong class="dk-point-main">One engine across N-tier hardware</strong>
-              <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
-            </div>
-          </li>
-          <li>
-            <span class="dk-point-idx" aria-hidden="true">03</span>
-            <div class="dk-point-body">
-              <strong class="dk-point-main">B=64 serving built in</strong>
-              <span class="dk-point-sub">Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
-            </div>
-          </li>
-          <li>
-            <span class="dk-point-idx" aria-hidden="true">04</span>
-            <div class="dk-point-body">
-              <strong class="dk-point-main">Pure Rust, CubeCL kernels</strong>
-              <span class="dk-point-sub">One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
-            </div>
-          </li>
-          <li>
-            <span class="dk-point-idx" aria-hidden="true">05</span>
-            <div class="dk-point-body">
-              <strong class="dk-point-main">USB4-RDMA and Ethernet clusters</strong>
-              <span class="dk-point-sub">Auto TP/PP over <code>usb4-rdma</code> (1.24× TP2 decode, −72.2% launches), <code>usb4-ip</code>, or TCP.</span>
-            </div>
-          </li>
-        </ol>
-
         <div class="dk-hero-actions">
           <a class="dk-inline-link" href={withBase('/docs/')}>Read docs</a>
           <a class="dk-inline-link" href="#benchmarks">View benchmarks</a>
         </div>
       </div>
+
+      <ul class="dk-points">
+        <li>
+          <strong class="dk-point-main">Up to 3.07× faster TTFT than llama.cpp</strong>
+          <span class="dk-point-sub">Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
+        </li>
+        <li>
+          <strong class="dk-point-main">One engine across N-tier hardware</strong>
+          <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
+        </li>
+        <li>
+          <strong class="dk-point-main">B=64 serving built in</strong>
+          <span class="dk-point-sub">Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
+        </li>
+        <li>
+          <strong class="dk-point-main">Pure Rust, CubeCL kernels</strong>
+          <span class="dk-point-sub">One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
+        </li>
+        <li>
+          <strong class="dk-point-main">USB4-RDMA and Ethernet clusters</strong>
+          <span class="dk-point-sub">Auto TP/PP over <code>usb4-rdma</code> (1.24× TP2 decode, −72.2% launches), <code>usb4-ip</code>, or TCP.</span>
+        </li>
+      </ul>
     </div>
   </section>
 
   <BenchCompare />
 
-  <section class="dk-section" id="code" aria-labelledby="code-heading">
-    <div class="dk-wrap">
-      <div class="dk-mod-head" data-reveal>
-        <div>
-          <h2 id="code-heading" class="dk-heading">Code &amp; quantization</h2>
-          <p class="dk-section-lead">Drop-in CLI, OpenAI SDK, embedded Rust crate, and .dubu quantization results.</p>
-        </div>
-        <div class="dk-head-links">
-          <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture</a>
-          <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization</a>
-        </div>
-      </div>
+  <QuantKeycaps />
 
-      <div class="dk-workbench">
+  <section class="dk-band dk-section" id="code" aria-labelledby="code-heading">
+    <div class="dk-wrap">
+      <div class="dk-code-split">
+        <div class="dk-code-aside" data-reveal>
+          <h2 id="code-heading" class="dk-heading">Code</h2>
+          <p class="dk-section-lead">Drop-in CLI, OpenAI SDK, embedded Rust crate, and cluster launch.</p>
+          <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture</a>
+        </div>
         <LiveCodeDeck />
-        <QuantKeycaps />
       </div>
     </div>
   </section>
 
-  <section class="dk-band dk-section" id="hardware" aria-labelledby="hardware-heading">
+  <section class="dk-section" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
       <div class="dk-mod-head" data-reveal>
         <div>
