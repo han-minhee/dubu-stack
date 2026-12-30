@@ -61,7 +61,8 @@ const dubuRows = [
 ];
 ---
 
-<section class="dk-band dk-section" id="benchmarks" aria-labelledby="bench-heading">
+<section class="dk-band dk-bench-track" id="benchmarks" aria-labelledby="bench-heading" data-bench-track>
+  <div class="dk-bench-sticky" data-bench-sticky>
   <div class="dk-wrap" data-bench-tabs>
     <div class="dk-bench-top" data-reveal>
       <div>
@@ -81,6 +82,10 @@ const dubuRows = [
         </div>
         <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>Full benchmarks</a>
       </div>
+    </div>
+
+    <div class="dk-bench-progress" aria-hidden="true">
+      <i class="dk-bench-progress-fill"></i>
     </div>
 
     <dl class="dk-stat-strip" data-stat-panel="serving" aria-live="polite" data-reveal>
@@ -202,9 +207,12 @@ const dubuRows = [
       </div>
     </div>
   </div>
+  </div>
 
   <script is:inline>
     (function () {
+      var trackEl = document.querySelector('[data-bench-track]');
+      var stickyEl = document.querySelector('[data-bench-sticky]');
       var root = document.querySelector('[data-bench-tabs]');
       if (!root) return;
       var rail = root.querySelector('[data-tab-rail]');
@@ -216,11 +224,20 @@ const dubuRows = [
       var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       var activeId = 'serving';
       var barsRevealed = false;
+      var suppressAutoUntil = 0;
 
       function moveIndicator(tab) {
         if (!indicator || !tab) return;
         indicator.style.setProperty('--ind-x', tab.offsetLeft + 'px');
         indicator.style.setProperty('--ind-w', String(tab.offsetWidth));
+      }
+
+      function updateStickyOffset() {
+        if (!stickyEl || reduceMotion) return;
+        var navEl = document.querySelector('.dk-topbar');
+        var navH = navEl ? navEl.offsetHeight : 56;
+        var safeTop = Math.min(navH, window.innerHeight - stickyEl.offsetHeight - 8);
+        stickyEl.style.setProperty('--bench-sticky-top', Math.round(safeTop) + 'px');
       }
 
       function animateStats(panel) {
@@ -265,8 +282,11 @@ const dubuRows = [
         });
       }
 
-      function select(id, replay) {
+      function select(id, replay, dir) {
+        if (id === activeId && !replay) return;
+        var prevId = activeId;
         activeId = id;
+        var slideDir = dir || (id === 'fleet' && prevId === 'serving' ? 'next' : 'prev');
         var activeTab = null;
         tabs.forEach(function (t) {
           var on = t.getAttribute('data-bench-tab') === id;
@@ -275,7 +295,12 @@ const dubuRows = [
         });
         panels.forEach(function (p) {
           var on = p.getAttribute('data-bench-panel') === id;
+          p.classList.remove('is-dir-next', 'is-dir-prev');
           p.hidden = !on;
+          if (on && !reduceMotion && replay) {
+            void p.offsetWidth;
+            p.classList.add(slideDir === 'next' ? 'is-dir-next' : 'is-dir-prev');
+          }
         });
         var activeStats = null;
         statPanels.forEach(function (sp) {
@@ -288,18 +313,37 @@ const dubuRows = [
           replayBars();
           animateStats(activeStats);
         }
+        updateStickyOffset();
+      }
+
+      function syncScrollToTab(id) {
+        if (!trackEl || !stickyEl || reduceMotion) return;
+        var span = trackEl.offsetHeight - stickyEl.offsetHeight;
+        if (span <= 80) return;
+        var navEl = document.querySelector('.dk-topbar');
+        var navH = navEl ? navEl.offsetHeight : 56;
+        var trackTop = trackEl.getBoundingClientRect().top + window.scrollY;
+        var targetY = id === 'fleet'
+          ? trackTop - navH + span * 0.65
+          : trackTop - navH;
+        suppressAutoUntil = performance.now() + 650;
+        window.scrollTo({ top: Math.max(0, targetY), behavior: 'smooth' });
       }
 
       tabs.forEach(function (tab, idx) {
         tab.addEventListener('click', function () {
-          select(tab.getAttribute('data-bench-tab'), true);
+          var id = tab.getAttribute('data-bench-tab');
+          select(id, true);
+          syncScrollToTab(id);
         });
         tab.addEventListener('keydown', function (e) {
           if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
             e.preventDefault();
             var next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+            var id = next.getAttribute('data-bench-tab');
             next.focus();
-            select(next.getAttribute('data-bench-tab'), true);
+            select(id, true);
+            syncScrollToTab(id);
           }
         });
       });
@@ -323,18 +367,52 @@ const dubuRows = [
         barsRoot.classList.add('is-bars-active');
       }
 
+      // Passive rAF scroll-driven chapter switcher: Serving -> Hardware & .dubu
+      if (trackEl && stickyEl && !reduceMotion) {
+        var scrollTicking = false;
+        function onBenchScroll() {
+          scrollTicking = false;
+          var rect = trackEl.getBoundingClientRect();
+          var navEl = document.querySelector('.dk-topbar');
+          var navH = navEl ? navEl.offsetHeight : 56;
+          var span = Math.max(1, trackEl.offsetHeight - stickyEl.offsetHeight);
+          var raw = (navH - rect.top) / span;
+          var bp = Math.max(0, Math.min(1, raw));
+          trackEl.style.setProperty('--bench-p', bp.toFixed(4));
+
+          if (performance.now() < suppressAutoUntil) return;
+          if (trackEl.offsetHeight - stickyEl.offsetHeight <= 80) return;
+
+          if (activeId === 'serving' && bp >= 0.48) {
+            select('fleet', true, 'next');
+          } else if (activeId === 'fleet' && bp <= 0.42) {
+            select('serving', true, 'prev');
+          }
+        }
+        window.addEventListener('scroll', function () {
+          if (!scrollTicking) {
+            scrollTicking = true;
+            requestAnimationFrame(onBenchScroll);
+          }
+        }, { passive: true });
+        onBenchScroll();
+      }
+
       var ro = typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(function () {
             moveIndicator(root.querySelector('[data-bench-tab="' + activeId + '"]'));
+            updateStickyOffset();
           })
         : null;
       if (ro && rail) ro.observe(rail);
       window.addEventListener('resize', function () {
         moveIndicator(root.querySelector('[data-bench-tab="' + activeId + '"]'));
+        updateStickyOffset();
       });
 
       requestAnimationFrame(function () {
         moveIndicator(root.querySelector('[data-bench-tab="' + activeId + '"]'));
+        updateStickyOffset();
       });
     })();
   </script>
