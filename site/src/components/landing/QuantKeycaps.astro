@@ -7,7 +7,13 @@ const summary = [
   { val: '−27%', label: 'Size vs Q6_K_XL' },
 ];
 
-const paretoCases = [
+interface ParetoCell {
+  label: string;
+  headline: string;
+  detail?: string;
+}
+
+const paretoCases: { name: string; peer: string; cells: ParetoCell[] }[] = [
   {
     name: 'Gemma 4 31B',
     peer: '.dubu 28gb vs Q8_0 GGUF',
@@ -21,8 +27,8 @@ const paretoCases = [
     name: 'Gemma 4 31B (4-bit)',
     peer: '.dubu 20gb vs Q4_K_M GGUF',
     cells: [
-      { label: 'Quality', headline: '19.3% lower PPL', detail: '17.5% lower KL drift vs Q8_0' },
-      { label: 'Prompt speed', headline: '1.26× faster', detail: '268.5 vs 212.5 tok/s vs llama.cpp' },
+      { label: 'Quality', headline: '19.3% lower PPL' },
+      { label: 'Prompt speed', headline: '1.26× faster' },
       { label: 'Footprint', headline: '7.3% smaller', detail: '16.1 vs 17.3 GiB GPU' },
     ],
   },
@@ -56,8 +62,6 @@ const paretoCases = [
           ))}
         </dl>
 
-        <p class="dk-q-kv-inline"><strong>Rotated KV cache:</strong> cuts context RAM <code>1.9×</code> (q8) to <code>3.8×</code> (q4) vs f16.</p>
-
         <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Full quantization benchmarks</a>
       </div>
 
@@ -75,7 +79,7 @@ const paretoCases = [
                   <div class="dk-q-cell">
                     <dt>{c.label}</dt>
                     <dd class="dk-q-headline">{c.headline}</dd>
-                    <span class="dk-q-detail">{c.detail}</span>
+                    {c.detail && <span class="dk-q-detail">{c.detail}</span>}
                   </div>
                 ))}
               </dl>
