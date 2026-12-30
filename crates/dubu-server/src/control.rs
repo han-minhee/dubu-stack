@@ -409,6 +409,50 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             "agg_bw_bytes_per_sec": cg.agg_bw_bytes_per_sec,
         })).collect::<Vec<_>>(),
     });
+    let (
+        npu_gemm_ops,
+        npu_concurrent_ops,
+        npu_measured_gflops,
+        npu_fallbacks,
+        npu_shared_expert_ops,
+        npu_overflow_ops,
+        npu_weight_cache_bytes,
+    ) = {
+        let slots = state
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut gemm_ops = 0u64;
+        let mut conc_ops = 0u64;
+        let mut max_gflops = 0.0f64;
+        let mut fallbacks = 0u64;
+        let mut shared_ops = 0u64;
+        let mut overflow_ops = 0u64;
+        let mut cache_bytes = 0u64;
+        for s in slots.values() {
+            if let Some(ref eng) = s.engine {
+                let st = eng.npu.stats();
+                gemm_ops = gemm_ops.saturating_add(st.gemm_ops_offloaded);
+                conc_ops = conc_ops.saturating_add(st.concurrent_branch_ops);
+                if st.npu_measured_gflops > max_gflops {
+                    max_gflops = st.npu_measured_gflops;
+                }
+                fallbacks = fallbacks.saturating_add(st.fallback_count);
+                shared_ops = shared_ops.saturating_add(st.shared_expert_ops);
+                overflow_ops = overflow_ops.saturating_add(st.overflow_layer_ops);
+                cache_bytes = cache_bytes.saturating_add(eng.npu.weight_cache_used_bytes());
+            }
+        }
+        (
+            gemm_ops,
+            conc_ops,
+            max_gflops,
+            fallbacks,
+            shared_ops,
+            overflow_ops,
+            cache_bytes,
+        )
+    };
     Json(json!({
         "status": if state.device_lost.load(Ordering::Relaxed) { "error" } else { "ok" },
         "router_mode": !state.fixed_model,
@@ -420,6 +464,13 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             "device": npu.device_name,
             "arch": npu.arch_id,
             "estimated_tops": npu.estimated_tops,
+            "gemm_ops_offloaded": npu_gemm_ops,
+            "concurrent_branch_ops": npu_concurrent_ops,
+            "measured_gflops": npu_measured_gflops,
+            "fallback_count": npu_fallbacks,
+            "shared_expert_ops": npu_shared_expert_ops,
+            "overflow_layer_ops": npu_overflow_ops,
+            "weight_cache_used_bytes": npu_weight_cache_bytes,
         },
         "stack": {
             "max_concurrent_requests": state.server_cfg.max_concurrent_requests,

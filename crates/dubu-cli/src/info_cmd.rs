@@ -947,6 +947,35 @@ pub(crate) async fn cmd_doctor(
                     bail!("--fix ttm is only supported on Linux hosts")
                 }
             }
+            DoctorFixArg::Npu => {
+                let rep = dubu::tooling::npu::apply_npu_fixes(
+                    &dubu::tooling::npu::NpuFixOptions::default(),
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!("NPU runtime root: {}", rep.runtime_root.display());
+                    for act in &rep.actions {
+                        println!(
+                            "  [{}] {}/{}: {}",
+                            act.status, act.vendor, act.artifact, act.detail
+                        );
+                    }
+                    for w in &rep.warnings {
+                        println!("  [warn] {w}");
+                    }
+                    println!(
+                        "NPU status after setup: {}",
+                        if rep.ready_after {
+                            "ready"
+                        } else {
+                            "not ready (GPU fallback remains active)"
+                        }
+                    );
+                }
+                Ok(())
+            }
         };
     }
 
@@ -1088,6 +1117,18 @@ pub(crate) async fn cmd_doctor(
             ),
         ));
         server_fields.push(("Tokens".to_owned(), server.tokens_generated.to_string()));
+        if server.npu_gemm_ops > 0 || server.npu_fallbacks > 0 || server.npu_measured_gflops > 0.0 {
+            server_fields.push((
+                "NPU offload".to_owned(),
+                format!(
+                    "{} ops ({} concurrent, {:.2} TF/s, {} fallback)",
+                    server.npu_gemm_ops,
+                    server.npu_concurrent_ops,
+                    server.npu_measured_gflops / 1000.0,
+                    server.npu_fallbacks
+                ),
+            ));
+        }
     } else {
         server_fields.push((
             "Start".to_owned(),
@@ -1208,6 +1249,14 @@ pub(crate) async fn cmd_doctor(
     }
     if !resolved_cfg_path.is_file() || installed_models == 0 {
         println!("\nTip: run `dubu init --pull` to write dubu.toml and download qwen3-0.6b.");
+    }
+    if npu_deps.checks.iter().any(|c| {
+        c.status != dubu::tooling::npu::DepStatus::Ok
+            && c.hint.as_deref().is_some_and(|h| h.contains("--fix npu"))
+    }) {
+        println!(
+            "\nTip: run `dubu doctor --fix npu` to install pinned, SHA-256-verified NPU runtime dependencies."
+        );
     }
     Ok(())
 }

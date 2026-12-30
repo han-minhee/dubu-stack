@@ -781,6 +781,10 @@ mod tests {
             tokens_generated: 1234,
             npu_available: true,
             npu_device: "AMD XDNA2".to_owned(),
+            npu_gemm_ops: 48,
+            npu_concurrent_ops: 12,
+            npu_measured_gflops: 19660.0,
+            npu_fallbacks: 0,
         };
         let models = vec![
             assess_model(

@@ -27,6 +27,9 @@ pub struct InitArgs {
     /// Pull the default/selected model immediately during `dubu init`
     #[arg(long, default_value_t = false)]
     pub pull: bool,
+    /// Download and verify pinned NPU runtime dependencies during `dubu init`
+    #[arg(long, default_value_t = false)]
+    pub setup_npu: bool,
     /// Default HTTP server bind host (127.0.0.1)
     #[arg(long)]
     pub host: Option<String>,
@@ -355,6 +358,19 @@ pub fn run_init(
     let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
     let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
+    let npu_fix = if args.setup_npu {
+        match dubu::tooling::npu::apply_npu_fixes(&dubu::tooling::npu::NpuFixOptions::default()) {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                if !quiet && !json {
+                    eprintln!("Warning: NPU runtime setup failed (GPU remains active): {err}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     let npu_deps = dubu::tooling::npu::check_npu_dependencies();
     let mut catalog = discover_catalog(&paths, None, &hub).entries;
     catalog.push(dubu::tooling::catalog::hub::built_in_starter_entry());
@@ -404,6 +420,7 @@ pub fn run_init(
                 "allocatable_gib": alloc_gib,
             },
             "npu_deps": npu_deps,
+            "npu_fix": npu_fix,
             "recommendation": rec,
             "pulled": pulled,
         });

@@ -918,6 +918,19 @@ fn render_system(frame: &mut Frame, app: &AppState, area: Rect) {
 
     // Left/Top: Read-only Hardware, Server, Workspace summary
     let mut lines = Vec::new();
+    let live_npu_suffix = if app.server.reachable
+        && (app.server.npu_gemm_ops > 0
+            || app.server.npu_fallbacks > 0
+            || app.server.npu_measured_gflops > 0.0)
+    {
+        Some(format!(
+            " · {} ops · {:.2} TF/s",
+            app.server.npu_gemm_ops,
+            app.server.npu_measured_gflops / 1000.0
+        ))
+    } else {
+        None
+    };
     for (idx, (section, fields)) in app.system_sections.iter().enumerate() {
         if idx > 0 {
             lines.push(Line::raw(""));
@@ -926,10 +939,16 @@ fn render_system(frame: &mut Frame, app: &AppState, area: Rect) {
         let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
         for (k, v) in fields {
             let pad = width.saturating_sub(k.len());
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(format!("  {k}{}  ", " ".repeat(pad)), theme::label()),
                 Span::styled(v.as_str(), theme::value()),
-            ]));
+            ];
+            if k == "NPU"
+                && let Some(ref suffix) = live_npu_suffix
+            {
+                spans.push(Span::styled(suffix.as_str(), theme::badge_info()));
+            }
+            lines.push(Line::from(spans));
         }
     }
     lines.push(Line::raw(""));

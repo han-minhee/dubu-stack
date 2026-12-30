@@ -353,6 +353,127 @@ impl NpuSession {
         }
     }
 
+    /// Returns `true` when silent warmup calibration should be skipped.
+    pub fn should_skip_warmup_calibration(&self) -> bool {
+        if self.config.mode == NpuMode::Off
+            || !self.capability.available
+            || !self.supports_f16_gemm()
+            || std::env::var_os("DUBU_NPU_SKIP_WARMUP").is_some_and(|v| !v.is_empty() && v != "0")
+        {
+            return true;
+        }
+        let cal_path = self.cache.dir().join("npu-calibration.json");
+        NpuCalibration::load_from_file(&cal_path)
+            .is_ok_and(|existing| existing.hardware_fingerprint == self.capability.fingerprint)
+    }
+
+    /// Perform a silent, wall-clock-capped (<= 1s) first-run calibration warmup when
+    /// `npu-calibration.json` is missing or fingerprint-mismatched and the NPU supports FP16 GEMM.
+    /// Never prints to stdout and never fails model loading.
+    pub fn maybe_warmup_calibration(&self, dev: &crate::kernels::Device) {
+        if self.should_skip_warmup_calibration() {
+            return;
+        }
+        let cal_path = self.cache.dir().join("npu-calibration.json");
+        let Some(exec) = self.gemm_executor.as_ref() else {
+            return;
+        };
+        let t_total = Instant::now();
+        let (m, n, k) = (128usize, 1024usize, 1024usize);
+        let x_h: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.025)
+            .collect();
+        let mut w_kn = vec![0u16; k * n];
+        let mut w_nk_u32 = vec![0u32; n * (k / 2)];
+        for r in 0..n {
+            for c in 0..k {
+                let v = (((r * 13 + c * 7 + 5) % 31) as f32 - 15.0) * 0.02;
+                let bits = half::f16::from_f32(v).to_bits();
+                w_kn[c * n + r] = bits;
+                let wi = r * (k / 2) + (c / 2);
+                if c % 2 == 0 {
+                    w_nk_u32[wi] |= bits as u32;
+                } else {
+                    w_nk_u32[wi] |= (bits as u32) << 16;
+                }
+            }
+        }
+        let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+
+        // Quick NPU warmup (1 run; bail early if compilation exceeds 800 ms budget).
+        let npu_warm = exec.gemm_f32_with_f16_weights(&x_h, &w_kn, m, k, n);
+        if t_total.elapsed().as_millis() > 800 {
+            return;
+        }
+        let Ok(npu_ref) = npu_warm else {
+            return;
+        };
+        let t_n0 = Instant::now();
+        let mut npu_iters = 0u32;
+        for _ in 0..2 {
+            if t_total.elapsed().as_millis() > 900 {
+                break;
+            }
+            if exec.gemm_f32_with_f16_weights(&x_h, &w_kn, m, k, n).is_ok() {
+                npu_iters += 1;
+            }
+        }
+        if npu_iters == 0 {
+            return;
+        }
+        let npu_s = t_n0.elapsed().as_secs_f64() / npu_iters as f64;
+        let npu_gflops = (flops / npu_s.max(1e-9)) / 1e9;
+
+        // GPU timing + parity check.
+        let x_gpu = dev.create_f32(&x_h);
+        let out_gpu = dev.empty_f32(m * n);
+        let partial = dev.empty_f32(64 * 1024);
+        let w_gpu = crate::models::WeightMatrix::F16Packed {
+            buf: dev.create_u32(&w_nk_u32),
+            rows: n,
+            cols: k,
+        };
+        w_gpu.linear(dev, &x_gpu, &out_gpu, &partial, m);
+        if dev.sync().is_err() {
+            return;
+        }
+        if let Ok(gpu_ref) = dev.read_f32(&out_gpu) {
+            let max_err = gpu_ref
+                .iter()
+                .zip(npu_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if !max_err.is_finite() || max_err >= 1e-2 {
+                tracing::debug!(
+                    max_err,
+                    "skipping warmup npu-calibration.json write after parity check"
+                );
+                return;
+            }
+        }
+        let t_g0 = Instant::now();
+        w_gpu.linear(dev, &x_gpu, &out_gpu, &partial, m);
+        if dev.sync().is_err() {
+            return;
+        }
+        let gpu_s = t_g0.elapsed().as_secs_f64();
+        let gpu_gflops = (flops / gpu_s.max(1e-9)) / 1e9;
+        self.set_measured_gflops(npu_gflops);
+
+        let cal = NpuCalibration {
+            hardware_fingerprint: self.capability.fingerprint.clone(),
+            gpu_prefill_gflops: gpu_gflops,
+            npu_prefill_gflops: npu_gflops,
+            handoff_overhead_us: self.calibration.handoff_overhead_us,
+            recommended_prefill_min_batch: if npu_gflops >= gpu_gflops * 0.45 {
+                64
+            } else {
+                128
+            },
+        };
+        let _ = cal.save_to_file(&cal_path);
+    }
+
     fn load_or_default_calibration(
         cache_dir: &std::path::Path,
         gpu: &DeviceProfile,
@@ -1043,5 +1164,38 @@ impl NpuSession {
             overflow_layer_ops: self.overflow_layer_ops.load(Ordering::Relaxed),
             npu_measured_gflops: f64::from_bits(self.measured_gflops_bits.load(Ordering::Relaxed)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_skip_warmup_calibration_when_cached_or_off() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = NpuOffloadConfig {
+            mode: NpuMode::Prefill,
+            cache_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        };
+        let session = NpuSession::with_reference_executor(cfg);
+        let cal_path = tmp.path().join("npu-calibration.json");
+        let pre = NpuCalibration {
+            hardware_fingerprint: session.capability.fingerprint.clone(),
+            gpu_prefill_gflops: 1234.0,
+            npu_prefill_gflops: 5678.0,
+            handoff_overhead_us: 12.0,
+            recommended_prefill_min_batch: 64,
+        };
+        pre.save_to_file(&cal_path).expect("save pre-cached cal");
+        assert!(session.should_skip_warmup_calibration());
+
+        let off_session = NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Off,
+            cache_dir: Some(tmp.path().to_path_buf()),
+            ..Default::default()
+        });
+        assert!(off_session.should_skip_warmup_calibration());
     }
 }
