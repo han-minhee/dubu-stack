@@ -300,8 +300,46 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 .dk-hero-install {
-  margin-block-end: 1rem;
+  margin-block-end: 1.25rem;
   max-inline-size: 38rem;
+}
+
+.dk-points {
+  list-style: none;
+  margin: 0 0 1.25rem;
+  padding: 0;
+  max-inline-size: 38rem;
+  border-block-start: 1px solid var(--dk-line);
+}
+
+.dk-points li {
+  display: grid;
+  grid-template-columns: 1.65rem minmax(0, 1fr);
+  gap: 0.55rem;
+  align-items: baseline;
+  padding-block: 0.48rem;
+  border-block-end: 1px solid var(--dk-line);
+  font-size: 0.84rem;
+  line-height: 1.42;
+  color: var(--dk-muted);
+}
+
+.dk-points strong {
+  color: var(--dk-ink);
+  font-weight: 600;
+}
+
+.dk-points code {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--dk-ink);
+}
+
+.dk-point-idx {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--dk-accent);
 }
 
 @media (max-width: 900px) {
