@@ -645,6 +645,7 @@ pub fn plan_npu_fixes(opts: &NpuFixOptions) -> NpuFixReport {
     let cur_os = std::env::consts::OS;
     let cur_arch = std::env::consts::ARCH;
     let mut actions = Vec::new();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut warnings = Vec::new();
 
     if cur_os == "macos" && opts.vendor.is_none_or(|v| v == NpuVendor::AppleAne) {

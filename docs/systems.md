@@ -4,7 +4,7 @@ Verified hardware builds, build flags, and tested models across AMD, Apple, NVID
 
 | System | OS | Backend | Build flag | Tested models |
 | --- | --- | --- | --- | --- |
-| **AMD Strix Halo & Gorgon Halo** (`gfx1151`) | Linux | ROCm HIP · XDNA 2 NPU | `--no-default-features --features hip` | Qwen4 (`1,102.4 pp512`, `58.19` peak / `64.1` `B=64`), Gemma 4 `20gb` (`277.4 pp512`, `49.1–51.1` `B=64`), Muse Glimmer (`326.0 pp512` `+13.8%`), NemoChonk (`590.79 pp512`), `MAGI-2` (`7.23×` DiT / `8.31×` TurboVAED), `wan2.2-ti2v-5b` (`1.97×` / `−49%` VRAM), AMD XDNA 2 (`19.66 TF/s` · `1.48×` · `16/16` exact) |
+| **AMD Strix Halo & Gorgon Halo** (`gfx1151`) | Linux | ROCm HIP · XDNA 2 NPU | `--no-default-features --features hip` | Qwen4 (`1,102.4 pp512`, `58.19` peak / `67.4` `B=64`), Gemma 4 `20gb` (`277.4 pp512`, `49.1–51.1` `B=64`), Muse Glimmer (`326.0 pp512` `+13.8%`), NemoChonk (`590.79 pp512`), `MAGI-2` (`7.23×` DiT / `8.31×` TurboVAED), `wan2.2-ti2v-5b` (`1.97×` / `−49%` VRAM), AMD XDNA 2 (`19.66 TF/s` · `1.48×` · `16/16` exact) |
 | **AMD Radeon 890M** | Linux | ROCm HIP | `--no-default-features --features hip` | Gemma 4 31B |
 | **Intel GPU** (`Core Ultra 7 356H`, Panther Lake `4-Xe3`) | Windows / Linux | WGPU / Vulkan · Intel NPU 5000 | default | Muse Glimmer 1.5 (`35.9 pp · 3.59 tok/s`), Gemma 4 31B `Q4_K_M` (`44.6 pp · 3.35 tok/s`), Intel NPU 5000 (`1.23 TF/s` · `1.32×` `GPU \|\| NPU` · `24/24` exact) |
 | **Apple Silicon** (`Apple M4`) | macOS | Metal · Apple ANE | `--no-default-features --features metal-native` | Gemma 4 31B, Muse Glimmer 1.5 (`20.8 pp · 3.19 tok/s`), Qwen4-35B-A3B, Apple M4 ANE (`3.81 TF/s` · `2.36×` `Metal \|\| ANE` · `32/32` exact) |
@@ -17,6 +17,7 @@ Check detected hardware, list execution recipes, and save a local hardware calib
 
 ```sh
 dubu --backend hip doctor        # Linux AMD (or metal-native / cuda / wgpu)
+dubu doctor --fix npu            # install pinned minimal NPU runtimes
 dubu config recipes
 dubu bench hardware synthetic --save-calibration
 dubu bench hardware npu --save-calibration
