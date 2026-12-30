@@ -1,4 +1,5 @@
 use super::super::*;
+use super::moe_cpu_simd;
 use super::{PackedMoeProf, packed_moe_supports_b1_blocksum, try_moe_forward_b1_blocksum_prof};
 use crate::kernels::{Device, GpuBuffer, moe, quant};
 use crate::models::config::{ModelError, Result};
@@ -24,6 +25,51 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     mut moe_prof: Option<&mut PackedMoeProf>,
     scratch: &mut ExecutionScratch,
 ) -> Result<bool> {
+    if !dev.is_capturing()
+        && let (
+            PackedMoeProj::HostSpilled(hg),
+            PackedMoeProj::HostSpilled(hu),
+            PackedMoeProj::HostSpilled(hd),
+        ) = (gate, up, down)
+        && moe_cpu_simd::should_use_hybrid_cpu_moe(dev)
+        && moe_cpu_simd::supports_trio(hg, hu, hd)
+        && ffn_in.len >= batch * in_dim
+        && out_buf.len >= batch * in_dim
+        && scratch.q4_moe_top_idx.len >= batch * k
+        && scratch.q4_moe_top_w.len >= batch * k
+    {
+        let t_cpu = moe_prof.as_ref().map(|_| std::time::Instant::now());
+        let x_host = dev
+            .read_f32(&ffn_in.slice_elems(0, batch * in_dim))
+            .map_err(|e| ModelError::Unsupported(format!("read MoE ffn_in for CPU eval: {e}")))?;
+        let top_idx_host = dev
+            .read_u32(&scratch.q4_moe_top_idx.slice_elems(0, batch * k))
+            .map_err(|e| ModelError::Unsupported(format!("read MoE top_idx for CPU eval: {e}")))?;
+        let top_w_host = dev
+            .read_f32(&scratch.q4_moe_top_w.slice_elems(0, batch * k))
+            .map_err(|e| ModelError::Unsupported(format!("read MoE top_w for CPU eval: {e}")))?;
+        if let Some(cpu_out) = moe_cpu_simd::try_eval_host_spilled_moe_cpu(
+            hg,
+            hu,
+            hd,
+            &x_host,
+            &top_idx_host,
+            &top_w_host,
+            batch,
+            in_dim,
+            d_ff_local,
+            k,
+            act_kind,
+            p0,
+            p1,
+        ) {
+            dev.write_f32_inplace(out_buf, &cpu_out);
+            if let (Some(prof), Some(t0)) = (moe_prof.as_deref_mut(), t_cpu) {
+                prof.moe_s1_ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
+            return Ok(false);
+        }
+    }
     if batch >= 2 {
         scratch.ensure_mm_moe_slot_out(dev, batch * k * in_dim);
     }

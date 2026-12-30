@@ -14,9 +14,15 @@ pub const ANE_STATIC_BUCKETS: &[usize] = &[1, 64, 128];
 pub const IOSURFACE_ROW_ALIGN_BYTES: usize = 64;
 
 /// Maximum 2D `IOSurface` width/height on Apple Silicon (`IOSurfaceGetPropertyMaximum` = 16384;
-/// max `bytesPerRow` = 32768 = 16384 FP16 elements). Projections exceeding this bound along `M`,
-/// `K`, or `N` (e.g. Gemma-4-31B `inter = 21504`) are tiled evenly into `<= 16384` sub-plans.
+/// max `bytesPerRow` = 32768 = 16384 FP16 elements). Projections exceeding this bound along `K`
+/// or `N` (e.g. Gemma-4-31B `inter = 21504`) are tiled evenly into `<= 16384` sub-plans.
 pub const ANE_MAX_SURFACE_DIM: usize = 16384;
+
+/// Maximum token-batch (`M`) tile dispatched per CoreML ANE plan.
+///
+/// Matches the Intel NPU and Qualcomm HTP caps so long prompts (`M = 490+`) chunk cleanly into
+/// reusable `.mlmodelc` plans instead of sending oversized graphs that can stall `ANE_ProgramSendRequest`.
+pub const ANE_MAX_M_TILE: usize = 256;
 
 /// Split `dim` into balanced `(offset, len)` tiles each `<= max_tile`.
 ///
@@ -64,6 +70,61 @@ pub fn ane_aligned_stride(cols: usize, elem_bytes: usize) -> usize {
 /// Select the smallest static CoreML ANE prefill/decode bucket `>= seq_len`.
 pub fn select_ane_bucket(seq_len: usize) -> Option<usize> {
     ANE_STATIC_BUCKETS.iter().copied().find(|&b| b >= seq_len)
+}
+
+/// Surface slot indices matching `dubu_ane_surface_metal_texture` in `apple_ane_bridge.m`.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AneSurfaceSlot {
+    X = 0,
+    W0 = 1,
+    Y0 = 2,
+    W1 = 3,
+    Y1 = 4,
+}
+
+/// Reusable host scratch buffers for ANE tile extraction, FP16 conversion, and dequantization.
+#[cfg(any(test, target_os = "macos"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Default)]
+struct AneConversionScratch {
+    w0_f16: Vec<u16>,
+    w1_f16: Vec<u16>,
+    dequant_w_f16: Vec<u16>,
+    x_f32: Vec<f32>,
+    y0_f32: Vec<f32>,
+    y1_f32: Vec<f32>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl AneConversionScratch {
+    fn copy_tile_into<T: Copy>(
+        dst: &mut Vec<T>,
+        src: &[T],
+        src_cols: usize,
+        r0: usize,
+        r_len: usize,
+        c0: usize,
+        c_len: usize,
+    ) {
+        dst.clear();
+        let needed = r_len * c_len;
+        if dst.capacity() < needed {
+            dst.reserve(needed);
+        }
+        for r in r0..r0 + r_len {
+            let base = r * src_cols + c0;
+            dst.extend_from_slice(&src[base..base + c_len]);
+        }
+    }
+
+    fn resize_zeroed<T: Copy + Default>(dst: &mut Vec<T>, needed: usize) {
+        dst.clear();
+        if dst.capacity() < needed {
+            dst.reserve(needed);
+        }
+        dst.resize(needed, T::default());
+    }
 }
 
 // ============================================================================
@@ -343,7 +404,8 @@ pub mod macos_coreml {
     use crate::npu::error::{NpuError, Result};
 
     use super::{
-        ane_aligned_stride, build_coreml_fp16_dual_matmul_model, build_coreml_fp16_matmul_model,
+        AneConversionScratch, AneSurfaceSlot, ane_aligned_stride,
+        build_coreml_fp16_dual_matmul_model, build_coreml_fp16_matmul_model,
     };
 
     #[repr(C)]
@@ -403,6 +465,61 @@ pub mod macos_coreml {
             out_buf: *mut core::ffi::c_char,
             out_cap: usize,
         ) -> i32;
+
+        fn dubu_ane_surface_metal_texture(
+            plan: *mut DubuAneCompiledPlan,
+            mtl_device_ptr: *mut core::ffi::c_void,
+            slot: i32,
+        ) -> *mut core::ffi::c_void;
+
+        fn dubu_ane_release_objc_object(obj: *mut core::ffi::c_void);
+    }
+
+    /// RAII wrapper for a zero-copy `id<MTLTexture>` backed by a compiled ANE plan's `IOSurface`.
+    /// Releases the retained Objective-C texture via `dubu_ane_release_objc_object` on drop.
+    pub struct AneMetalSurfaceBinding {
+        texture_ptr: *mut core::ffi::c_void,
+        slot: AneSurfaceSlot,
+    }
+
+    // SAFETY: Retained `id<MTLTexture>` pointers are thread-safe to transfer and release.
+    unsafe impl Send for AneMetalSurfaceBinding {}
+    unsafe impl Sync for AneMetalSurfaceBinding {}
+
+    impl AneMetalSurfaceBinding {
+        /// Wrap a `+1` retained `id<MTLTexture>` pointer returned by
+        /// `dubu_ane_surface_metal_texture`. Returns `None` when null.
+        ///
+        /// # Safety
+        /// `texture_ptr` must be null or a `+1` retained Objective-C object compatible with `CFRelease`.
+        pub unsafe fn from_raw(
+            texture_ptr: *mut core::ffi::c_void,
+            slot: AneSurfaceSlot,
+        ) -> Option<Self> {
+            if texture_ptr.is_null() {
+                None
+            } else {
+                Some(Self { texture_ptr, slot })
+            }
+        }
+
+        pub fn as_raw_texture(&self) -> *mut core::ffi::c_void {
+            self.texture_ptr
+        }
+
+        pub fn slot(&self) -> AneSurfaceSlot {
+            self.slot
+        }
+    }
+
+    impl Drop for AneMetalSurfaceBinding {
+        fn drop(&mut self) {
+            if !self.texture_ptr.is_null() {
+                // SAFETY: `texture_ptr` holds a `+1` retain from `dubu_ane_surface_metal_texture`.
+                unsafe { dubu_ane_release_objc_object(self.texture_ptr) };
+                self.texture_ptr = core::ptr::null_mut();
+            }
+        }
     }
 
     const MAX_CACHED_PLANS: usize = 16;
@@ -530,6 +647,7 @@ pub mod macos_coreml {
         hw_fingerprint: String,
         compute_units_mode: i32,
         plans: Mutex<PlanCache>,
+        scratch: Mutex<AneConversionScratch>,
     }
 
     impl AppleAneCoreMlExecutor {
@@ -544,6 +662,43 @@ pub mod macos_coreml {
                 hw_fingerprint: hw_fingerprint.into(),
                 compute_units_mode,
                 plans: Mutex::new(PlanCache::new()),
+                scratch: Mutex::new(AneConversionScratch::default()),
+            })
+        }
+
+        /// Create a zero-copy `id<MTLTexture>` backed by a compiled plan's 64B-aligned `IOSurface`.
+        ///
+        /// # Safety
+        /// `mtl_device_ptr` must be a valid non-null `id<MTLDevice>` Objective-C pointer.
+        pub unsafe fn bind_surface_metal_texture(
+            &self,
+            m: usize,
+            k: usize,
+            n: usize,
+            dual: bool,
+            slot: AneSurfaceSlot,
+            mtl_device_ptr: *mut core::ffi::c_void,
+        ) -> Result<AneMetalSurfaceBinding> {
+            if mtl_device_ptr.is_null() {
+                return Err(NpuError::ExecutionFailed("null MTLDevice pointer".into()));
+            }
+            if !dual && matches!(slot, AneSurfaceSlot::W1 | AneSurfaceSlot::Y1) {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "ANE surface slot {slot:?} requires a dual plan"
+                )));
+            }
+            let plan = self.get_or_compile_plan(m, k, n, dual)?;
+            let guard = plan
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+            // SAFETY: `guard.raw` is valid while locked; `mtl_device_ptr` satisfies caller contract.
+            let raw_tex =
+                unsafe { dubu_ane_surface_metal_texture(guard.raw, mtl_device_ptr, slot as i32) };
+            // SAFETY: `dubu_ane_surface_metal_texture` returns a `+1` retained ObjC object or NULL.
+            unsafe { AneMetalSurfaceBinding::from_raw(raw_tex, slot) }.ok_or_else(|| {
+                NpuError::ExecutionFailed(format!(
+                    "dubu_ane_surface_metal_texture returned null for slot {slot:?} [{m}x{k}x{n}]"
+                ))
             })
         }
 
@@ -673,19 +828,19 @@ pub mod macos_coreml {
             Ok(out)
         }
 
-        fn run_tile_f32_f16(
+        fn run_tile_f32_f16_into(
             &self,
             x_f32: &[f32],
             w_kn_f16: &[u16],
+            out: &mut [f32],
             batch: usize,
             cols: usize,
             rows: usize,
-        ) -> Result<Vec<f32>> {
+        ) -> Result<()> {
             let plan = self.get_or_compile_plan(batch, cols, rows, false)?;
             let guard = plan
                 .lock()
                 .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
-            let mut out = vec![0.0f32; batch * rows];
             let mut err_buf = [0 as core::ffi::c_char; 512];
             // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
             let rc = unsafe {
@@ -704,25 +859,38 @@ pub mod macos_coreml {
                     err_buf_to_string(&err_buf)
                 )));
             }
+            Ok(())
+        }
+
+        fn run_tile_f32_f16(
+            &self,
+            x_f32: &[f32],
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<Vec<f32>> {
+            let mut out = vec![0.0f32; batch * rows];
+            self.run_tile_f32_f16_into(x_f32, w_kn_f16, &mut out, batch, cols, rows)?;
             Ok(out)
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn run_tile_dual_f32_f16(
+        fn run_tile_dual_f32_f16_into(
             &self,
             x_f32: &[f32],
             w0_kn_f16: &[u16],
             w1_kn_f16: &[u16],
+            y0: &mut [f32],
+            y1: &mut [f32],
             batch: usize,
             cols: usize,
             rows: usize,
-        ) -> Result<(Vec<f32>, Vec<f32>)> {
+        ) -> Result<()> {
             let plan = self.get_or_compile_plan(batch, cols, rows, true)?;
             let guard = plan
                 .lock()
                 .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
-            let mut y0 = vec![0.0f32; batch * rows];
-            let mut y1 = vec![0.0f32; batch * rows];
             let mut err_buf = [0 as core::ffi::c_char; 512];
             // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
             let rc = unsafe {
@@ -743,7 +911,80 @@ pub mod macos_coreml {
                     err_buf_to_string(&err_buf)
                 )));
             }
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_tile_dual_f32_f16(
+            &self,
+            x_f32: &[f32],
+            w0_kn_f16: &[u16],
+            w1_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+        ) -> Result<(Vec<f32>, Vec<f32>)> {
+            let mut y0 = vec![0.0f32; batch * rows];
+            let mut y1 = vec![0.0f32; batch * rows];
+            self.run_tile_dual_f32_f16_into(
+                x_f32, w0_kn_f16, w1_kn_f16, &mut y0, &mut y1, batch, cols, rows,
+            )?;
             Ok((y0, y1))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn exec_f32_with_f16_weights_tiled(
+            &self,
+            x_f32: &[f32],
+            w_kn_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+            x_scratch: &mut Vec<f32>,
+            w_scratch: &mut Vec<u16>,
+            y_scratch: &mut Vec<f32>,
+        ) -> Result<Vec<f32>> {
+            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_M_TILE);
+            let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
+            let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
+            let mut out = vec![0.0f32; batch * rows];
+            for &(m0, m_len) in &m_tiles {
+                for &(k0, k_len) in &k_tiles {
+                    let x_sub: &[f32] = if k0 == 0 && k_len == cols {
+                        &x_f32[m0 * cols..(m0 + m_len) * cols]
+                    } else {
+                        AneConversionScratch::copy_tile_into(
+                            x_scratch, x_f32, cols, m0, m_len, k0, k_len,
+                        );
+                        x_scratch.as_slice()
+                    };
+                    for &(n0, n_len) in &n_tiles {
+                        let w_sub: &[u16] = if n0 == 0 && n_len == rows {
+                            &w_kn_f16[k0 * rows..(k0 + k_len) * rows]
+                        } else {
+                            AneConversionScratch::copy_tile_into(
+                                w_scratch, w_kn_f16, rows, k0, k_len, n0, n_len,
+                            );
+                            w_scratch.as_slice()
+                        };
+                        AneConversionScratch::resize_zeroed(y_scratch, m_len * n_len);
+                        self.run_tile_f32_f16_into(x_sub, w_sub, y_scratch, m_len, k_len, n_len)?;
+                        for r in 0..m_len {
+                            let dst_off = (m0 + r) * rows + n0;
+                            let src_off = r * n_len;
+                            if k0 == 0 {
+                                out[dst_off..dst_off + n_len]
+                                    .copy_from_slice(&y_scratch[src_off..src_off + n_len]);
+                            } else {
+                                for c in 0..n_len {
+                                    out[dst_off + c] += y_scratch[src_off + c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
         }
     }
 
@@ -792,13 +1033,13 @@ pub mod macos_coreml {
                     "ANE gemm_f16 buffer too small for [{batch}x{cols}] * [{cols}x{rows}]"
                 )));
             }
-            if batch <= super::ANE_MAX_SURFACE_DIM
+            if batch <= super::ANE_MAX_M_TILE
                 && cols <= super::ANE_MAX_SURFACE_DIM
                 && rows <= super::ANE_MAX_SURFACE_DIM
             {
                 return self.run_tile_f16(x_f16, w_kn_f16, batch, cols, rows);
             }
-            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_SURFACE_DIM);
+            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_M_TILE);
             let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
             let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
             if k_tiles.len() == 1 {
@@ -856,50 +1097,27 @@ pub mod macos_coreml {
                     "ANE gemm_f32_with_f16_weights buffer too small for [{batch}x{cols}] * [{cols}x{rows}]"
                 )));
             }
-            if batch <= super::ANE_MAX_SURFACE_DIM
+            if batch <= super::ANE_MAX_M_TILE
                 && cols <= super::ANE_MAX_SURFACE_DIM
                 && rows <= super::ANE_MAX_SURFACE_DIM
             {
                 return self.run_tile_f32_f16(x_f32, w_kn_f16, batch, cols, rows);
             }
-            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_SURFACE_DIM);
-            let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
-            let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
-            let mut out = vec![0.0f32; batch * rows];
-            for &(m0, m_len) in &m_tiles {
-                for &(k0, k_len) in &k_tiles {
-                    let x_sub_owned;
-                    let x_sub: &[f32] = if k0 == 0 && k_len == cols {
-                        &x_f32[m0 * cols..(m0 + m_len) * cols]
-                    } else {
-                        x_sub_owned = extract_tile(x_f32, cols, m0, m_len, k0, k_len);
-                        &x_sub_owned
-                    };
-                    for &(n0, n_len) in &n_tiles {
-                        let w_sub_owned;
-                        let w_sub: &[u16] = if n0 == 0 && n_len == rows {
-                            &w_kn_f16[k0 * rows..(k0 + k_len) * rows]
-                        } else {
-                            w_sub_owned = extract_tile(w_kn_f16, rows, k0, k_len, n0, n_len);
-                            &w_sub_owned
-                        };
-                        let y_sub = self.run_tile_f32_f16(x_sub, w_sub, m_len, k_len, n_len)?;
-                        for r in 0..m_len {
-                            let dst_off = (m0 + r) * rows + n0;
-                            let src_off = r * n_len;
-                            if k0 == 0 {
-                                out[dst_off..dst_off + n_len]
-                                    .copy_from_slice(&y_sub[src_off..src_off + n_len]);
-                            } else {
-                                for c in 0..n_len {
-                                    out[dst_off + c] += y_sub[src_off + c];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(out)
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE scratch mutex poisoned".into()))?;
+            let s = &mut *scratch;
+            self.exec_f32_with_f16_weights_tiled(
+                x_f32,
+                w_kn_f16,
+                batch,
+                cols,
+                rows,
+                &mut s.x_f32,
+                &mut s.w0_f16,
+                &mut s.y0_f32,
+            )
         }
 
         fn gemm_dual_f32_with_f16_weights(
@@ -922,53 +1140,89 @@ pub mod macos_coreml {
                     "ANE dual gemm buffer too small for [{batch}x{cols}] * 2x[{cols}x{rows}]"
                 )));
             }
-            if batch <= super::ANE_MAX_SURFACE_DIM
+            if batch <= super::ANE_MAX_M_TILE
                 && cols <= super::ANE_MAX_SURFACE_DIM
                 && rows <= super::ANE_MAX_SURFACE_DIM
             {
                 return self.run_tile_dual_f32_f16(x_f32, w0_kn_f16, w1_kn_f16, batch, cols, rows);
             }
-            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_SURFACE_DIM);
+            let m_tiles = super::ane_tile_ranges(batch, super::ANE_MAX_M_TILE);
             let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
             let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE scratch mutex poisoned".into()))?;
+            let s = &mut *scratch;
             let mut y0 = vec![0.0f32; batch * rows];
             let mut y1 = vec![0.0f32; batch * rows];
             for &(m0, m_len) in &m_tiles {
                 for &(k0, k_len) in &k_tiles {
-                    let x_sub_owned;
                     let x_sub: &[f32] = if k0 == 0 && k_len == cols {
                         &x_f32[m0 * cols..(m0 + m_len) * cols]
                     } else {
-                        x_sub_owned = extract_tile(x_f32, cols, m0, m_len, k0, k_len);
-                        &x_sub_owned
+                        AneConversionScratch::copy_tile_into(
+                            &mut s.x_f32,
+                            x_f32,
+                            cols,
+                            m0,
+                            m_len,
+                            k0,
+                            k_len,
+                        );
+                        s.x_f32.as_slice()
                     };
                     for &(n0, n_len) in &n_tiles {
-                        let w0_owned;
-                        let w1_owned;
                         let (w0_sub, w1_sub): (&[u16], &[u16]) = if n0 == 0 && n_len == rows {
                             (
                                 &w0_kn_f16[k0 * rows..(k0 + k_len) * rows],
                                 &w1_kn_f16[k0 * rows..(k0 + k_len) * rows],
                             )
                         } else {
-                            w0_owned = extract_tile(w0_kn_f16, rows, k0, k_len, n0, n_len);
-                            w1_owned = extract_tile(w1_kn_f16, rows, k0, k_len, n0, n_len);
-                            (&w0_owned, &w1_owned)
+                            AneConversionScratch::copy_tile_into(
+                                &mut s.w0_f16,
+                                w0_kn_f16,
+                                rows,
+                                k0,
+                                k_len,
+                                n0,
+                                n_len,
+                            );
+                            AneConversionScratch::copy_tile_into(
+                                &mut s.w1_f16,
+                                w1_kn_f16,
+                                rows,
+                                k0,
+                                k_len,
+                                n0,
+                                n_len,
+                            );
+                            (s.w0_f16.as_slice(), s.w1_f16.as_slice())
                         };
-                        let (p0, p1) =
-                            self.run_tile_dual_f32_f16(x_sub, w0_sub, w1_sub, m_len, k_len, n_len)?;
+                        AneConversionScratch::resize_zeroed(&mut s.y0_f32, m_len * n_len);
+                        AneConversionScratch::resize_zeroed(&mut s.y1_f32, m_len * n_len);
+                        self.run_tile_dual_f32_f16_into(
+                            x_sub,
+                            w0_sub,
+                            w1_sub,
+                            &mut s.y0_f32,
+                            &mut s.y1_f32,
+                            m_len,
+                            k_len,
+                            n_len,
+                        )?;
                         for r in 0..m_len {
                             let dst_off = (m0 + r) * rows + n0;
                             let src_off = r * n_len;
                             if k0 == 0 {
                                 y0[dst_off..dst_off + n_len]
-                                    .copy_from_slice(&p0[src_off..src_off + n_len]);
+                                    .copy_from_slice(&s.y0_f32[src_off..src_off + n_len]);
                                 y1[dst_off..dst_off + n_len]
-                                    .copy_from_slice(&p1[src_off..src_off + n_len]);
+                                    .copy_from_slice(&s.y1_f32[src_off..src_off + n_len]);
                             } else {
                                 for c in 0..n_len {
-                                    y0[dst_off + c] += p0[src_off + c];
-                                    y1[dst_off + c] += p1[src_off + c];
+                                    y0[dst_off + c] += s.y0_f32[src_off + c];
+                                    y1[dst_off + c] += s.y1_f32[src_off + c];
                                 }
                             }
                         }
@@ -1004,8 +1258,14 @@ pub mod macos_coreml {
                     "Q8_0SoA buffer smaller than declared matrix".into(),
                 ));
             }
-            let mut w_kn = vec![0u16; cols * rows];
-            w_kn.par_chunks_mut(rows)
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE scratch mutex poisoned".into()))?;
+            let s = &mut *scratch;
+            AneConversionScratch::resize_zeroed(&mut s.dequant_w_f16, cols * rows);
+            s.dequant_w_f16
+                .par_chunks_mut(rows)
                 .enumerate()
                 .for_each(|(c, dst_row)| {
                     let blk = c / 32;
@@ -1025,7 +1285,30 @@ pub mod macos_coreml {
                         *dst = f16::from_f32(d * (q as f32)).to_bits();
                     }
                 });
-            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            if x_f32.len() < batch * cols {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "ANE gemm_q8_0_soa buffer too small for [{batch}x{cols}] * [{cols}x{rows}]"
+                )));
+            }
+            if batch <= super::ANE_MAX_M_TILE
+                && cols <= super::ANE_MAX_SURFACE_DIM
+                && rows <= super::ANE_MAX_SURFACE_DIM
+            {
+                return self.run_tile_f32_f16(x_f32, &s.dequant_w_f16, batch, cols, rows);
+            }
+            self.exec_f32_with_f16_weights_tiled(
+                x_f32,
+                &s.dequant_w_f16,
+                batch,
+                cols,
+                rows,
+                &mut s.x_f32,
+                &mut s.w0_f16,
+                &mut s.y0_f32,
+            )
         }
 
         fn gemm_q4_0_soa(
@@ -1052,8 +1335,14 @@ pub mod macos_coreml {
                     "Q4_0SoA buffer smaller than declared matrix".into(),
                 ));
             }
-            let mut w_kn = vec![0u16; cols * rows];
-            w_kn.par_chunks_mut(rows)
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE scratch mutex poisoned".into()))?;
+            let s = &mut *scratch;
+            AneConversionScratch::resize_zeroed(&mut s.dequant_w_f16, cols * rows);
+            s.dequant_w_f16
+                .par_chunks_mut(rows)
                 .enumerate()
                 .for_each(|(c, dst_row)| {
                     let blk = c / 32;
@@ -1076,7 +1365,30 @@ pub mod macos_coreml {
                         *dst = f16::from_f32(d * ((nib as i32 - 8) as f32)).to_bits();
                     }
                 });
-            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            if x_f32.len() < batch * cols {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "ANE gemm_q4_0_soa buffer too small for [{batch}x{cols}] * [{cols}x{rows}]"
+                )));
+            }
+            if batch <= super::ANE_MAX_M_TILE
+                && cols <= super::ANE_MAX_SURFACE_DIM
+                && rows <= super::ANE_MAX_SURFACE_DIM
+            {
+                return self.run_tile_f32_f16(x_f32, &s.dequant_w_f16, batch, cols, rows);
+            }
+            self.exec_f32_with_f16_weights_tiled(
+                x_f32,
+                &s.dequant_w_f16,
+                batch,
+                cols,
+                rows,
+                &mut s.x_f32,
+                &mut s.w0_f16,
+                &mut s.y0_f32,
+            )
         }
     }
 }
@@ -1129,6 +1441,50 @@ mod tests {
             ane_tile_ranges(17001, ANE_MAX_SURFACE_DIM),
             vec![(0, 8501), (8501, 8500)]
         );
+        // Long prompts (e.g. M=490) must split into balanced <= ANE_MAX_M_TILE (256) chunks.
+        let m490 = ane_tile_ranges(490, ANE_MAX_M_TILE);
+        assert_eq!(m490, vec![(0, 245), (245, 245)]);
+        assert!(m490.iter().all(|&(_, len)| len <= ANE_MAX_M_TILE));
+    }
+
+    #[test]
+    fn surface_slot_ffi_layout_and_scratch_reuse() {
+        assert_eq!(
+            core::mem::size_of::<AneSurfaceSlot>(),
+            core::mem::size_of::<i32>()
+        );
+        assert_eq!(AneSurfaceSlot::X as i32, 0);
+        assert_eq!(AneSurfaceSlot::W0 as i32, 1);
+        assert_eq!(AneSurfaceSlot::Y0 as i32, 2);
+        assert_eq!(AneSurfaceSlot::W1 as i32, 3);
+        assert_eq!(AneSurfaceSlot::Y1 as i32, 4);
+
+        let src_u16: Vec<u16> = (0..24).collect();
+        let mut scratch = AneConversionScratch::default();
+        AneConversionScratch::copy_tile_into(&mut scratch.w0_f16, &src_u16, 6, 1, 2, 2, 3);
+        assert_eq!(scratch.w0_f16, vec![8, 9, 10, 14, 15, 16]);
+        let ptr_u16 = scratch.w0_f16.as_ptr();
+        let cap_u16 = scratch.w0_f16.capacity();
+
+        // Smaller/equal tile reuses the existing allocation without reallocating.
+        AneConversionScratch::copy_tile_into(&mut scratch.w0_f16, &src_u16, 6, 0, 2, 1, 2);
+        assert_eq!(scratch.w0_f16, vec![1, 2, 7, 8]);
+        assert_eq!(scratch.w0_f16.as_ptr(), ptr_u16);
+        assert_eq!(scratch.w0_f16.capacity(), cap_u16);
+
+        AneConversionScratch::resize_zeroed(&mut scratch.dequant_w_f16, 128);
+        let deq_ptr = scratch.dequant_w_f16.as_ptr();
+        let deq_cap = scratch.dequant_w_f16.capacity();
+        assert!(scratch.dequant_w_f16.iter().all(|&v| v == 0));
+        AneConversionScratch::resize_zeroed(&mut scratch.dequant_w_f16, 64);
+        assert_eq!(scratch.dequant_w_f16.len(), 64);
+        assert_eq!(scratch.dequant_w_f16.as_ptr(), deq_ptr);
+        assert_eq!(scratch.dequant_w_f16.capacity(), deq_cap);
+
+        AneConversionScratch::resize_zeroed(&mut scratch.y0_f32, 32);
+        let y0_ptr = scratch.y0_f32.as_ptr();
+        AneConversionScratch::resize_zeroed(&mut scratch.y0_f32, 16);
+        assert_eq!(scratch.y0_f32.as_ptr(), y0_ptr);
     }
 
     #[cfg(target_os = "macos")]

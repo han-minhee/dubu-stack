@@ -188,6 +188,270 @@ pub struct IntelOpenVinoDeviceInfo {
     pub full_device_name: String,
     pub driver_version: Option<String>,
     pub total_mem_bytes: Option<u64>,
+    /// `true` when the loaded OpenVINO C library exposes Level Zero USM remote-context symbols.
+    pub has_remote_context_usm: bool,
+}
+
+/// Reusable host FP16 scratch buffers shared across Intel NPU calls to eliminate per-matmul heap churn.
+#[allow(dead_code)]
+#[derive(Default)]
+struct IntelScratchBuffers {
+    x_f16: Vec<u16>,
+    x_padded: Vec<u16>,
+    y_f16: Vec<u16>,
+}
+
+#[allow(dead_code)]
+impl IntelScratchBuffers {
+    fn ensure_x_f16(&mut self, len: usize) -> &mut [u16] {
+        if self.x_f16.len() < len {
+            self.x_f16.resize(len, 0);
+        }
+        &mut self.x_f16[..len]
+    }
+
+    fn ensure_x_padded(&mut self, len: usize) -> &mut [u16] {
+        if self.x_padded.len() < len {
+            self.x_padded.resize(len, 0);
+        }
+        &mut self.x_padded[..len]
+    }
+
+    fn ensure_y_f16(&mut self, len: usize) -> &mut [u16] {
+        if self.y_f16.len() < len {
+            self.y_f16.resize(len, 0);
+        }
+        &mut self.y_f16[..len]
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn quant_graphs_enabled_from_val(val: Option<&str>) -> bool {
+    val != Some("0")
+}
+
+#[allow(dead_code)]
+pub(crate) fn quant_graphs_enabled() -> bool {
+    quant_graphs_enabled_from_val(std::env::var("DUBU_NPU_QUANT_GRAPHS").ok().as_deref())
+}
+
+/// Unpack offset-8 sequential 4-bit weights `[rows, k_blocks, block_bytes]` and scales `[rows, k_blocks]`
+/// into transposed `W4A16` OpenVINO `DequantizeLinear(axis=0)` inputs `W_q: i8 [cols, rows]` and
+/// `W_scale: f16 [k_blocks, rows]`.
+#[allow(dead_code)]
+pub(crate) fn unpack_q4_to_w4a16_kn(
+    w_q4_packed: &[u8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> Result<(Vec<i8>, Vec<u16>)> {
+    let bs = block_size.max(16);
+    let k_blocks = cols.div_ceil(bs);
+    let block_bytes = (bs * 4).div_ceil(8);
+    let need_w = rows
+        .checked_mul(k_blocks)
+        .and_then(|v| v.checked_mul(block_bytes))
+        .ok_or_else(|| NpuError::ShapeMismatch("Q4 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(k_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q4 scale buffer size overflow".into()))?;
+    if w_q4_packed.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q4 buffer too small for [{rows}x{cols}] block_size={bs}: got w={} (need {need_w}), s={} (need {need_s})",
+            w_q4_packed.len(),
+            w_scales_f16.len()
+        )));
+    }
+
+    let mut w_q_kn = vec![0i8; cols * rows];
+    let mut w_scale_kn = vec![0u16; k_blocks * rows];
+    for r in 0..rows {
+        for blk in 0..k_blocks {
+            w_scale_kn[blk * rows + r] = w_scales_f16[r * k_blocks + blk];
+            let k_start = blk * bs;
+            let k_end = (k_start + bs).min(cols);
+            for (within, c) in (k_start..k_end).enumerate() {
+                let byte = w_q4_packed[(r * k_blocks + blk) * block_bytes + (within / 2)];
+                let nib = if (within & 1) == 0 {
+                    byte & 0x0F
+                } else {
+                    byte >> 4
+                };
+                w_q_kn[c * rows + r] = (nib as i32 - 8) as i8;
+            }
+        }
+    }
+    Ok((w_q_kn, w_scale_kn))
+}
+
+#[allow(dead_code)]
+pub(crate) fn dequant_q4_packed_to_f16_kn(
+    w_q4_packed: &[u8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> Result<Vec<u16>> {
+    use crate::core::f32_to_f16_bits;
+    use rayon::prelude::*;
+
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let block_bytes = (bs * 4).div_ceil(8);
+    let need_w = rows
+        .checked_mul(n_blocks)
+        .and_then(|v| v.checked_mul(block_bytes))
+        .ok_or_else(|| NpuError::ShapeMismatch("Q4 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q4 scale buffer size overflow".into()))?;
+    if w_q4_packed.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q4 buffer too small for [{rows}x{cols}] block_size={bs}"
+        )));
+    }
+
+    let mut w_kn = vec![0u16; cols * rows];
+    w_kn.par_chunks_mut(rows)
+        .enumerate()
+        .for_each(|(c, dst_row)| {
+            let blk = c / bs;
+            let within = c % bs;
+            let byte_idx = within / 2;
+            let hi = (within & 1) == 1;
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                let d = f16_bits_to_f32(w_scales_f16[r * n_blocks + blk]);
+                let byte = w_q4_packed[(r * n_blocks + blk) * block_bytes + byte_idx];
+                let nib = if hi { byte >> 4 } else { byte & 0x0F };
+                *dst = f32_to_f16_bits(d * ((nib as i32 - 8) as f32));
+            }
+        });
+    Ok(w_kn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dequant_q8_to_f16_kn(
+    w_q8: &[i8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> Result<Vec<u16>> {
+    use crate::core::f32_to_f16_bits;
+    use rayon::prelude::*;
+
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let need_w = rows
+        .checked_mul(cols)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 scale buffer size overflow".into()))?;
+    if w_q8.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q8 buffer too small for [{rows}x{cols}] block_size={bs}"
+        )));
+    }
+
+    let mut w_kn = vec![0u16; cols * rows];
+    w_kn.par_chunks_mut(rows)
+        .enumerate()
+        .for_each(|(c, dst_row)| {
+            let blk = c / bs;
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                let d = f16_bits_to_f32(w_scales_f16[r * n_blocks + blk]);
+                let q = w_q8[r * cols + c] as f32;
+                *dst = f32_to_f16_bits(d * q);
+            }
+        });
+    Ok(w_kn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn pack_w8_weights_per_channel_kn(
+    w_q8: &[i8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> Result<(Vec<i8>, Vec<u16>)> {
+    use crate::core::f32_to_f16_bits;
+
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let need_w = rows
+        .checked_mul(cols)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 scale buffer size overflow".into()))?;
+    if w_q8.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q8 buffer too small for [{rows}x{cols}] block_size={bs}"
+        )));
+    }
+
+    let mut w_q_kn = vec![0i8; cols * rows];
+    let mut w_scale_n = vec![0u16; rows];
+    if n_blocks == 1 {
+        for r in 0..rows {
+            w_scale_n[r] = w_scales_f16[r];
+            let src_row = &w_q8[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                w_q_kn[c * rows + r] = src_row[c];
+            }
+        }
+    } else {
+        // Requantize block-scaled rows into per-output-channel INT8 for `DequantizeLinear(axis=1)`.
+        for r in 0..rows {
+            let src_row = &w_q8[r * cols..(r + 1) * cols];
+            let s_row = &w_scales_f16[r * n_blocks..(r + 1) * n_blocks];
+            let mut max_abs = 0.0f32;
+            for (c, &q) in src_row.iter().enumerate() {
+                let d = f16_bits_to_f32(s_row[c / bs]);
+                max_abs = max_abs.max((d * (q as f32)).abs());
+            }
+            if max_abs > 0.0 && max_abs.is_finite() {
+                let s_bits = f32_to_f16_bits(max_abs / 127.0).clamp(1, 0x7BFF);
+                let inv = 1.0 / f16_bits_to_f32(s_bits);
+                w_scale_n[r] = s_bits;
+                for (c, &q) in src_row.iter().enumerate() {
+                    let v = f16_bits_to_f32(s_row[c / bs]) * (q as f32);
+                    w_q_kn[c * rows + r] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+    }
+    Ok((w_q_kn, w_scale_n))
+}
+
+#[allow(dead_code)]
+pub(crate) fn quantize_activations_per_row_i8(
+    x_f32: &[f32],
+    m: usize,
+    bucket_m: usize,
+    k: usize,
+) -> (Vec<i8>, Vec<u16>) {
+    use crate::core::f32_to_f16_bits;
+
+    let mut x_q = vec![0i8; bucket_m * k];
+    let mut x_scale = vec![0u16; bucket_m];
+    for r in 0..m {
+        let src = &x_f32[r * k..(r + 1) * k];
+        let max_abs = src.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        if max_abs > 0.0 && max_abs.is_finite() {
+            let s_bits = f32_to_f16_bits(max_abs / 127.0).clamp(1, 0x7BFF);
+            let inv = 1.0 / f16_bits_to_f32(s_bits);
+            x_scale[r] = s_bits;
+            let dst = &mut x_q[r * k..(r + 1) * k];
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+    (x_q, x_scale)
 }
 
 /// Discover a dynamically loadable OpenVINO C runtime (`openvino_c.dll` on Windows,
@@ -376,20 +640,28 @@ mod openvino_npu {
     use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use rayon::prelude::*;
 
-    use super::{IntelOpenVinoDeviceInfo, discover_openvino_c_lib};
+    use super::{
+        IntelOpenVinoDeviceInfo, IntelScratchBuffers, dequant_q4_packed_to_f16_kn,
+        dequant_q8_to_f16_kn, discover_openvino_c_lib, pack_w8_weights_per_channel_kn,
+        quant_graphs_enabled, quantize_activations_per_row_i8, unpack_q4_to_w4a16_kn,
+    };
     use crate::core::{DType, f16_bits_to_f32, f32_to_f16_bits};
     use crate::npu::backend::GemmExecutor;
     use crate::npu::cache::{ArtifactCache, ArtifactKey, CompiledArtifact};
     use crate::npu::error::{NpuError, Result};
-    use crate::npu::onnx_proto::{build_fp16_dual_matmul_model, build_fp16_matmul_model};
+    use crate::npu::onnx_proto::{
+        build_fp16_dual_matmul_model, build_fp16_matmul_model, build_w4a16_dequant_matmul_model,
+        build_w8a8_matmul_model,
+    };
 
     const OV_STATUS_OK: c_int = 0;
     const OV_ELEMENT_F16: c_int = 3;
+    const OV_ELEMENT_I8: c_int = 7;
 
     const INTEL_MATMUL_BUCKETS: &[usize] = &[32, 64, 128, 256];
     const INTEL_TILE_DIM: usize = 4096;
@@ -469,6 +741,11 @@ mod openvino_npu {
     ) -> c_int;
     type OvInferRequestFreeFn = unsafe extern "C" fn(infer_request: *mut c_void);
     type OvInferRequestSetInputTensorByIndexFn = unsafe extern "C" fn(
+        infer_request: *mut c_void,
+        idx: usize,
+        tensor: *const c_void,
+    ) -> c_int;
+    type OvInferRequestSetOutputTensorByIndexFn = unsafe extern "C" fn(
         infer_request: *mut c_void,
         idx: usize,
         tensor: *const c_void,
@@ -614,12 +891,12 @@ mod openvino_npu {
         create_infer_request: OvCompiledModelCreateInferRequestFn,
         infer_request_free: OvInferRequestFreeFn,
         set_input_tensor_by_index: OvInferRequestSetInputTensorByIndexFn,
+        set_output_tensor_by_index: Option<OvInferRequestSetOutputTensorByIndexFn>,
         get_output_tensor_by_index: OvInferRequestGetOutputTensorByIndexFn,
         infer: OvInferRequestInferFn,
         tensor_create_from_host_ptr: OvTensorCreateFromHostPtrFn,
         tensor_data: OvTensorDataFn,
         tensor_free: OvTensorFreeFn,
-        #[allow(dead_code)]
         has_remote_context_usm: bool,
     }
 
@@ -672,6 +949,10 @@ mod openvino_npu {
                         &lib,
                         c"ov_infer_request_set_input_tensor_by_index",
                     )?,
+                    set_output_tensor_by_index: opt(
+                        &lib,
+                        c"ov_infer_request_set_output_tensor_by_index",
+                    ),
                     get_output_tensor_by_index: req(
                         &lib,
                         c"ov_infer_request_get_output_tensor_by_index",
@@ -770,6 +1051,7 @@ mod openvino_npu {
                 full_device_name,
                 driver_version,
                 total_mem_bytes,
+                has_remote_context_usm: self.has_remote_context_usm,
             })
         }
     }
@@ -822,10 +1104,68 @@ mod openvino_npu {
         }
     }
 
-    /// Cached OpenVINO compiled model + reusable infer request for one static `(dual, m, k, n)`.
-    /// Field order is load-bearing: `infer_req` drops BEFORE `_compiled`.
+    /// Owns a stable heap-allocated FP16 buffer and its pre-bound `ov_tensor_t`.
+    /// Field drop order is load-bearing: `tensor` drops (`ov_tensor_free`) BEFORE `backing` frees!
+    struct BoundF16HostTensor {
+        tensor: OvTensorGuard,
+        backing: Box<[u16]>,
+    }
+
+    // SAFETY: only accessed under `OvCompiledSession::state` Mutex; `backing` is a heap Box whose
+    // address stays fixed and outlives `tensor` by Rust declaration-order drop semantics.
+    unsafe impl Send for BoundF16HostTensor {}
+
+    impl BoundF16HostTensor {
+        fn new(fns: &Arc<OvFns>, rows: usize, cols: usize) -> Result<Self> {
+            let mut backing = vec![0u16; rows * cols].into_boxed_slice();
+            let mut dims = [rows as i64, cols as i64];
+            let shape = OvShape {
+                rank: 2,
+                dims: dims.as_mut_ptr(),
+            };
+            let mut raw: *mut c_void = core::ptr::null_mut();
+            let rc = unsafe {
+                (fns.tensor_create_from_host_ptr)(
+                    OV_ELEMENT_F16,
+                    shape,
+                    backing.as_mut_ptr().cast::<c_void>(),
+                    &raw mut raw,
+                )
+            };
+            fns.check(rc, "ov_tensor_create_from_host_ptr(bound)")?;
+            if raw.is_null() {
+                return Err(NpuError::ExecutionFailed(
+                    "ov_tensor_create_from_host_ptr returned null".into(),
+                ));
+            }
+            Ok(Self {
+                tensor: OvTensorGuard {
+                    tensor: raw,
+                    fns: Arc::clone(fns),
+                },
+                backing,
+            })
+        }
+    }
+
+    struct SessionHostBuffers {
+        x: BoundF16HostTensor,
+        w0: BoundF16HostTensor,
+        w1: Option<BoundF16HostTensor>,
+        y0: Option<BoundF16HostTensor>,
+        y1: Option<BoundF16HostTensor>,
+    }
+
+    /// Field order is load-bearing: `infer_req` drops BEFORE `host_bufs` frees bound tensors and backings.
+    struct OvCompiledSessionState {
+        infer_req: OvInferRequestHandle,
+        host_bufs: Option<SessionHostBuffers>,
+    }
+
+    /// Cached OpenVINO compiled model + reusable infer request + persistent pre-bound host buffers.
+    /// Field order is load-bearing: `state` drops BEFORE `_compiled`.
     struct OvCompiledSession {
-        infer_req: Mutex<OvInferRequestHandle>,
+        state: Mutex<OvCompiledSessionState>,
         _compiled: OvCompiledModelHandle,
     }
 
@@ -843,8 +1183,16 @@ mod openvino_npu {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum SessionKind {
+        Single,
+        Dual,
+        Q4A16 { block_size: usize },
+        W8A8,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct SessionKey {
-        dual: bool,
+        kind: SessionKind,
         m: usize,
         k: usize,
         n: usize,
@@ -877,9 +1225,17 @@ mod openvino_npu {
             })
         };
         let info = fns.query_npu_info(core_handle.core)?;
+        if SHARED_OV_INFO.set(info.clone()).is_ok() {
+            tracing::info!(
+                device = %info.full_device_name,
+                driver = ?info.driver_version,
+                mem_bytes = ?info.total_mem_bytes,
+                has_remote_context_usm = info.has_remote_context_usm,
+                "probed Intel OpenVINO NPU device"
+            );
+        }
         let _ = SHARED_OV_FNS.set(fns);
         let _ = SHARED_OV_CORE.set(core_handle);
-        let _ = SHARED_OV_INFO.set(info.clone());
         Some(info)
     }
 
@@ -892,11 +1248,14 @@ mod openvino_npu {
     /// Note: Field order is load-bearing — `sessions` MUST drop BEFORE `core`, which drops BEFORE `fns`.
     pub struct IntelOpenVinoNpuExecutor {
         sessions: Mutex<HashMap<SessionKey, Arc<OvCompiledSession>>>,
+        scratch: Mutex<IntelScratchBuffers>,
         core: Arc<OvCoreHandle>,
         fns: Arc<OvFns>,
         device_info: IntelOpenVinoDeviceInfo,
         hw_fingerprint: String,
         cache: ArtifactCache,
+        quant_q4_unsupported: AtomicBool,
+        quant_q8_unsupported: AtomicBool,
     }
 
     impl IntelOpenVinoNpuExecutor {
@@ -950,7 +1309,15 @@ mod openvino_npu {
                         "OpenVINO runtime loaded, but no live \"NPU\" device is available".into(),
                     )
                 })?;
-                let _ = SHARED_OV_INFO.set(probed.clone());
+                if SHARED_OV_INFO.set(probed.clone()).is_ok() {
+                    tracing::info!(
+                        device = %probed.full_device_name,
+                        driver = ?probed.driver_version,
+                        mem_bytes = ?probed.total_mem_bytes,
+                        has_remote_context_usm = probed.has_remote_context_usm,
+                        "probed Intel OpenVINO NPU device"
+                    );
+                }
                 probed
             };
 
@@ -965,11 +1332,14 @@ mod openvino_npu {
 
             Ok(Self {
                 sessions: Mutex::new(HashMap::new()),
+                scratch: Mutex::new(IntelScratchBuffers::default()),
                 core,
                 fns,
                 device_info,
                 hw_fingerprint: resolved_fp,
                 cache: ArtifactCache::new(resolved_cache_dir),
+                quant_q4_unsupported: AtomicBool::new(false),
+                quant_q8_unsupported: AtomicBool::new(false),
             })
         }
 
@@ -986,12 +1356,32 @@ mod openvino_npu {
         }
 
         fn artifact_key(&self, key: SessionKey) -> ArtifactKey {
-            let tag = if key.dual { "dual" } else { "mm" };
+            let (model_sha256, quant_tag) = match key.kind {
+                SessionKind::Single => (
+                    format!("intel_ov_mm_m{}_k{}_n{}", key.m, key.k, key.n),
+                    "f16",
+                ),
+                SessionKind::Dual => (
+                    format!("intel_ov_dual_m{}_k{}_n{}", key.m, key.k, key.n),
+                    "f16",
+                ),
+                SessionKind::Q4A16 { block_size } => (
+                    format!(
+                        "intel_ov_q4a16_bs{block_size}_m{}_k{}_n{}",
+                        key.m, key.k, key.n
+                    ),
+                    "q4a16",
+                ),
+                SessionKind::W8A8 => (
+                    format!("intel_ov_w8a8_m{}_k{}_n{}", key.m, key.k, key.n),
+                    "w8a8",
+                ),
+            };
             ArtifactKey {
-                model_sha256: format!("intel_ov_{tag}_m{}_k{}_n{}", key.m, key.k, key.n),
+                model_sha256,
                 hw_fingerprint: self.hw_fingerprint.clone(),
                 shape_bucket: format!("m{}_k{}_n{}", key.m, key.k, key.n),
-                quant_tag: "f16".to_owned(),
+                quant_tag: quant_tag.to_owned(),
             }
         }
 
@@ -1053,10 +1443,13 @@ mod openvino_npu {
                 return Ok(imported);
             }
 
-            let model_bytes = if key.dual {
-                build_fp16_dual_matmul_model(key.m, key.k, key.n)
-            } else {
-                build_fp16_matmul_model(key.m, key.k, key.n)
+            let model_bytes = match key.kind {
+                SessionKind::Single => build_fp16_matmul_model(key.m, key.k, key.n),
+                SessionKind::Dual => build_fp16_dual_matmul_model(key.m, key.k, key.n),
+                SessionKind::Q4A16 { block_size } => {
+                    build_w4a16_dequant_matmul_model(key.m, key.k, key.n, block_size)
+                }
+                SessionKind::W8A8 => build_w8a8_matmul_model(key.m, key.k, key.n),
             };
 
             let mut raw_model: *mut c_void = core::ptr::null_mut();
@@ -1141,6 +1534,56 @@ mod openvino_npu {
             })
         }
 
+        fn try_bind_fp16_host_buffers(
+            &self,
+            req: *mut c_void,
+            key: SessionKey,
+        ) -> Option<SessionHostBuffers> {
+            let is_dual = match key.kind {
+                SessionKind::Single => false,
+                SessionKind::Dual => true,
+                SessionKind::Q4A16 { .. } | SessionKind::W8A8 => return None,
+            };
+            let x = BoundF16HostTensor::new(&self.fns, key.m, key.k).ok()?;
+            let w0 = BoundF16HostTensor::new(&self.fns, key.k, key.n).ok()?;
+            let w1 = if is_dual {
+                Some(BoundF16HostTensor::new(&self.fns, key.k, key.n).ok()?)
+            } else {
+                None
+            };
+
+            if unsafe { (self.fns.set_input_tensor_by_index)(req, 0, x.tensor.tensor) }
+                != OV_STATUS_OK
+                || unsafe { (self.fns.set_input_tensor_by_index)(req, 1, w0.tensor.tensor) }
+                    != OV_STATUS_OK
+            {
+                return None;
+            }
+            if let Some(ref w1_buf) = w1
+                && unsafe { (self.fns.set_input_tensor_by_index)(req, 2, w1_buf.tensor.tensor) }
+                    != OV_STATUS_OK
+            {
+                return None;
+            }
+
+            let mut y0 = None;
+            let mut y1 = None;
+            if let Some(set_out) = self.fns.set_output_tensor_by_index
+                && let Ok(y0_buf) = BoundF16HostTensor::new(&self.fns, key.m, key.n)
+                && unsafe { set_out(req, 0, y0_buf.tensor.tensor) } == OV_STATUS_OK
+            {
+                y0 = Some(y0_buf);
+                if is_dual
+                    && let Ok(y1_buf) = BoundF16HostTensor::new(&self.fns, key.m, key.n)
+                    && unsafe { set_out(req, 1, y1_buf.tensor.tensor) } == OV_STATUS_OK
+                {
+                    y1 = Some(y1_buf);
+                }
+            }
+
+            Some(SessionHostBuffers { x, w0, w1, y0, y1 })
+        }
+
         fn get_or_compile_session(&self, key: SessionKey) -> Result<Arc<OvCompiledSession>> {
             {
                 let guard = self
@@ -1164,10 +1607,14 @@ mod openvino_npu {
                 ));
             }
 
+            let host_bufs = self.try_bind_fp16_host_buffers(raw_req, key);
             let session = Arc::new(OvCompiledSession {
-                infer_req: Mutex::new(OvInferRequestHandle {
-                    req: raw_req,
-                    fns: Arc::clone(&self.fns),
+                state: Mutex::new(OvCompiledSessionState {
+                    infer_req: OvInferRequestHandle {
+                        req: raw_req,
+                        fns: Arc::clone(&self.fns),
+                    },
+                    host_bufs,
                 }),
                 _compiled: compiled,
             });
@@ -1179,19 +1626,19 @@ mod openvino_npu {
             Ok(Arc::clone(entry))
         }
 
-        fn wrap_f16_host_tensor(&self, data: &[u16], dims: &mut [i64; 2]) -> Result<OvTensorGuard> {
+        fn wrap_host_tensor(
+            &self,
+            elem_type: c_int,
+            ptr: *mut c_void,
+            dims: &mut [i64],
+        ) -> Result<OvTensorGuard> {
             let mut raw: *mut c_void = core::ptr::null_mut();
             let shape = OvShape {
-                rank: 2,
+                rank: dims.len() as i64,
                 dims: dims.as_mut_ptr(),
             };
             let rc = unsafe {
-                (self.fns.tensor_create_from_host_ptr)(
-                    OV_ELEMENT_F16,
-                    shape,
-                    data.as_ptr() as *mut c_void,
-                    &raw mut raw,
-                )
+                (self.fns.tensor_create_from_host_ptr)(elem_type, shape, ptr, &raw mut raw)
             };
             self.fns.check(rc, "ov_tensor_create_from_host_ptr")?;
             if raw.is_null() {
@@ -1205,12 +1652,17 @@ mod openvino_npu {
             })
         }
 
-        fn read_output_f16(
+        fn wrap_f16_host_tensor(&self, data: &[u16], dims: &mut [i64; 2]) -> Result<OvTensorGuard> {
+            self.wrap_host_tensor(OV_ELEMENT_F16, data.as_ptr() as *mut c_void, dims)
+        }
+
+        fn read_output_f16_with<R>(
             &self,
             req: *mut c_void,
             output_idx: usize,
             elems: usize,
-        ) -> Result<Vec<u16>> {
+            f: impl FnOnce(&[u16]) -> R,
+        ) -> Result<R> {
             let mut raw_out: *mut c_void = core::ptr::null_mut();
             let rc =
                 unsafe { (self.fns.get_output_tensor_by_index)(req, output_idx, &raw mut raw_out) };
@@ -1235,7 +1687,89 @@ mod openvino_npu {
             }
             // SAFETY: OpenVINO guarantees output buffer has at least `bucket_m * n >= m * n` FP16 elements.
             let slice = unsafe { core::slice::from_raw_parts(ptr.cast::<u16>(), elems) };
-            Ok(slice.to_vec())
+            Ok(f(slice))
+        }
+
+        fn read_output_f16(
+            &self,
+            req: *mut c_void,
+            output_idx: usize,
+            elems: usize,
+        ) -> Result<Vec<u16>> {
+            self.read_output_f16_with(req, output_idx, elems, |slice| slice.to_vec())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_single_bucket_f16_with<R>(
+            &self,
+            x_f16: &[u16],
+            w_kn_f16: &[u16],
+            m: usize,
+            k: usize,
+            n: usize,
+            x_padded_buf: &mut Vec<u16>,
+            consume: impl FnOnce(&[u16]) -> R,
+        ) -> Result<R> {
+            let bucket_m = Self::select_m_bucket(m);
+            let sess = self.get_or_compile_session(SessionKey {
+                kind: SessionKind::Single,
+                m: bucket_m,
+                k,
+                n,
+            })?;
+
+            let mut state = sess
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let req_ptr = state.infer_req.req;
+            if let Some(ref mut bufs) = state.host_bufs {
+                bufs.x.backing[..m * k].copy_from_slice(&x_f16[..m * k]);
+                if m < bucket_m {
+                    bufs.x.backing[m * k..].fill(0);
+                }
+                bufs.w0.backing[..k * n].copy_from_slice(&w_kn_f16[..k * n]);
+                let rc_run = unsafe { (self.fns.infer)(req_ptr) };
+                self.fns
+                    .check(rc_run, "ov_infer_request_infer(NPU MatMul)")?;
+                if let Some(ref y0) = bufs.y0 {
+                    return Ok(consume(&y0.backing[..m * n]));
+                }
+                return self.read_output_f16_with(req_ptr, 0, m * n, consume);
+            }
+
+            let mut x_dims = [bucket_m as i64, k as i64];
+            let mut w_dims = [k as i64, n as i64];
+            let tx = if m == bucket_m {
+                self.wrap_f16_host_tensor(&x_f16[..m * k], &mut x_dims)?
+            } else {
+                let need = bucket_m * k;
+                if x_padded_buf.len() < need {
+                    x_padded_buf.resize(need, 0);
+                }
+                x_padded_buf[..m * k].copy_from_slice(&x_f16[..m * k]);
+                x_padded_buf[m * k..need].fill(0);
+                self.wrap_f16_host_tensor(&x_padded_buf[..need], &mut x_dims)?
+            };
+            let tw = self.wrap_f16_host_tensor(&w_kn_f16[..k * n], &mut w_dims)?;
+
+            let rc0 =
+                unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 0, tx.tensor) };
+            self.fns
+                .check(rc0, "ov_infer_request_set_input_tensor(0)")?;
+            let rc1 =
+                unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 1, tw.tensor) };
+            self.fns
+                .check(rc1, "ov_infer_request_set_input_tensor(1)")?;
+            let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+            self.fns
+                .check(rc_run, "ov_infer_request_infer(NPU MatMul)")?;
+
+            let out = self.read_output_f16_with(state.infer_req.req, 0, m * n, consume)?;
+            drop(state);
+            drop(tw);
+            drop(tx);
+            Ok(out)
         }
 
         fn run_single_bucket_f16(
@@ -1245,51 +1779,13 @@ mod openvino_npu {
             m: usize,
             k: usize,
             n: usize,
+            x_padded_buf: &mut Vec<u16>,
         ) -> Result<Vec<u16>> {
-            let bucket_m = Self::select_m_bucket(m);
-            let sess = self.get_or_compile_session(SessionKey {
-                dual: false,
-                m: bucket_m,
-                k,
-                n,
-            })?;
-
-            let mut x_padded;
-            let x_slice: &[u16] = if m == bucket_m {
-                &x_f16[..m * k]
-            } else {
-                x_padded = vec![0u16; bucket_m * k];
-                x_padded[..m * k].copy_from_slice(&x_f16[..m * k]);
-                &x_padded
-            };
-
-            let mut x_dims = [bucket_m as i64, k as i64];
-            let mut w_dims = [k as i64, n as i64];
-            let tx = self.wrap_f16_host_tensor(x_slice, &mut x_dims)?;
-            let tw = self.wrap_f16_host_tensor(&w_kn_f16[..k * n], &mut w_dims)?;
-
-            let req_guard = sess
-                .infer_req
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let rc0 = unsafe { (self.fns.set_input_tensor_by_index)(req_guard.req, 0, tx.tensor) };
-            self.fns
-                .check(rc0, "ov_infer_request_set_input_tensor(0)")?;
-            let rc1 = unsafe { (self.fns.set_input_tensor_by_index)(req_guard.req, 1, tw.tensor) };
-            self.fns
-                .check(rc1, "ov_infer_request_set_input_tensor(1)")?;
-            let rc_run = unsafe { (self.fns.infer)(req_guard.req) };
-            self.fns
-                .check(rc_run, "ov_infer_request_infer(NPU MatMul)")?;
-
-            let out = self.read_output_f16(req_guard.req, 0, m * n)?;
-            drop(req_guard);
-            drop(tw);
-            drop(tx);
-            Ok(out)
+            self.run_single_bucket_f16_with(x_f16, w_kn_f16, m, k, n, x_padded_buf, |s| s.to_vec())
         }
 
-        fn run_dual_bucket_f16(
+        #[allow(clippy::too_many_arguments)]
+        fn run_dual_bucket_f16_with<R>(
             &self,
             x_f16: &[u16],
             w0_kn_f16: &[u16],
@@ -1297,66 +1793,284 @@ mod openvino_npu {
             m: usize,
             k: usize,
             n: usize,
-        ) -> Result<(Vec<u16>, Vec<u16>)> {
+            x_padded_buf: &mut Vec<u16>,
+            consume: impl FnOnce(&[u16], &[u16]) -> R,
+        ) -> Result<R> {
             let bucket_m = Self::select_m_bucket(m);
             let sess = self.get_or_compile_session(SessionKey {
-                dual: true,
+                kind: SessionKind::Dual,
                 m: bucket_m,
                 k,
                 n,
             })?;
 
-            let mut x_padded;
-            let x_slice: &[u16] = if m == bucket_m {
-                &x_f16[..m * k]
-            } else {
-                x_padded = vec![0u16; bucket_m * k];
-                x_padded[..m * k].copy_from_slice(&x_f16[..m * k]);
-                &x_padded
-            };
+            let mut state = sess
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let req_ptr = state.infer_req.req;
+            if let Some(ref mut bufs) = state.host_bufs
+                && let Some(ref mut w1_buf) = bufs.w1
+            {
+                bufs.x.backing[..m * k].copy_from_slice(&x_f16[..m * k]);
+                if m < bucket_m {
+                    bufs.x.backing[m * k..].fill(0);
+                }
+                bufs.w0.backing[..k * n].copy_from_slice(&w0_kn_f16[..k * n]);
+                w1_buf.backing[..k * n].copy_from_slice(&w1_kn_f16[..k * n]);
+                let rc_run = unsafe { (self.fns.infer)(req_ptr) };
+                self.fns
+                    .check(rc_run, "ov_infer_request_infer(NPU DualMatMul)")?;
+                if let (Some(y0), Some(y1)) = (bufs.y0.as_ref(), bufs.y1.as_ref()) {
+                    return Ok(consume(&y0.backing[..m * n], &y1.backing[..m * n]));
+                }
+                let y0 = self.read_output_f16(req_ptr, 0, m * n)?;
+                let y1 = self.read_output_f16(req_ptr, 1, m * n)?;
+                return Ok(consume(&y0, &y1));
+            }
 
             let mut x_dims = [bucket_m as i64, k as i64];
             let mut w0_dims = [k as i64, n as i64];
             let mut w1_dims = [k as i64, n as i64];
-            let tx = self.wrap_f16_host_tensor(x_slice, &mut x_dims)?;
+            let tx = if m == bucket_m {
+                self.wrap_f16_host_tensor(&x_f16[..m * k], &mut x_dims)?
+            } else {
+                let need = bucket_m * k;
+                if x_padded_buf.len() < need {
+                    x_padded_buf.resize(need, 0);
+                }
+                x_padded_buf[..m * k].copy_from_slice(&x_f16[..m * k]);
+                x_padded_buf[m * k..need].fill(0);
+                self.wrap_f16_host_tensor(&x_padded_buf[..need], &mut x_dims)?
+            };
             let tw0 = self.wrap_f16_host_tensor(&w0_kn_f16[..k * n], &mut w0_dims)?;
             let tw1 = self.wrap_f16_host_tensor(&w1_kn_f16[..k * n], &mut w1_dims)?;
 
-            let req_guard = sess
-                .infer_req
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let rc0 = unsafe { (self.fns.set_input_tensor_by_index)(req_guard.req, 0, tx.tensor) };
+            let rc0 =
+                unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 0, tx.tensor) };
             self.fns
                 .check(rc0, "ov_infer_request_set_input_tensor(0)")?;
-            let rc1 = unsafe { (self.fns.set_input_tensor_by_index)(req_guard.req, 1, tw0.tensor) };
+            let rc1 =
+                unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 1, tw0.tensor) };
             self.fns
                 .check(rc1, "ov_infer_request_set_input_tensor(1)")?;
-            let rc2 = unsafe { (self.fns.set_input_tensor_by_index)(req_guard.req, 2, tw1.tensor) };
+            let rc2 =
+                unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 2, tw1.tensor) };
             self.fns
                 .check(rc2, "ov_infer_request_set_input_tensor(2)")?;
-            let rc_run = unsafe { (self.fns.infer)(req_guard.req) };
+            let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
             self.fns
                 .check(rc_run, "ov_infer_request_infer(NPU DualMatMul)")?;
 
-            let y0 = self.read_output_f16(req_guard.req, 0, m * n)?;
-            let y1 = self.read_output_f16(req_guard.req, 1, m * n)?;
-            drop(req_guard);
+            let y0 = self.read_output_f16(state.infer_req.req, 0, m * n)?;
+            let y1 = self.read_output_f16(state.infer_req.req, 1, m * n)?;
+            drop(state);
             drop(tw1);
             drop(tw0);
             drop(tx);
-            Ok((y0, y1))
+            Ok(consume(&y0, &y1))
         }
 
-        /// Execute `out_f16[m, n] = x_f16[m, k] * w_kn_f16[k, n]`, tiling `M > 256` and
-        /// `K/N > 5376` onto canonical static Intel NPU tiles.
-        pub fn execute_f16(
+        #[allow(clippy::too_many_arguments)]
+        fn try_run_q4a16(
+            &self,
+            x_f32: &[f32],
+            w_q4_packed: &[u8],
+            w_scales_f16: &[u16],
+            m: usize,
+            k: usize,
+            n: usize,
+            bs: usize,
+        ) -> Result<Vec<f32>> {
+            let (w_q_kn, w_scale_kn) = unpack_q4_to_w4a16_kn(w_q4_packed, w_scales_f16, k, n, bs)?;
+            let k_blocks = k.div_ceil(bs);
+            let mut out_f32 = vec![0.0f32; m * n];
+            let mut row = 0;
+            while row < m {
+                let cm = (m - row).min(256);
+                let bucket_m = Self::select_m_bucket(cm);
+                let sess = self.get_or_compile_session(SessionKey {
+                    kind: SessionKind::Q4A16 { block_size: bs },
+                    m: bucket_m,
+                    k,
+                    n,
+                })?;
+
+                let mut scratch = self
+                    .scratch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let x_pad = scratch.ensure_x_padded(bucket_m * k);
+                x_pad[..cm * k]
+                    .par_iter_mut()
+                    .zip(x_f32[row * k..(row + cm) * k].par_iter())
+                    .for_each(|(d, &v)| *d = f32_to_f16_bits(v));
+                if cm < bucket_m {
+                    x_pad[cm * k..].fill(0);
+                }
+
+                let mut x_dims = [bucket_m as i64, k as i64];
+                let mut wq_dims = [k as i64, n as i64];
+                let mut ws_dims = [k_blocks as i64, n as i64];
+                let tx = self.wrap_host_tensor(
+                    OV_ELEMENT_F16,
+                    x_pad.as_ptr() as *mut c_void,
+                    &mut x_dims,
+                )?;
+                let twq = self.wrap_host_tensor(
+                    OV_ELEMENT_I8,
+                    w_q_kn.as_ptr() as *mut c_void,
+                    &mut wq_dims,
+                )?;
+                let tws = self.wrap_host_tensor(
+                    OV_ELEMENT_F16,
+                    w_scale_kn.as_ptr() as *mut c_void,
+                    &mut ws_dims,
+                )?;
+
+                let state = sess
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rc0 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 0, tx.tensor)
+                };
+                self.fns
+                    .check(rc0, "ov_infer_request_set_input_tensor(Q4 X)")?;
+                let rc1 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 1, twq.tensor)
+                };
+                self.fns
+                    .check(rc1, "ov_infer_request_set_input_tensor(Q4 W_q)")?;
+                let rc2 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 2, tws.tensor)
+                };
+                self.fns
+                    .check(rc2, "ov_infer_request_set_input_tensor(Q4 W_scale)")?;
+                let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+                self.fns
+                    .check(rc_run, "ov_infer_request_infer(NPU W4A16)")?;
+                self.read_output_f16_with(state.infer_req.req, 0, cm * n, |y_slice| {
+                    out_f32[row * n..(row + cm) * n]
+                        .par_iter_mut()
+                        .zip(y_slice.par_iter())
+                        .for_each(|(d, &b)| *d = f16_bits_to_f32(b));
+                })?;
+                drop(state);
+                drop(tws);
+                drop(twq);
+                drop(tx);
+                drop(scratch);
+                row += cm;
+            }
+            Ok(out_f32)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn try_run_w8a8(
+            &self,
+            x_f32: &[f32],
+            w_q8: &[i8],
+            w_scales_f16: &[u16],
+            m: usize,
+            k: usize,
+            n: usize,
+            bs: usize,
+        ) -> Result<Vec<f32>> {
+            let (w_q_kn, w_scale_n) = pack_w8_weights_per_channel_kn(w_q8, w_scales_f16, k, n, bs)?;
+            let mut out_f32 = vec![0.0f32; m * n];
+            let mut row = 0;
+            while row < m {
+                let cm = (m - row).min(256);
+                let bucket_m = Self::select_m_bucket(cm);
+                let sess = self.get_or_compile_session(SessionKey {
+                    kind: SessionKind::W8A8,
+                    m: bucket_m,
+                    k,
+                    n,
+                })?;
+                let (x_q, x_scale) = quantize_activations_per_row_i8(
+                    &x_f32[row * k..(row + cm) * k],
+                    cm,
+                    bucket_m,
+                    k,
+                );
+
+                let mut xq_dims = [bucket_m as i64, k as i64];
+                let mut xs_dims = [bucket_m as i64];
+                let mut wq_dims = [k as i64, n as i64];
+                let mut ws_dims = [n as i64];
+                let txq = self.wrap_host_tensor(
+                    OV_ELEMENT_I8,
+                    x_q.as_ptr() as *mut c_void,
+                    &mut xq_dims,
+                )?;
+                let txs = self.wrap_host_tensor(
+                    OV_ELEMENT_F16,
+                    x_scale.as_ptr() as *mut c_void,
+                    &mut xs_dims,
+                )?;
+                let twq = self.wrap_host_tensor(
+                    OV_ELEMENT_I8,
+                    w_q_kn.as_ptr() as *mut c_void,
+                    &mut wq_dims,
+                )?;
+                let tws = self.wrap_host_tensor(
+                    OV_ELEMENT_F16,
+                    w_scale_n.as_ptr() as *mut c_void,
+                    &mut ws_dims,
+                )?;
+
+                let state = sess
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rc0 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 0, txq.tensor)
+                };
+                self.fns
+                    .check(rc0, "ov_infer_request_set_input_tensor(W8A8 X_q)")?;
+                let rc1 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 1, txs.tensor)
+                };
+                self.fns
+                    .check(rc1, "ov_infer_request_set_input_tensor(W8A8 X_scale)")?;
+                let rc2 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 2, twq.tensor)
+                };
+                self.fns
+                    .check(rc2, "ov_infer_request_set_input_tensor(W8A8 W_q)")?;
+                let rc3 = unsafe {
+                    (self.fns.set_input_tensor_by_index)(state.infer_req.req, 3, tws.tensor)
+                };
+                self.fns
+                    .check(rc3, "ov_infer_request_set_input_tensor(W8A8 W_scale)")?;
+                let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+                self.fns.check(rc_run, "ov_infer_request_infer(NPU W8A8)")?;
+                self.read_output_f16_with(state.infer_req.req, 0, cm * n, |y_slice| {
+                    out_f32[row * n..(row + cm) * n]
+                        .par_iter_mut()
+                        .zip(y_slice.par_iter())
+                        .for_each(|(d, &b)| *d = f16_bits_to_f32(b));
+                })?;
+                drop(state);
+                drop(tws);
+                drop(twq);
+                drop(txs);
+                drop(txq);
+                row += cm;
+            }
+            Ok(out_f32)
+        }
+
+        fn execute_f16_inner(
             &self,
             x_f16: &[u16],
             w_kn_f16: &[u16],
             m: usize,
             k: usize,
             n: usize,
+            x_padded_buf: &mut Vec<u16>,
         ) -> Result<Vec<u16>> {
             if x_f16.len() < m * k || w_kn_f16.len() < k * n {
                 return Err(NpuError::ShapeMismatch(format!(
@@ -1369,7 +2083,7 @@ mod openvino_npu {
 
             if k <= INTEL_MAX_DIRECT_DIM && n <= INTEL_MAX_DIRECT_DIM {
                 if m <= 256 {
-                    return self.run_single_bucket_f16(x_f16, w_kn_f16, m, k, n);
+                    return self.run_single_bucket_f16(x_f16, w_kn_f16, m, k, n, x_padded_buf);
                 }
                 let mut out = Vec::with_capacity(m * n);
                 let mut row = 0;
@@ -1381,6 +2095,7 @@ mod openvino_npu {
                         chunk,
                         k,
                         n,
+                        x_padded_buf,
                     )?;
                     out.extend_from_slice(&y);
                     row += chunk;
@@ -1436,6 +2151,7 @@ mod openvino_npu {
                             cm,
                             k_tile,
                             n_tile,
+                            x_padded_buf,
                         )?;
                         for r in 0..cm {
                             let dst = &mut acc_f32[(m0 + r) * n + n0..(m0 + r) * n + n0 + cn];
@@ -1452,6 +2168,23 @@ mod openvino_npu {
             }
             Ok(acc_f32.par_iter().map(|&v| f32_to_f16_bits(v)).collect())
         }
+
+        /// Execute `out_f16[m, n] = x_f16[m, k] * w_kn_f16[k, n]`, tiling `M > 256` and
+        /// `K/N > 5376` onto canonical static Intel NPU tiles.
+        pub fn execute_f16(
+            &self,
+            x_f16: &[u16],
+            w_kn_f16: &[u16],
+            m: usize,
+            k: usize,
+            n: usize,
+        ) -> Result<Vec<u16>> {
+            let mut scratch = self
+                .scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.execute_f16_inner(x_f16, w_kn_f16, m, k, n, &mut scratch.x_padded)
+        }
     }
 
     impl GemmExecutor for IntelOpenVinoNpuExecutor {
@@ -1465,6 +2198,111 @@ mod openvino_npu {
 
         fn supports_f16_gemm(&self) -> bool {
             true
+        }
+
+        fn supports_quantized_gemm(&self, dtype: DType) -> bool {
+            if !quant_graphs_enabled() {
+                return false;
+            }
+            match dtype {
+                DType::Q4_0 => !self.quant_q4_unsupported.load(Ordering::Relaxed),
+                DType::Q8_0 => !self.quant_q8_unsupported.load(Ordering::Relaxed),
+                _ => false,
+            }
+        }
+
+        fn gemm_f32_with_q4_weights(
+            &self,
+            x_f32: &[f32],
+            w_q4_packed: &[u8],
+            w_scales_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+            block_size: usize,
+        ) -> Result<Vec<f32>> {
+            if x_f32.len() < batch * cols {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "x_f32 len {} < batch*cols ({batch}*{cols})",
+                    x_f32.len()
+                )));
+            }
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            let bs = block_size.max(16);
+            let n_blocks = cols.div_ceil(bs);
+            let block_bytes = (bs * 4).div_ceil(8);
+            if w_q4_packed.len() < rows * n_blocks * block_bytes
+                || w_scales_f16.len() < rows * n_blocks
+            {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "Q4 weight/scale buffer too small for [{rows}x{cols}] block_size={bs}"
+                )));
+            }
+            if quant_graphs_enabled() && !self.quant_q4_unsupported.load(Ordering::Relaxed) {
+                match self.try_run_q4a16(x_f32, w_q4_packed, w_scales_f16, batch, cols, rows, bs) {
+                    Ok(out) => return Ok(out),
+                    Err(e @ NpuError::ShapeMismatch(_)) => return Err(e),
+                    Err(e) => {
+                        if !self.quant_q4_unsupported.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "Intel OpenVINO NPU rejected W4A16 DequantizeLinear graph ({e}); falling back to FP16 dequant path"
+                            );
+                        }
+                    }
+                }
+            }
+            let w_kn = dequant_q4_packed_to_f16_kn(w_q4_packed, w_scales_f16, cols, rows, bs)?;
+            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+        }
+
+        fn gemm_f32_with_q8_weights(
+            &self,
+            x_f32: &[f32],
+            w_q8: &[i8],
+            w_scales_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+            block_size: usize,
+        ) -> Result<Vec<f32>> {
+            if x_f32.len() < batch * cols {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "x_f32 len {} < batch*cols ({batch}*{cols})",
+                    x_f32.len()
+                )));
+            }
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            let bs = block_size.max(16);
+            let n_blocks = cols.div_ceil(bs);
+            if w_q8.len() < rows * cols || w_scales_f16.len() < rows * n_blocks {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "Q8 weight/scale buffer too small for [{rows}x{cols}] block_size={bs}"
+                )));
+            }
+            // `build_w8a8_matmul_model` uses per-channel (`axis=1`) weight scales; bypass lossy
+            // requantization for block-quantized inputs (`n_blocks > 1`) to preserve exact parity.
+            if n_blocks == 1
+                && quant_graphs_enabled()
+                && !self.quant_q8_unsupported.load(Ordering::Relaxed)
+            {
+                match self.try_run_w8a8(x_f32, w_q8, w_scales_f16, batch, cols, rows, bs) {
+                    Ok(out) => return Ok(out),
+                    Err(e @ NpuError::ShapeMismatch(_)) => return Err(e),
+                    Err(e) => {
+                        if !self.quant_q8_unsupported.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "Intel OpenVINO NPU rejected W8A8 DequantizeLinear graph ({e}); falling back to FP16 dequant path"
+                            );
+                        }
+                    }
+                }
+            }
+            let w_kn = dequant_q8_to_f16_kn(w_q8, w_scales_f16, cols, rows, bs)?;
+            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
         }
 
         fn gemm_f16(
@@ -1486,17 +2324,43 @@ mod openvino_npu {
             cols: usize,
             rows: usize,
         ) -> Result<Vec<f32>> {
-            if x_f32.len() < batch * cols {
+            let need = batch * cols;
+            if x_f32.len() < need {
                 return Err(NpuError::ShapeMismatch(format!(
                     "x_f32 len {} < batch*cols ({batch}*{cols})",
                     x_f32.len()
                 )));
             }
-            let x_f16: Vec<u16> = x_f32[..batch * cols]
-                .par_iter()
-                .map(|&v| f32_to_f16_bits(v))
-                .collect();
-            let y_f16 = self.execute_f16(&x_f16, w_kn_f16, batch, cols, rows)?;
+            if need == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            let mut scratch = self
+                .scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let s = &mut *scratch;
+            if s.x_f16.len() < need {
+                s.x_f16.resize(need, 0);
+            }
+            let x_f16 = &mut s.x_f16[..need];
+            x_f16
+                .par_iter_mut()
+                .zip(x_f32[..need].par_iter())
+                .for_each(|(d, &v)| *d = f32_to_f16_bits(v));
+
+            if batch <= 256 && cols <= INTEL_MAX_DIRECT_DIM && rows <= INTEL_MAX_DIRECT_DIM {
+                return self.run_single_bucket_f16_with(
+                    x_f16,
+                    w_kn_f16,
+                    batch,
+                    cols,
+                    rows,
+                    &mut s.x_padded,
+                    |y_slice| y_slice.par_iter().map(|&b| f16_bits_to_f32(b)).collect(),
+                );
+            }
+            let y_f16 =
+                self.execute_f16_inner(x_f16, w_kn_f16, batch, cols, rows, &mut s.x_padded)?;
             Ok(y_f16.par_iter().map(|&b| f16_bits_to_f32(b)).collect())
         }
 
@@ -1510,7 +2374,8 @@ mod openvino_npu {
             rows: usize,
         ) -> Result<(Vec<f32>, Vec<f32>)> {
             if batch <= 256 && cols <= INTEL_MAX_DIRECT_DIM && rows <= INTEL_MAX_DIRECT_DIM {
-                if x_f32.len() < batch * cols
+                let need = batch * cols;
+                if x_f32.len() < need
                     || w0_kn_f16.len() < cols * rows
                     || w1_kn_f16.len() < cols * rows
                 {
@@ -1518,15 +2383,36 @@ mod openvino_npu {
                         "dual Intel NPU GEMM buffer too small".into(),
                     ));
                 }
-                let x_f16: Vec<u16> = x_f32[..batch * cols]
-                    .par_iter()
-                    .map(|&v| f32_to_f16_bits(v))
-                    .collect();
-                let (y0_h, y1_h) =
-                    self.run_dual_bucket_f16(&x_f16, w0_kn_f16, w1_kn_f16, batch, cols, rows)?;
-                let y0 = y0_h.par_iter().map(|&b| f16_bits_to_f32(b)).collect();
-                let y1 = y1_h.par_iter().map(|&b| f16_bits_to_f32(b)).collect();
-                return Ok((y0, y1));
+                if need == 0 || rows == 0 {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let mut scratch = self
+                    .scratch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let s = &mut *scratch;
+                if s.x_f16.len() < need {
+                    s.x_f16.resize(need, 0);
+                }
+                let x_f16 = &mut s.x_f16[..need];
+                x_f16
+                    .par_iter_mut()
+                    .zip(x_f32[..need].par_iter())
+                    .for_each(|(d, &v)| *d = f32_to_f16_bits(v));
+                return self.run_dual_bucket_f16_with(
+                    x_f16,
+                    w0_kn_f16,
+                    w1_kn_f16,
+                    batch,
+                    cols,
+                    rows,
+                    &mut s.x_padded,
+                    |y0_h, y1_h| {
+                        let y0 = y0_h.par_iter().map(|&b| f16_bits_to_f32(b)).collect();
+                        let y1 = y1_h.par_iter().map(|&b| f16_bits_to_f32(b)).collect();
+                        (y0, y1)
+                    },
+                );
             }
             let y0 = self.gemm_f32_with_f16_weights(x_f32, w0_kn_f16, batch, cols, rows)?;
             let y1 = self.gemm_f32_with_f16_weights(x_f32, w1_kn_f16, batch, cols, rows)?;
@@ -1708,10 +2594,11 @@ mod tests {
 
         let info = exec.device_info();
         eprintln!(
-            "[intel-npu-parity] device=\"{}\" driver={:?} mem_bytes={:?} backend={}",
+            "[intel-npu-parity] device=\"{}\" driver={:?} mem_bytes={:?} usm={} backend={}",
             info.full_device_name,
             info.driver_version,
             info.total_mem_bytes,
+            info.has_remote_context_usm,
             exec.name()
         );
 
@@ -1825,5 +2712,116 @@ mod tests {
             "[intel-npu-parity] PASS single={err_single:.5} dual=({err_dual0:.5},{err_dual1:.5}) tiled_m300={err_big:.5} warm_cache={err_warm:.5} cache_bytes={}",
             cache.total_bytes()
         );
+    }
+
+    #[test]
+    fn intel_scratch_buffers_reuse_capacity() {
+        let mut scratch = IntelScratchBuffers::default();
+        let x_ptr = scratch.ensure_x_f16(1024).as_ptr();
+        let xp_ptr = scratch.ensure_x_padded(2048).as_ptr();
+        let y_ptr = scratch.ensure_y_f16(512).as_ptr();
+        assert_eq!(scratch.x_f16.capacity(), 1024);
+        assert_eq!(scratch.x_padded.capacity(), 2048);
+        assert_eq!(scratch.y_f16.capacity(), 512);
+
+        // Smaller requests must reuse the exact same backing allocations without reallocating.
+        assert_eq!(scratch.ensure_x_f16(256).as_ptr(), x_ptr);
+        assert_eq!(scratch.ensure_x_padded(512).as_ptr(), xp_ptr);
+        assert_eq!(scratch.ensure_y_f16(128).as_ptr(), y_ptr);
+        assert_eq!(scratch.x_f16.len(), 1024);
+        assert_eq!(scratch.ensure_x_f16(256).len(), 256);
+    }
+
+    #[test]
+    fn intel_quant_env_var_and_q4_q8_dequant_fallback_parity() {
+        assert!(quant_graphs_enabled_from_val(None));
+        assert!(quant_graphs_enabled_from_val(Some("1")));
+        assert!(!quant_graphs_enabled_from_val(Some("0")));
+
+        let (m, k, n, bs) = (4usize, 64usize, 8usize, 32usize);
+        let k_blocks = k.div_ceil(bs);
+        let block_bytes = (bs * 4).div_ceil(8);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.04)
+            .collect();
+
+        // Q4_0 W4A16 unpack vs FP16 dequant fallback parity.
+        let mut w_q4_packed = vec![0u8; n * k_blocks * block_bytes];
+        let mut w_q4_scales = vec![0u16; n * k_blocks];
+        let mut w4_ref = vec![0.0f64; k * n];
+        for r in 0..n {
+            for b in 0..k_blocks {
+                let s_bits = f32_to_f16_bits(0.025 + ((r + b * 3) % 5) as f32 * 0.005);
+                let s_f32 = f16_bits_to_f32(s_bits);
+                w_q4_scales[r * k_blocks + b] = s_bits;
+                for i in 0..bs {
+                    let q_u4 = ((r * 7 + b * 5 + i * 3) % 16) as u8;
+                    let idx = (r * k_blocks + b) * block_bytes + (i / 2);
+                    if i % 2 == 0 {
+                        w_q4_packed[idx] |= q_u4;
+                    } else {
+                        w_q4_packed[idx] |= q_u4 << 4;
+                    }
+                    w4_ref[(b * bs + i) * n + r] = (s_f32 * ((q_u4 as i32 - 8) as f32)) as f64;
+                }
+            }
+        }
+        let (wq_i8, ws_kn) = unpack_q4_to_w4a16_kn(&w_q4_packed, &w_q4_scales, k, n, bs).unwrap();
+        let w4_f16 = dequant_q4_packed_to_f16_kn(&w_q4_packed, &w_q4_scales, k, n, bs).unwrap();
+        for c in 0..k {
+            for r in 0..n {
+                let d_w4 = f16_bits_to_f32(ws_kn[(c / bs) * n + r]) * wq_i8[c * n + r] as f32;
+                let d_f16 = f16_bits_to_f32(w4_f16[c * n + r]);
+                assert!(
+                    (d_w4 - d_f16).abs() < 1e-3,
+                    "W4A16 vs FP16 fallback mismatch at ({c},{r}): {d_w4} vs {d_f16}"
+                );
+            }
+        }
+
+        // Q8_0 dequant fallback + W8A8 packing math parity.
+        let mut w_q8 = vec![0i8; n * k];
+        let mut w_q8_scales = vec![0u16; n * k_blocks];
+        let mut w8_ref = vec![0.0f64; k * n];
+        for r in 0..n {
+            for b in 0..k_blocks {
+                let s_bits = f32_to_f16_bits(0.015 + ((r * 3 + b) % 5) as f32 * 0.004);
+                let s_f32 = f16_bits_to_f32(s_bits);
+                w_q8_scales[r * k_blocks + b] = s_bits;
+                for i in 0..bs {
+                    let q = (((r * 13 + b * 17 + i * 5) % 127) as i32 - 63) as i8;
+                    w_q8[r * k + b * bs + i] = q;
+                    w8_ref[(b * bs + i) * n + r] = (s_f32 * q as f32) as f64;
+                }
+            }
+        }
+        let w8_f16 = dequant_q8_to_f16_kn(&w_q8, &w_q8_scales, k, n, bs).unwrap();
+        let (x_q, x_s) = quantize_activations_per_row_i8(&x, m, 32, k);
+        let (w_q_kn, w_s_n) =
+            pack_w8_weights_per_channel_kn(&w_q8, &w_q8_scales, k, n, bs).unwrap();
+
+        for i in 0..m {
+            let sx = f16_bits_to_f32(x_s[i]) as f64;
+            for j in 0..n {
+                let sw = f16_bits_to_f32(w_s_n[j]) as f64;
+                let mut acc_ref = 0.0f64;
+                let mut acc_f16 = 0.0f64;
+                let mut acc_w8 = 0.0f64;
+                for c in 0..k {
+                    acc_ref += x[i * k + c] as f64 * w8_ref[c * n + j];
+                    acc_f16 += x[i * k + c] as f64 * f16_bits_to_f32(w8_f16[c * n + j]) as f64;
+                    acc_w8 += (x_q[i * k + c] as f64 * sx) * (w_q_kn[c * n + j] as f64 * sw);
+                }
+                assert!(
+                    (acc_ref - acc_f16).abs() < 2e-3,
+                    "Q8 FP16 fallback mismatch at ({i},{j}): ref={acc_ref} got={acc_f16}"
+                );
+                assert!(
+                    (acc_ref - acc_w8).abs() < 0.15,
+                    "Q8 W8A8 mismatch at ({i},{j}): ref={acc_ref} got={acc_w8}"
+                );
+            }
+        }
+        assert!(x_s[m..].iter().all(|&s| s == 0));
     }
 }

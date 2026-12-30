@@ -182,6 +182,22 @@ pub(crate) struct LiveServerStatus {
     pub npu_measured_gflops: f64,
     #[serde(default)]
     pub npu_fallbacks: u64,
+    #[serde(default)]
+    pub npu_zero_copy_ops: u64,
+    #[serde(default)]
+    pub npu_quant_ops: u64,
+    #[serde(default)]
+    pub npu_fused_ffn_ops: u64,
+    #[serde(default)]
+    pub npu_cpu_moe_ops: u64,
+    #[serde(default)]
+    pub npu_pack_us: u64,
+    #[serde(default)]
+    pub npu_handoff_us: u64,
+    #[serde(default)]
+    pub npu_exec_us: u64,
+    #[serde(default)]
+    pub npu_unpack_us: u64,
 }
 
 impl LiveServerStatus {
@@ -203,6 +219,14 @@ impl LiveServerStatus {
             npu_concurrent_ops: 0,
             npu_measured_gflops: 0.0,
             npu_fallbacks: 0,
+            npu_zero_copy_ops: 0,
+            npu_quant_ops: 0,
+            npu_fused_ffn_ops: 0,
+            npu_cpu_moe_ops: 0,
+            npu_pack_us: 0,
+            npu_handoff_us: 0,
+            npu_exec_us: 0,
+            npu_unpack_us: 0,
         }
     }
 }
@@ -348,6 +372,14 @@ impl ServerClient {
             npu_concurrent_ops: 0,
             npu_measured_gflops: 0.0,
             npu_fallbacks: 0,
+            npu_zero_copy_ops: 0,
+            npu_quant_ops: 0,
+            npu_fused_ffn_ops: 0,
+            npu_cpu_moe_ops: 0,
+            npu_pack_us: 0,
+            npu_handoff_us: 0,
+            npu_exec_us: 0,
+            npu_unpack_us: 0,
         };
 
         let admin_url = format!("{}/admin/v1/status", self.base_url);
@@ -401,6 +433,38 @@ impl ServerClient {
                 .unwrap_or(0.0);
             status.npu_fallbacks = admin_json
                 .pointer("/npu/fallback_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_zero_copy_ops = admin_json
+                .pointer("/npu/zero_copy_ops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_quant_ops = admin_json
+                .pointer("/npu/quant_ops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_fused_ffn_ops = admin_json
+                .pointer("/npu/fused_ffn_ops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_cpu_moe_ops = admin_json
+                .pointer("/npu/cpu_moe_ops")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_pack_us = admin_json
+                .pointer("/npu/pack_us")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_handoff_us = admin_json
+                .pointer("/npu/handoff_us")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_exec_us = admin_json
+                .pointer("/npu/exec_us")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            status.npu_unpack_us = admin_json
+                .pointer("/npu/unpack_us")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
         }

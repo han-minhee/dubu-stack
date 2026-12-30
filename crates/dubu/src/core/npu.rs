@@ -541,6 +541,22 @@ pub struct NpuRuntimeStats {
     pub overflow_layer_ops: u64,
     #[serde(default)]
     pub npu_measured_gflops: f64,
+    #[serde(default)]
+    pub zero_copy_ops: u64,
+    #[serde(default)]
+    pub quant_ops: u64,
+    #[serde(default)]
+    pub fused_ffn_ops: u64,
+    #[serde(default)]
+    pub cpu_moe_ops: u64,
+    #[serde(default)]
+    pub pack_us: u64,
+    #[serde(default)]
+    pub handoff_us: u64,
+    #[serde(default)]
+    pub exec_us: u64,
+    #[serde(default)]
+    pub unpack_us: u64,
 }
 
 #[cfg(test)]

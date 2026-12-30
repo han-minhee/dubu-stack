@@ -1300,10 +1300,38 @@ pub fn gen_bfp16_gemm_seq(rounds: u32, kc: u32, nb: u32, ldy: u32) -> Result<Vec
 // Dynamic dlopen XRT Bridge + AmdXrtGemmExecutor (zero hard link)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, all(target_os = "linux", feature = "hip")))]
+#[inline]
+pub(crate) const fn mapped_bo_is_valid_for(
+    dev_ptr: u64,
+    mapped_bytes: usize,
+    is_dmabuf: bool,
+    cached_host_ptr: usize,
+    current_host_ptr: usize,
+    needed_bytes: usize,
+) -> bool {
+    dev_ptr != 0
+        && needed_bytes > 0
+        && mapped_bytes >= needed_bytes
+        && (is_dmabuf || cached_host_ptr == current_host_ptr)
+}
+
+#[cfg(any(test, all(target_os = "linux", feature = "hip")))]
+#[inline]
+pub(crate) fn outlier_stats_rejected(counts: [u32; 4]) -> bool {
+    counts[2] > 0
+        || (counts[1] > 0 && (counts[0] as f32) > BFP16_MAX_CLIPPED_RATIO * (counts[1] as f32))
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux_xrt {
     use std::ffi::{CString, c_char, c_int, c_uint, c_void};
     use std::path::Path;
+    #[cfg(feature = "hip")]
+    use std::sync::OnceLock;
+    #[cfg(feature = "hip")]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::core::DType;
@@ -1315,6 +1343,15 @@ pub mod linux_xrt {
         find_xdna_gemm_xclbin, find_xdna_xclbin_dir, find_xrt_bridge_lib, gen_bfp16_gemm_seq,
         pack_w_bfp16_from_kn_f16, pack_x_bfp16_from_f32,
     };
+
+    #[cfg(feature = "hip")]
+    fn npu_profile_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("DUBU_NPU_PROFILE")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        })
+    }
 
     type FnOpen = unsafe extern "C" fn(c_uint, *const c_char, *const c_char) -> *mut c_void;
     type FnClose = unsafe extern "C" fn(*mut c_void);
@@ -1398,13 +1435,267 @@ pub mod linux_xrt {
         }
     }
 
+    /// Persistent HIP mapping of an XDNA 2 XRT buffer object (`dma-buf` import preferred,
+    /// `hipHostRegister(MAPPED)` fallback). Freed or unregistered only on BO resize or drop.
+    #[cfg(feature = "hip")]
+    struct MappedBo {
+        dev_ptr: u64,
+        mapped_bytes: usize,
+        is_dmabuf: bool,
+        ext_mem: crate::kernels::hiprtc::ffi::HipExternalMemory,
+        host_ptr: *mut c_void,
+        free_fn: Option<unsafe extern "C" fn(*mut c_void) -> crate::kernels::hiprtc::ffi::HipError>,
+        destroy_ext_fn: Option<
+            unsafe extern "C" fn(
+                crate::kernels::hiprtc::ffi::HipExternalMemory,
+            ) -> crate::kernels::hiprtc::ffi::HipError,
+        >,
+        unreg_fn:
+            Option<unsafe extern "C" fn(*mut c_void) -> crate::kernels::hiprtc::ffi::HipError>,
+    }
+
+    #[cfg(feature = "hip")]
+    // SAFETY: Owned exclusively inside `XrtExecState` under `AmdXrtGemmExecutor`'s `Mutex`,
+    // and always dropped before releasing the backing XRT BO.
+    unsafe impl Send for MappedBo {}
+
+    #[cfg(feature = "hip")]
+    impl MappedBo {
+        fn is_valid_for(&self, current_host_ptr: *const u8, needed_bytes: usize) -> bool {
+            super::mapped_bo_is_valid_for(
+                self.dev_ptr,
+                self.mapped_bytes,
+                self.is_dmabuf,
+                self.host_ptr as usize,
+                current_host_ptr as usize,
+                needed_bytes,
+            )
+        }
+
+        fn try_map(
+            api: &crate::kernels::hiprtc::ffi::HipApi,
+            fns: &XrtBridgeFns,
+            bo: &BoSlot,
+            bytes: usize,
+        ) -> Option<Self> {
+            use crate::kernels::hiprtc::ffi;
+            if bo.handle.is_null() || bo.ptr.is_null() || bytes == 0 || bytes > bo.cap {
+                return None;
+            }
+            if let (Some(import_fn), Some(map_fn), Some(destroy_fn)) = (
+                api.hip_import_external_memory,
+                api.hip_external_memory_get_mapped_buffer,
+                api.hip_destroy_external_memory,
+            ) {
+                let fd = unsafe { (fns.bo_export)(bo.handle) };
+                if fd >= 0 {
+                    let hdesc = ffi::HipExternalMemoryHandleDesc {
+                        handle_type: ffi::HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+                        fd,
+                        size: bytes as u64,
+                        flags: 0,
+                    };
+                    let mut ext: ffi::HipExternalMemory = std::ptr::null_mut();
+                    let rc = unsafe { import_fn(&raw mut ext, &raw const hdesc) };
+                    if rc == ffi::HIP_SUCCESS && !ext.is_null() {
+                        let bdesc = ffi::HipExternalMemoryBufferDesc {
+                            offset: 0,
+                            size: bytes as u64,
+                            flags: 0,
+                        };
+                        let mut dptr: *mut c_void = std::ptr::null_mut();
+                        let rc2 = unsafe { map_fn(&raw mut dptr, ext, &raw const bdesc) };
+                        if rc2 == ffi::HIP_SUCCESS && !dptr.is_null() {
+                            return Some(Self {
+                                dev_ptr: dptr as u64,
+                                mapped_bytes: bytes,
+                                is_dmabuf: true,
+                                ext_mem: ext,
+                                host_ptr: std::ptr::null_mut(),
+                                free_fn: Some(api.hip_free),
+                                destroy_ext_fn: Some(destroy_fn),
+                                unreg_fn: None,
+                            });
+                        }
+                        unsafe {
+                            let _ = destroy_fn(ext);
+                        }
+                    } else {
+                        // `hipImportExternalMemory` takes ownership of `fd` only on success.
+                        unsafe { libc::close(fd) };
+                    }
+                }
+            }
+            if let (Some(reg_fn), Some(get_dev_fn)) =
+                (api.hip_host_register, api.hip_host_get_device_pointer)
+            {
+                let rc = unsafe { reg_fn(bo.ptr.cast(), bytes, ffi::HIP_HOST_REGISTER_MAPPED) };
+                if rc == ffi::HIP_SUCCESS {
+                    let mut dptr: *mut c_void = std::ptr::null_mut();
+                    let rc2 = unsafe { get_dev_fn(&raw mut dptr, bo.ptr.cast(), 0) };
+                    if rc2 == ffi::HIP_SUCCESS && !dptr.is_null() {
+                        return Some(Self {
+                            dev_ptr: dptr as u64,
+                            mapped_bytes: bytes,
+                            is_dmabuf: false,
+                            ext_mem: std::ptr::null_mut(),
+                            host_ptr: bo.ptr.cast(),
+                            free_fn: None,
+                            destroy_ext_fn: None,
+                            unreg_fn: api.hip_host_unregister,
+                        });
+                    }
+                    if let Some(unreg_fn) = api.hip_host_unregister {
+                        unsafe {
+                            let _ = unreg_fn(bo.ptr.cast());
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    impl Drop for MappedBo {
+        fn drop(&mut self) {
+            if self.is_dmabuf {
+                if self.dev_ptr != 0
+                    && let Some(free_fn) = self.free_fn
+                {
+                    unsafe {
+                        let _ = free_fn(self.dev_ptr as *mut c_void);
+                    }
+                    self.dev_ptr = 0;
+                }
+                if !self.ext_mem.is_null()
+                    && let Some(destroy_fn) = self.destroy_ext_fn
+                {
+                    unsafe {
+                        let _ = destroy_fn(self.ext_mem);
+                    }
+                    self.ext_mem = std::ptr::null_mut();
+                }
+            } else if !self.host_ptr.is_null()
+                && let Some(unreg_fn) = self.unreg_fn
+            {
+                unsafe {
+                    let _ = unreg_fn(self.host_ptr);
+                }
+                self.host_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Persistent 16-byte pinned/mapped buffer for GPU-side `bfp16ebs8` outlier counters.
+    /// Registered once with `hipHostRegister(MAPPED)` and zeroed before each pack launch.
+    #[cfg(feature = "hip")]
+    struct PersistentOutlierStats {
+        buf: Box<[u32; 4]>,
+        dev_ptr: u64,
+        unreg_fn:
+            Option<unsafe extern "C" fn(*mut c_void) -> crate::kernels::hiprtc::ffi::HipError>,
+    }
+
+    #[cfg(feature = "hip")]
+    // SAFETY: Exclusively accessed under `AmdXrtGemmExecutor`'s `Mutex`; `Box<[u32; 4]>` heap
+    // address stays fixed across moves and is unregistered before drop.
+    unsafe impl Send for PersistentOutlierStats {}
+
+    #[cfg(feature = "hip")]
+    impl PersistentOutlierStats {
+        fn try_new(api: &crate::kernels::hiprtc::ffi::HipApi) -> Option<Self> {
+            use crate::kernels::hiprtc::ffi;
+            let (reg_fn, get_dev_fn) = (api.hip_host_register?, api.hip_host_get_device_pointer?);
+            let mut buf = Box::new([0u32; 4]);
+            let host_ptr = buf.as_mut_ptr().cast::<c_void>();
+            let bytes = core::mem::size_of::<[u32; 4]>();
+            if unsafe { reg_fn(host_ptr, bytes, ffi::HIP_HOST_REGISTER_MAPPED) } != ffi::HIP_SUCCESS
+            {
+                return None;
+            }
+            let mut dptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { get_dev_fn(&raw mut dptr, host_ptr, 0) } != ffi::HIP_SUCCESS
+                || dptr.is_null()
+            {
+                if let Some(unreg_fn) = api.hip_host_unregister {
+                    unsafe {
+                        let _ = unreg_fn(host_ptr);
+                    }
+                }
+                return None;
+            }
+            Some(Self {
+                buf,
+                dev_ptr: dptr as u64,
+                unreg_fn: api.hip_host_unregister,
+            })
+        }
+
+        fn reset(&mut self) {
+            let p = self.buf.as_mut_ptr();
+            for i in 0..4 {
+                unsafe { core::ptr::write_volatile(p.add(i), 0) };
+            }
+        }
+
+        fn read(&self) -> [u32; 4] {
+            let p = self.buf.as_ptr();
+            unsafe {
+                [
+                    core::ptr::read_volatile(p),
+                    core::ptr::read_volatile(p.add(1)),
+                    core::ptr::read_volatile(p.add(2)),
+                    core::ptr::read_volatile(p.add(3)),
+                ]
+            }
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    impl Drop for PersistentOutlierStats {
+        fn drop(&mut self) {
+            if let Some(unreg_fn) = self.unreg_fn {
+                unsafe {
+                    let _ = unreg_fn(self.buf.as_mut_ptr().cast::<c_void>());
+                }
+            }
+        }
+    }
+
     struct BoSlot {
         handle: *mut c_void,
         ptr: *mut u8,
         cap: usize,
+        #[cfg(feature = "hip")]
+        mapped: Option<MappedBo>,
     }
 
     impl BoSlot {
+        const fn empty() -> Self {
+            Self {
+                handle: std::ptr::null_mut(),
+                ptr: std::ptr::null_mut(),
+                cap: 0,
+                #[cfg(feature = "hip")]
+                mapped: None,
+            }
+        }
+
+        fn clear(&mut self, fns: &XrtBridgeFns) {
+            // Release HIP mapping/registration before freeing the backing XRT BO.
+            #[cfg(feature = "hip")]
+            {
+                self.mapped = None;
+            }
+            if !self.handle.is_null() {
+                unsafe { (fns.bo_free)(self.handle) };
+                self.handle = std::ptr::null_mut();
+                self.ptr = std::ptr::null_mut();
+                self.cap = 0;
+            }
+        }
+
         fn ensure(
             &mut self,
             fns: &XrtBridgeFns,
@@ -1415,12 +1706,7 @@ pub mod linux_xrt {
             if !self.handle.is_null() && self.cap >= bytes {
                 return Ok(());
             }
-            if !self.handle.is_null() {
-                unsafe { (fns.bo_free)(self.handle) };
-                self.handle = std::ptr::null_mut();
-                self.ptr = std::ptr::null_mut();
-                self.cap = 0;
-            }
+            self.clear(fns);
             let h = unsafe { (fns.bo_alloc)(ctx, bytes, group_id) };
             if h.is_null() {
                 return Err(NpuError::ExecutionFailed(format!(
@@ -1439,6 +1725,27 @@ pub mod linux_xrt {
             self.cap = bytes;
             Ok(())
         }
+
+        #[cfg(feature = "hip")]
+        fn ensure_hip_mapped(
+            &mut self,
+            api: &crate::kernels::hiprtc::ffi::HipApi,
+            fns: &XrtBridgeFns,
+            needed_bytes: usize,
+        ) -> Option<(u64, bool)> {
+            if let Some(m) = self.mapped.as_ref()
+                && m.is_valid_for(self.ptr, needed_bytes)
+            {
+                return Some((m.dev_ptr, m.is_dmabuf));
+            }
+            // Drop any undersized or stale mapping before re-mapping the full BO capacity.
+            self.mapped = None;
+            let map_bytes = self.cap.max(needed_bytes);
+            let m = MappedBo::try_map(api, fns, self, map_bytes)?;
+            let res = (m.dev_ptr, m.is_dmabuf);
+            self.mapped = Some(m);
+            Some(res)
+        }
     }
 
     struct XrtExecState {
@@ -1450,6 +1757,10 @@ pub mod linux_xrt {
         bo_y: BoSlot,
         bo_x: BoSlot,
         bo_w: BoSlot,
+        #[cfg(feature = "hip")]
+        outlier_stats: Option<PersistentOutlierStats>,
+        #[cfg(feature = "hip")]
+        outlier_stats_init_attempted: bool,
         // Bounded LRU cache of pre-packed bfp16ebs8 weight BOs (<= 16 entries, <= 512 MiB).
         w_cache: Vec<(u64, BoSlot)>,
         w_cache_bytes: usize,
@@ -1462,17 +1773,15 @@ pub mod linux_xrt {
 
     impl Drop for XrtExecState {
         fn drop(&mut self) {
+            #[cfg(feature = "hip")]
+            {
+                self.outlier_stats = None;
+            }
             for (_, slot) in &mut self.w_cache {
-                if !slot.handle.is_null() {
-                    unsafe { (self.fns.bo_free)(slot.handle) };
-                    slot.handle = std::ptr::null_mut();
-                }
+                slot.clear(&self.fns);
             }
             for slot in [&mut self.bo_y, &mut self.bo_x, &mut self.bo_w] {
-                if !slot.handle.is_null() {
-                    unsafe { (self.fns.bo_free)(slot.handle) };
-                    slot.handle = std::ptr::null_mut();
-                }
+                slot.clear(&self.fns);
             }
             if !self.ctx.is_null() {
                 unsafe { (self.fns.close)(self.ctx) };
@@ -1486,6 +1795,12 @@ pub mod linux_xrt {
     pub struct AmdXrtGemmExecutor {
         state: Mutex<XrtExecState>,
         xclbin_path: std::path::PathBuf,
+        #[cfg(feature = "hip")]
+        interop_logged: AtomicBool,
+        zero_copy_ops: AtomicU64,
+        pack_us: AtomicU64,
+        exec_us: AtomicU64,
+        unpack_us: AtomicU64,
     }
 
     impl AmdXrtGemmExecutor {
@@ -1521,27 +1836,35 @@ pub mod linux_xrt {
                     grp_y,
                     grp_x,
                     grp_w,
-                    bo_y: BoSlot {
-                        handle: std::ptr::null_mut(),
-                        ptr: std::ptr::null_mut(),
-                        cap: 0,
-                    },
-                    bo_x: BoSlot {
-                        handle: std::ptr::null_mut(),
-                        ptr: std::ptr::null_mut(),
-                        cap: 0,
-                    },
-                    bo_w: BoSlot {
-                        handle: std::ptr::null_mut(),
-                        ptr: std::ptr::null_mut(),
-                        cap: 0,
-                    },
+                    bo_y: BoSlot::empty(),
+                    bo_x: BoSlot::empty(),
+                    bo_w: BoSlot::empty(),
+                    #[cfg(feature = "hip")]
+                    outlier_stats: None,
+                    #[cfg(feature = "hip")]
+                    outlier_stats_init_attempted: false,
                     w_cache: Vec::new(),
                     w_cache_bytes: 0,
                     instr_cache: std::collections::HashMap::new(),
                 }),
                 xclbin_path: xclbin_path.to_path_buf(),
+                #[cfg(feature = "hip")]
+                interop_logged: AtomicBool::new(false),
+                zero_copy_ops: AtomicU64::new(0),
+                pack_us: AtomicU64::new(0),
+                exec_us: AtomicU64::new(0),
+                unpack_us: AtomicU64::new(0),
             })
+        }
+
+        /// Return cumulative zero-copy `(ops, pack_us, exec_us, unpack_us)` timings.
+        pub fn zero_copy_profile(&self) -> (u64, u64, u64, u64) {
+            (
+                self.zero_copy_ops.load(Ordering::Relaxed),
+                self.pack_us.load(Ordering::Relaxed),
+                self.exec_us.load(Ordering::Relaxed),
+                self.unpack_us.load(Ordering::Relaxed),
+            )
         }
 
         pub fn try_new_default() -> Option<Self> {
@@ -1587,66 +1910,11 @@ pub mod linux_xrt {
             if st.bo_x.ensure(&fns, ctx, grp, sz).is_err() {
                 return "host_copy";
             }
-            if let (Some(import_fn), Some(map_fn), Some(destroy_fn)) = (
-                api.hip_import_external_memory,
-                api.hip_external_memory_get_mapped_buffer,
-                api.hip_destroy_external_memory,
-            ) {
-                let fd = unsafe { (fns.bo_export)(st.bo_x.handle) };
-                if fd >= 0 {
-                    let hdesc = crate::kernels::hiprtc::ffi::HipExternalMemoryHandleDesc {
-                        handle_type:
-                            crate::kernels::hiprtc::ffi::HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
-                        fd,
-                        size: sz as u64,
-                        flags: 0,
-                    };
-                    let mut ext: crate::kernels::hiprtc::ffi::HipExternalMemory =
-                        std::ptr::null_mut();
-                    let rc = unsafe { import_fn(&raw mut ext, &raw const hdesc) };
-                    if rc == crate::kernels::hiprtc::ffi::HIP_SUCCESS && !ext.is_null() {
-                        let bdesc = crate::kernels::hiprtc::ffi::HipExternalMemoryBufferDesc {
-                            offset: 0,
-                            size: sz as u64,
-                            flags: 0,
-                        };
-                        let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                        let rc2 = unsafe { map_fn(&raw mut dptr, ext, &raw const bdesc) };
-                        unsafe {
-                            let _ = destroy_fn(ext);
-                        }
-                        if rc2 == crate::kernels::hiprtc::ffi::HIP_SUCCESS && !dptr.is_null() {
-                            return "dmabuf";
-                        }
-                    } else {
-                        unsafe { libc::close(fd) };
-                    }
-                }
+            match st.bo_x.ensure_hip_mapped(api, &fns, sz) {
+                Some((_, true)) => "dmabuf",
+                Some((_, false)) => "host_mapped",
+                None => "host_copy",
             }
-            if let (Some(reg_fn), Some(unreg_fn), Some(get_dev_fn)) = (
-                api.hip_host_register,
-                api.hip_host_unregister,
-                api.hip_host_get_device_pointer,
-            ) {
-                let rc = unsafe {
-                    reg_fn(
-                        st.bo_x.ptr.cast(),
-                        sz,
-                        crate::kernels::hiprtc::ffi::HIP_HOST_REGISTER_MAPPED,
-                    )
-                };
-                if rc == crate::kernels::hiprtc::ffi::HIP_SUCCESS {
-                    let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                    let rc2 = unsafe { get_dev_fn(&raw mut dptr, st.bo_x.ptr.cast(), 0) };
-                    unsafe {
-                        let _ = unreg_fn(st.bo_x.ptr.cast());
-                    }
-                    if rc2 == crate::kernels::hiprtc::ffi::HIP_SUCCESS && !dptr.is_null() {
-                        return "host_mapped";
-                    }
-                }
-            }
-            "host_copy"
         }
 
         fn packed_w_cache_key(w_key: u64, k_pad: usize, n_pad: usize) -> crate::npu::ArtifactKey {
@@ -1762,17 +2030,11 @@ pub mod linux_xrt {
                     && (st.w_cache.len() >= MAX_CACHE_ENTRIES
                         || st.w_cache_bytes + w_bytes > MAX_CACHE_BYTES)
                 {
-                    let (_, ev) = st.w_cache.remove(0);
+                    let (_, mut ev) = st.w_cache.remove(0);
                     st.w_cache_bytes = st.w_cache_bytes.saturating_sub(ev.cap);
-                    if !ev.handle.is_null() {
-                        unsafe { (fns.bo_free)(ev.handle) };
-                    }
+                    ev.clear(&fns);
                 }
-                let mut slot = BoSlot {
-                    handle: std::ptr::null_mut(),
-                    ptr: std::ptr::null_mut(),
-                    cap: 0,
-                };
+                let mut slot = BoSlot::empty();
                 slot.ensure(&fns, ctx, grp_w, w_bytes)?;
                 let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
                 let art_cache =
@@ -1793,7 +2055,7 @@ pub mod linux_xrt {
                 }
                 let rc_w = unsafe { (fns.bo_sync)(slot.handle, 1) };
                 if rc_w != 0 {
-                    unsafe { (fns.bo_free)(slot.handle) };
+                    slot.clear(&fns);
                     return Err(NpuError::ExecutionFailed(format!(
                         "XDNA2 W sync_to_device failed ({rc_w})"
                     )));
@@ -1911,7 +2173,19 @@ pub mod linux_xrt {
             if batch == 0 || cols == 0 || rows == 0 || dev.profile.backend_name != "rocm-hip" {
                 return Ok(false);
             }
-            if w_kn_f16.len() != cols * rows {
+            let (Some(x_elems), Some(out_elems), Some(w_elems)) = (
+                batch.checked_mul(cols),
+                batch.checked_mul(rows),
+                cols.checked_mul(rows),
+            ) else {
+                return Ok(false);
+            };
+            if x.dtype != DType::F32
+                || out.dtype != DType::F32
+                || x.len < x_elems
+                || out.len < out_elems
+                || w_kn_f16.len() != w_elems
+            {
                 return Ok(false);
             }
             let k_pad = if cols > 3072 {
@@ -1953,142 +2227,67 @@ pub mod linux_xrt {
             st.bo_x.ensure(&fns, ctx, grp_x, x_bytes)?;
             st.bo_y.ensure(&fns, ctx, grp_y, y_bytes)?;
 
-            struct MappedBo {
-                dptr: usize,
-                ext_mem: ffi::HipExternalMemory,
-                host_ptr: *mut std::ffi::c_void,
+            let Some((x_dptr, x_dmabuf)) = st.bo_x.ensure_hip_mapped(api, &fns, x_bytes) else {
+                return Ok(false);
+            };
+            let Some((y_dptr, y_dmabuf)) = st.bo_y.ensure_hip_mapped(api, &fns, y_bytes) else {
+                return Ok(false);
+            };
+            let interop_mode = match (x_dmabuf, y_dmabuf) {
+                (true, true) => "dmabuf",
+                (false, false) => "host_register",
+                _ => "mixed",
+            };
+            if !self.interop_logged.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    mode = interop_mode,
+                    x_bytes,
+                    y_bytes,
+                    "XDNA2 HIP zero-copy interop active"
+                );
+                if npu_profile_enabled() {
+                    eprintln!(
+                        "[dubu-npu-profile] xdna2 interop_mode={interop_mode} x_bytes={x_bytes} y_bytes={y_bytes}"
+                    );
+                }
             }
-            let map_bo = |bo: &BoSlot, sz: usize| -> Option<MappedBo> {
-                if let (Some(import_fn), Some(map_fn), Some(destroy_fn)) = (
-                    api.hip_import_external_memory,
-                    api.hip_external_memory_get_mapped_buffer,
-                    api.hip_destroy_external_memory,
-                ) {
-                    let fd = unsafe { (fns.bo_export)(bo.handle) };
-                    if fd >= 0 {
-                        let hdesc = ffi::HipExternalMemoryHandleDesc {
-                            handle_type: ffi::HIP_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
-                            fd,
-                            size: sz as u64,
-                            flags: 0,
-                        };
-                        let mut ext: ffi::HipExternalMemory = std::ptr::null_mut();
-                        let rc = unsafe { import_fn(&raw mut ext, &raw const hdesc) };
-                        if rc == ffi::HIP_SUCCESS && !ext.is_null() {
-                            let bdesc = ffi::HipExternalMemoryBufferDesc {
-                                offset: 0,
-                                size: sz as u64,
-                                flags: 0,
-                            };
-                            let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                            let rc2 = unsafe { map_fn(&raw mut dptr, ext, &raw const bdesc) };
-                            if rc2 == ffi::HIP_SUCCESS && !dptr.is_null() {
-                                return Some(MappedBo {
-                                    dptr: dptr as usize,
-                                    ext_mem: ext,
-                                    host_ptr: std::ptr::null_mut(),
-                                });
-                            }
-                            unsafe {
-                                let _ = destroy_fn(ext);
-                            }
-                        } else {
-                            unsafe { libc::close(fd) };
-                        }
-                    }
-                }
-                if let (Some(reg_fn), Some(get_dev_fn)) =
-                    (api.hip_host_register, api.hip_host_get_device_pointer)
-                {
-                    let rc = unsafe { reg_fn(bo.ptr.cast(), sz, ffi::HIP_HOST_REGISTER_MAPPED) };
-                    if rc == ffi::HIP_SUCCESS {
-                        let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                        let rc2 = unsafe { get_dev_fn(&raw mut dptr, bo.ptr.cast(), 0) };
-                        if rc2 == ffi::HIP_SUCCESS && !dptr.is_null() {
-                            return Some(MappedBo {
-                                dptr: dptr as usize,
-                                ext_mem: std::ptr::null_mut(),
-                                host_ptr: bo.ptr.cast(),
-                            });
-                        }
-                        if let Some(unreg_fn) = api.hip_host_unregister {
-                            unsafe {
-                                let _ = unreg_fn(bo.ptr.cast());
-                            }
-                        }
-                    }
-                }
-                None
-            };
-            let unmap_bo = |m: MappedBo| {
-                if !m.ext_mem.is_null()
-                    && let Some(destroy_fn) = api.hip_destroy_external_memory
-                {
-                    unsafe {
-                        let _ = destroy_fn(m.ext_mem);
-                    }
-                }
-                if !m.host_ptr.is_null()
-                    && let Some(unreg_fn) = api.hip_host_unregister
-                {
-                    unsafe {
-                        let _ = unreg_fn(m.host_ptr);
-                    }
-                }
-            };
 
-            let Some(mx) = map_bo(&st.bo_x, x_bytes) else {
-                return Ok(false);
-            };
-            let Some(my) = map_bo(&st.bo_y, y_bytes) else {
-                unmap_bo(mx);
-                return Ok(false);
-            };
-
-            // Pack activations directly on GPU (no host activation copy or CPU codec).
+            // Pack activations directly on GPU using the persistent outlier-stats buffer.
             let check_outliers = std::env::var_os("DUBU_XDNA_DISABLE_OUTLIER_GUARD").is_none();
-            let stats_host = if check_outliers {
-                let ptr = Box::into_raw(Box::new([0u32; 4]));
-                let mut dptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                if let (Some(reg_fn), Some(get_dev_fn)) =
-                    (api.hip_host_register, api.hip_host_get_device_pointer)
-                    && unsafe { reg_fn(ptr.cast(), 16, ffi::HIP_HOST_REGISTER_MAPPED) }
-                        == ffi::HIP_SUCCESS
-                    && unsafe { get_dev_fn(&raw mut dptr, ptr.cast(), 0) } == ffi::HIP_SUCCESS
-                {
-                    Some((ptr, dptr as usize))
+            let stats_dptr = if check_outliers {
+                if !st.outlier_stats_init_attempted {
+                    st.outlier_stats_init_attempted = true;
+                    st.outlier_stats = PersistentOutlierStats::try_new(api);
+                }
+                if let Some(stats) = st.outlier_stats.as_mut() {
+                    stats.reset();
+                    stats.dev_ptr as usize
                 } else {
-                    unsafe { drop(Box::from_raw(ptr)) };
-                    None
+                    0
                 }
             } else {
-                None
+                0
             };
-            let stats_dptr = stats_host.map_or(0, |(_, d)| d);
+
+            let t_pack = std::time::Instant::now();
             let packed = try_xdna_pack_x_f32_to_bfp16ebs8(
-                dev, x, mx.dptr, batch, cols, m_pad, k_pad, stats_dptr,
+                dev,
+                x,
+                x_dptr as usize,
+                batch,
+                cols,
+                m_pad,
+                k_pad,
+                stats_dptr,
             );
-            let mut outlier_rejected = false;
-            if let Some((ptr, _)) = stats_host {
-                let counts = unsafe { *ptr };
-                if let Some(unreg_fn) = api.hip_host_unregister {
-                    unsafe {
-                        let _ = unreg_fn(ptr.cast());
-                    }
-                }
-                unsafe { drop(Box::from_raw(ptr)) };
-                if packed
-                    && (counts[2] > 0
-                        || (counts[1] > 0
-                            && (counts[0] as f32)
-                                > super::BFP16_MAX_CLIPPED_RATIO * (counts[1] as f32)))
-                {
-                    outlier_rejected = true;
-                }
-            }
+            let pack_us = t_pack.elapsed().as_micros() as u64;
+            let outlier_rejected = packed
+                && stats_dptr != 0
+                && st
+                    .outlier_stats
+                    .as_ref()
+                    .is_some_and(|stats| super::outlier_stats_rejected(stats.read()));
             if !packed || outlier_rejected {
-                unmap_bo(mx);
-                unmap_bo(my);
                 if outlier_rejected {
                     return Err(NpuError::ExecutionFailed(
                         "XDNA2 zero-copy bfp16ebs8 GPU outlier guard triggered".into(),
@@ -2110,17 +2309,11 @@ pub mod linux_xrt {
                     && (st.w_cache.len() >= MAX_CACHE_ENTRIES
                         || st.w_cache_bytes + w_bytes > MAX_CACHE_BYTES)
                 {
-                    let (_, ev) = st.w_cache.remove(0);
+                    let (_, mut ev) = st.w_cache.remove(0);
                     st.w_cache_bytes = st.w_cache_bytes.saturating_sub(ev.cap);
-                    if !ev.handle.is_null() {
-                        unsafe { (fns.bo_free)(ev.handle) };
-                    }
+                    ev.clear(&fns);
                 }
-                let mut slot = BoSlot {
-                    handle: std::ptr::null_mut(),
-                    ptr: std::ptr::null_mut(),
-                    cap: 0,
-                };
+                let mut slot = BoSlot::empty();
                 slot.ensure(&fns, ctx, grp_w, w_bytes)?;
                 let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
                 let art_cache =
@@ -2140,9 +2333,7 @@ pub mod linux_xrt {
                     }
                 }
                 if unsafe { (fns.bo_sync)(slot.handle, 1) } != 0 {
-                    unsafe { (fns.bo_free)(slot.handle) };
-                    unmap_bo(mx);
-                    unmap_bo(my);
+                    slot.clear(&fns);
                     return Ok(false);
                 }
                 let h = slot.handle;
@@ -2150,15 +2341,12 @@ pub mod linux_xrt {
                 st.w_cache.push((w_key, slot));
                 h
             } else {
-                unmap_bo(mx);
-                unmap_bo(my);
                 return Ok(false);
             };
 
+            let t_exec = std::time::Instant::now();
             let rc_x = unsafe { (fns.bo_sync)(st.bo_x.handle, 1) };
             if rc_x != 0 {
-                unmap_bo(mx);
-                unmap_bo(my);
                 return Ok(false);
             }
             let key = Self::shape_key(rounds, kc, nb, ldy);
@@ -2188,13 +2376,27 @@ pub mod linux_xrt {
             } else {
                 rc
             };
-            let unpacked = if rc == 0 && rc_y == 0 {
-                try_xdna_unpack_y_bf16_to_f32(dev, my.dptr, out, batch, rows, n_pad)
-            } else {
-                false
-            };
-            unmap_bo(mx);
-            unmap_bo(my);
+            let exec_us = t_exec.elapsed().as_micros() as u64;
+            if rc != 0 || rc_y != 0 {
+                return Ok(false);
+            }
+
+            let t_unpack = std::time::Instant::now();
+            let unpacked =
+                try_xdna_unpack_y_bf16_to_f32(dev, y_dptr as usize, out, batch, rows, n_pad);
+            let unpack_us = t_unpack.elapsed().as_micros() as u64;
+            if unpacked {
+                self.zero_copy_ops.fetch_add(1, Ordering::Relaxed);
+                self.pack_us.fetch_add(pack_us, Ordering::Relaxed);
+                self.exec_us.fetch_add(exec_us, Ordering::Relaxed);
+                self.unpack_us.fetch_add(unpack_us, Ordering::Relaxed);
+                if npu_profile_enabled() {
+                    eprintln!(
+                        "[dubu-npu-profile] xdna2 mode={interop_mode} [{batch}x{cols}x{rows}] pack={pack_us}us exec={exec_us}us unpack={unpack_us}us total={}us",
+                        pack_us + exec_us + unpack_us
+                    );
+                }
+            }
             Ok(unpacked)
         }
 
@@ -2286,6 +2488,11 @@ pub mod linux_xrt {
 
         fn supports_f16_gemm(&self) -> bool {
             true
+        }
+
+        #[cfg(feature = "hip")]
+        fn zero_copy_profile(&self) -> (u64, u64, u64, u64) {
+            AmdXrtGemmExecutor::zero_copy_profile(self)
         }
 
         #[cfg(feature = "hip")]
@@ -2543,6 +2750,32 @@ mod tests {
         let mut sparse = vec![1.0f32; 512];
         sparse[0] = 512.0;
         assert!(check_bfp16_activation_range(&sparse).is_ok());
+    }
+
+    #[test]
+    fn mapped_bo_and_outlier_stats_cache_invariants() {
+        // dma-buf mapping is reusable across same or smaller sizes and invalidated on grow or null dptr.
+        assert!(mapped_bo_is_valid_for(0x1000, 4096, true, 0, 0x2000, 1024));
+        assert!(mapped_bo_is_valid_for(0x1000, 4096, true, 0, 0x2000, 4096));
+        assert!(!mapped_bo_is_valid_for(0x1000, 4096, true, 0, 0x2000, 8192));
+        assert!(!mapped_bo_is_valid_for(0, 4096, true, 0, 0x2000, 1024));
+        assert!(!mapped_bo_is_valid_for(0x1000, 4096, true, 0, 0x2000, 0));
+
+        // host_register mapping additionally requires the exact same host pointer.
+        assert!(mapped_bo_is_valid_for(
+            0x1000, 4096, false, 0x2000, 0x2000, 4096
+        ));
+        assert!(!mapped_bo_is_valid_for(
+            0x1000, 4096, false, 0x2000, 0x3000, 4096
+        ));
+
+        // Persistent outlier-stats buffer is 16 bytes and matches BFP16_MAX_CLIPPED_RATIO.
+        assert_eq!(core::mem::size_of::<[u32; 4]>(), 16);
+        assert!(core::mem::align_of::<[u32; 4]>() >= 4);
+        assert!(!outlier_stats_rejected([0, 0, 0, 0]));
+        assert!(!outlier_stats_rejected([1, 100, 0, 0]));
+        assert!(outlier_stats_rejected([3, 100, 0, 0]));
+        assert!(outlier_stats_rejected([0, 100, 1, 0]));
     }
 
     #[cfg(target_os = "linux")]

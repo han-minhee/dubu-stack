@@ -682,6 +682,26 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
         "# HELP dubu:npu_fallback_total NPU offload calls that fell back to GPU/CPU."
     );
     let _ = writeln!(out, "# TYPE dubu:npu_fallback_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_zero_copy_ops NPU operations executed via zero-copy shared buffers."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_zero_copy_ops counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_quant_ops NPU native quantized GEMM operations."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_quant_ops counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_fused_ffn_ops NPU fused FFN subgraph operations."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_fused_ffn_ops counter");
+    let _ = writeln!(
+        out,
+        "# HELP dubu:npu_cpu_moe_ops MoE operations executed on the CPU co-processing lane."
+    );
+    let _ = writeln!(out, "# TYPE dubu:npu_cpu_moe_ops counter");
 
     for (id, eng_opt, b_opt) in slots {
         let lbl = format!("model=\"{}\"", escape_label(&id));
@@ -753,6 +773,10 @@ pub(crate) fn render_prometheus_text(state: &ServerState) -> String {
                 "dubu:npu_fallback_total{{{lbl}}} {}",
                 npu.fallback_count
             );
+            let _ = writeln!(out, "dubu:npu_zero_copy_ops{{{lbl}}} {}", npu.zero_copy_ops);
+            let _ = writeln!(out, "dubu:npu_quant_ops{{{lbl}}} {}", npu.quant_ops);
+            let _ = writeln!(out, "dubu:npu_fused_ffn_ops{{{lbl}}} {}", npu.fused_ffn_ops);
+            let _ = writeln!(out, "dubu:npu_cpu_moe_ops{{{lbl}}} {}", npu.cpu_moe_ops);
         }
         if let Some(b) = b_opt {
             let _ = writeln!(out, "dubu:num_requests_running{{{lbl}}} {}", b.active_slots);

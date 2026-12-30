@@ -307,6 +307,62 @@ pub fn run_npu_bench(
         }
     }
 
+    let final_stats = session.stats();
+    println!(
+        "\nNPU stage stats  : zero_copy_ops={} quant_ops={} fused_ffn_ops={} cpu_moe_ops={} | pack_us={} handoff_us={} exec_us={} unpack_us={}",
+        final_stats.zero_copy_ops,
+        final_stats.quant_ops,
+        final_stats.fused_ffn_ops,
+        final_stats.cpu_moe_ops,
+        final_stats.pack_us,
+        final_stats.handoff_us,
+        final_stats.exec_us,
+        final_stats.unpack_us,
+    );
+
+    // 3. Zero-copy GPU-buffer fast-path probe (e.g. AMD XDNA 2 dma-buf / hipHostRegister + HIPRTC pack).
+    if session.supports_f16_gemm() && probed.zero_copy != crate::core::NpuZeroCopyKind::None {
+        for &(zm, zn, zk) in &[(64usize, 4096usize, 4096usize), (256, 2048, 2048)] {
+            let z_flops = 2.0 * (zm as f64) * (zn as f64) * (zk as f64);
+            let x_h = build_test_inputs(zm, zk);
+            let (w_kn, _) = build_test_f16_weights(zn, zk);
+            let x_gpu = dev.create_f32(&x_h);
+            let out_gpu = dev.empty_f32(zm * zn);
+            let _ = dev.sync();
+            let before = session.stats();
+            let warm = session.try_gemm_gpu_buffers(dev, &x_gpu, &out_gpu, &w_kn, zm, zn, zk);
+            if warm == Some(true) {
+                let t_zc0 = Instant::now();
+                let mut ran_iters = 0usize;
+                for _ in 0..n_iters {
+                    if session.try_gemm_gpu_buffers(dev, &x_gpu, &out_gpu, &w_kn, zm, zn, zk)
+                        == Some(true)
+                    {
+                        ran_iters += 1;
+                    }
+                }
+                let zc_s = t_zc0.elapsed().as_secs_f64() / ran_iters.max(1) as f64;
+                let zc_tf = (z_flops / zc_s.max(1e-9)) / 1e12;
+                let after = session.stats();
+                let d_ops = after.zero_copy_ops.saturating_sub(before.zero_copy_ops);
+                let d_pack = after.pack_us.saturating_sub(before.pack_us);
+                let d_exec = after.exec_us.saturating_sub(before.exec_us);
+                let d_unpack = after.unpack_us.saturating_sub(before.unpack_us);
+                println!(
+                    "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] {zc_tf:.3} TF/s ({:.2} ms/op) | ops={d_ops} avg_us: pack={} exec={} unpack={}",
+                    zc_s * 1000.0,
+                    d_pack / d_ops.max(1),
+                    d_exec / d_ops.max(1),
+                    d_unpack / d_ops.max(1),
+                );
+            } else {
+                println!(
+                    "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] unavailable on this backend (result={warm:?})"
+                );
+            }
+        }
+    }
+
     if save_calibration {
         let cache_dir = stack
             .npu
