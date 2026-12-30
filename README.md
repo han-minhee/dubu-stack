@@ -54,7 +54,7 @@ curl http://127.0.0.1:13828/v1/models
 
 ## Highlights
 
-- **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU plus **4/4 live on-die NPU vendors** (Apple ANE, AMD XDNA 2, Intel NPU 5000, Qualcomm Hexagon V81) — no Python or C++ runtime.
+- **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU plus **4/4 live on-die NPU vendors** (Apple ANE, AMD XDNA 2, Intel NPU 5000, Qualcomm Hexagon V81) with `dubu doctor --fix npu` — no Python or C++ runtime.
 - **Enterprise `B=64` serving & clusters:** Continuous batching with batched GPU sampling, radix prefix reuse, and bounded admission (`+62% C=1 / +30–33% C=4` vs `vLLM`/`SGLang` at `2.7×–3.0×` less VRAM); NVMe offload (`ssd.offload=auto`) and **Multi-node Clusters** ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP; `+23.8%` TP2 decode & `−72.2%` launches on `ling-3-3-flash`).
 - **UMA & media quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, `--recipe dynamic-hq`, rotated KV), direct GGUF, and `W8A8 INT8 convrot` + `EasyCache` media speed (`−3%` to `−8%` faster than BF16 at `−50%` VRAM; `MAGI-2` `7.23×` DiT / `8.31×` TurboVAED).
 - **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server, `dubu cluster gateway`, native GPU diffusion engines (`MAGI-2`, `FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`), ComfyUI media, and the `dubu` Rust crate.

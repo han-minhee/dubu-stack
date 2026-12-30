@@ -66,7 +66,8 @@ If a download stops, retry the same model to resume its partial file. Check free
 ```sh
 dubu                                            # interactive TUI (in a terminal)
 dubu doctor                                     # live server, workspace, and hardware readiness
-dubu init
+dubu doctor --fix npu                           # install SHA-256-verified minimal NPU runtimes
+dubu init --setup-npu                           # headless setup with optional NPU runtime install
 dubu models fit                                 # rank models by UMA/SSD fit and est. speed
 dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
 dubu pull dubu-stack/gemma-4-31b-it-DUBU --quant 20gb
@@ -129,6 +130,8 @@ The [single-file native index](../catalog/native-weights.json) tracks single-fil
 | `DUBU_HOME` | Config and model cache directory | `%LOCALAPPDATA%\dubu` / `~/.local/share/dubu` |
 | `DUBU_HUB__REPO` | Default Hugging Face catalog repo | `dubu-stack/catalog` |
 | `DUBU_HUB__REVISION` | Catalog branch or commit SHA | `main` |
+| `DUBU_NPU_RUNTIME_DIR` | Override managed NPU runtime lookup directory | unset |
+| `DUBU_NPU_MIRROR_URL` | Optional mirror base URL for `dubu doctor --fix npu` | unset |
 | `HF_TOKEN_FILE` | Path to a read-only Hub token | unset |
 | `HF_TOKEN` | Bearer token for private repos | unset |
 
