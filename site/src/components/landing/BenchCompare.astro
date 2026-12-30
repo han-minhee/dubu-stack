@@ -5,7 +5,7 @@ const servingStats = [
   { value: 1.92, decimals: 2, prefix: '', suffix: '×', label: 'C=4 decode vs llama-server' },
   { value: 62, decimals: 0, prefix: '+', suffix: '%', label: 'C=1 decode vs vLLM' },
   { value: 3.0, decimals: 1, prefix: '', suffix: '×', label: 'Less VRAM vs SGLang' },
-  { value: 3.07, decimals: 2, prefix: '', suffix: '×', label: 'TTFT vs llama-server' },
+  { value: 3.07, decimals: 2, prefix: '', suffix: '×', label: 'Faster TTFT vs llama-server' },
 ];
 
 const fleetStats = [
@@ -32,7 +32,7 @@ const servingGroups = [
     bars: [
       { label: 'C=4 shared', delta: '1.92×', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama-server', val: '10.1', pct: 52.1 }] },
       { label: 'C=8 TTFT (s)', delta: '1.85×', items: [{ name: 'dubu', val: '6.13', pct: 54.2, accent: true }, { name: 'llama-server', val: '11.32', pct: 100 }] },
-      { label: 'TTFT (s)', delta: '3.07×', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }] },
+      { label: 'C=4 TTFT (s)', delta: '3.07×', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }] },
       { label: 'RSS (GiB)', delta: '19× lower', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama-server', val: '12.33', pct: 100 }] },
     ],
   },
@@ -40,7 +40,7 @@ const servingGroups = [
 
 const sameGgufBars = [
   {
-    label: 'Gemma 4 Q8_0 pp512 (tok/s)',
+    label: 'Gemma 4 Q8_0 prefill (tok/s)',
     delta: '+33.1%',
     items: [
       { name: 'dubu', val: '265.4', pct: 100, accent: true },
@@ -48,7 +48,7 @@ const sameGgufBars = [
     ],
   },
   {
-    label: 'Gemma 4 Q4_K_M pp512 (tok/s)',
+    label: 'Gemma 4 Q4_K_M prefill (tok/s)',
     delta: '+31.5%',
     items: [
       { name: 'dubu', val: '279.4', pct: 100, accent: true },
@@ -58,11 +58,11 @@ const sameGgufBars = [
 ];
 
 const platformStackRows = [
-  { host: 'AMD Strix Halo', peer: 'llama.cpp', result: '1.33× pp512 · 1.92× C=4' },
+  { host: 'AMD Strix Halo', peer: 'llama.cpp', result: '1.33× prefill · 1.92× C=4' },
   { host: 'NVIDIA L4', peer: 'vLLM / SGLang', result: '+62% C=1 · 3.0× less VRAM' },
-  { host: 'Intel GPU', peer: 'llama.cpp', result: '+9.4% avg (+18.1% peak) 31B' },
-  { host: 'Apple Silicon', peer: 'llama.cpp', result: '1.00× decode (36.2 tok/s)' },
-  { host: 'Snapdragon X Series', peer: 'llama.cpp', result: '5.11 tok/s 31B (0 freezes)' },
+  { host: 'Intel GPU', peer: 'llama.cpp', result: '1.09–1.18× decode' },
+  { host: 'Apple Silicon', peer: 'llama.cpp', result: '1.00× decode parity' },
+  { host: 'Snapdragon X Series', peer: 'llama.cpp', result: 'Runs 31B cleanly (0 freezes)' },
 ];
 
 const mediaStackBars = [
@@ -85,11 +85,11 @@ const mediaStackBars = [
 ];
 
 const dubuRows = [
-  { name: 'Gemma 4 31B (28gb vs Q8_0)', col1: '1.19× decode', col2: '1.13× prefill', col3: '−20.8% RAM' },
-  { name: 'Gemma 4 31B (20gb vs Q4_K_M)', col1: '1.26× prefill', col2: '−19.3% PPL', col3: '−7.3% GPU' },
+  { name: 'Gemma 4 31B (28gb vs Q8_0)', col1: '+3.3 pt eval', col2: '1.19× decode', col3: '−20.8% RAM' },
+  { name: 'Gemma 4 31B (20gb vs Q4_K_M)', col1: '−19.3% PPL', col2: '1.26× prefill', col3: '−7.3% GPU' },
   { name: 'NemoChonk 95B (42gb vs MXFP4)', col1: '1.67× decode', col2: '1.12× prefill', col3: '−28.7% RAM' },
-  { name: 'Qwen4 35B A3B (20gb vs Q4_K)', col1: '58.2 B=1', col2: '67.4 B=64', col3: '−47.9% RAM' },
-  { name: 'Muse Glimmer 30B (20gb vs Q6_K_XL)', col1: '2.8839 PPL', col2: '10.85 tok/s', col3: '−26.8% RAM' },
+  { name: 'Muse Glimmer 30B (20gb vs Q6_K_XL)', col1: 'Beats 6-bit PPL', col2: 'Fits 24 GiB', col3: '−26.8% RAM' },
+  { name: 'Qwen4 35B A3B (20gb vs Q4_K)', col1: '−47.9% RAM', col2: 'SSD PLE offload', col3: 'B=64 serving' },
 ];
 ---
 
