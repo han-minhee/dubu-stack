@@ -82,12 +82,18 @@ impl Default for HubStackConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeConfig {
     pub backend: String,
     pub default_model: Option<String>,
     pub live_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_deps: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -96,6 +102,7 @@ impl Default for RuntimeConfig {
             backend: "auto".to_owned(),
             default_model: None,
             live_model: None,
+            auto_deps: true,
         }
     }
 }
@@ -752,6 +759,9 @@ impl DubuConfig {
         }
         if let Some(m) = &self.runtime.live_model {
             out.push_str(&format!("live_model = {m:?}\n"));
+        }
+        if !self.runtime.auto_deps {
+            out.push_str("auto_deps = false\n");
         }
 
         let eng_def = EngineStackConfig::default();

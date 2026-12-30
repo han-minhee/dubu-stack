@@ -248,6 +248,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
         ("runtime.backend", "auto"),
         ("runtime.default_model", "qwen3-0.6b"),
         ("runtime.live_model", "qwen4-35b-a3b"),
+        ("runtime.auto_deps", "false"),
         ("engine.ctx", "8192"),
         ("engine.max_batch", "64"),
         ("engine.kv_dtype", "q8"),
@@ -484,4 +485,25 @@ sync_every_n_layers = 8
     let mut bad = DubuConfig::default();
     bad.engine.recipe = "unknown-recipe-name".to_owned();
     assert!(bad.validate().is_err());
+}
+
+#[test]
+fn runtime_auto_deps_defaults_true_and_respects_toml_and_env() {
+    let mut cfg = DubuConfig::default();
+    assert!(cfg.runtime.auto_deps);
+    assert!(!cfg.to_commented_toml().contains("auto_deps = false"));
+
+    let patch: PartialDubuConfig = toml::from_str("[runtime]\nauto_deps = false\n").unwrap();
+    cfg.merge_partial(patch, None);
+    assert!(!cfg.runtime.auto_deps);
+    assert!(cfg.to_commented_toml().contains("auto_deps = false"));
+
+    let mut env_cfg = DubuConfig::default();
+    env_cfg
+        .apply_env_with(
+            |key| (key == "DUBU_RUNTIME__AUTO_DEPS").then(|| "false".to_owned()),
+            None,
+        )
+        .unwrap();
+    assert!(!env_cfg.runtime.auto_deps);
 }

@@ -12,6 +12,8 @@ APPLIANCE=0
 NO_PULL=0
 NO_INIT=0
 INSTALL_RUST=0
+INSTALL_DEPS=0
+NO_AUTO_DEPS=0
 SOURCE=0
 VERSION=v0.1.0
 CHECK_DEPS=0
@@ -36,6 +38,8 @@ Options:
   --no-pull             Skip downloading the starter model during init
   --no-init             Install binary only; skip running `dubu init`
   --install-rust        Install rustup automatically if cargo is missing
+  --install-deps        Install missing source-build prerequisites automatically
+  --no-auto-deps        Skip automatic runtime dependency setup after install
   -h, --help            Show this help message
 EOF
 }
@@ -87,6 +91,14 @@ while (($# > 0)); do
             ;;
         --install-rust)
             INSTALL_RUST=1
+            shift
+            ;;
+        --install-deps)
+            INSTALL_DEPS=1
+            shift
+            ;;
+        --no-auto-deps)
+            NO_AUTO_DEPS=1
             shift
             ;;
         -h|--help)
@@ -199,7 +211,7 @@ check_npu_deps() {
                         dep_ok "AMD XDNA NPU ($dev_path + libxrt_coreutil.so)"
                     else
                         dep_warn "AMD XDNA NPU ($dev_path accessible; libxrt_coreutil.so missing, using ioctl fallback)" \
-                            "Install AMD XRT or set XILINX_XRT for full XRT support"
+                            "Run 'dubu doctor --fix deps' or install AMD XRT / set XILINX_XRT"
                     fi
                     ;;
             esac
@@ -218,7 +230,7 @@ check_npu_deps() {
                         dep_ok "Intel NPU ($dev_path + Level Zero / OpenVINO)"
                     else
                         dep_warn "Intel NPU ($dev_path accessible; Level Zero / OpenVINO runtime not found)" \
-                            "Install Intel NPU Level Zero driver (libze_intel_vpu / libze_loader) or OpenVINO"
+                            "Run 'dubu doctor --fix deps' to install minimal OpenVINO runtime"
                     fi
                     ;;
             esac
@@ -425,7 +437,40 @@ install_release() (
     mv -f "$tmp/dubu" "$INSTALL_DIR/dubu"
 )
 
-if ((SOURCE || INSTALL_RUST)) || [[ -n "$FROM_SOURCE" ]]; then
+install_build_deps() {
+    local os="$1"
+    local sudo_cmd=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+        if command -v sudo >/dev/null 2>&1; then
+            sudo_cmd="sudo"
+        else
+            echo "Cannot install system packages without root or sudo." >&2
+            return 1
+        fi
+    fi
+    if [[ "$os" == "Darwin" ]]; then
+        if ! xcode-select -p >/dev/null 2>&1; then
+            xcode-select --install || true
+        fi
+        return 0
+    fi
+    if command -v apt-get >/dev/null 2>&1; then
+        $sudo_cmd apt-get update -qq && $sudo_cmd apt-get install -y -qq git curl build-essential libvulkan1
+    elif command -v dnf >/dev/null 2>&1; then
+        $sudo_cmd dnf install -y -q git curl gcc gcc-c++ make vulkan-loader
+    elif command -v pacman >/dev/null 2>&1; then
+        $sudo_cmd pacman -Sy --noconfirm --needed git curl base-devel vulkan-icd-loader
+    else
+        echo "No supported package manager found for --install-deps." >&2
+        return 1
+    fi
+}
+
+if ((SOURCE || INSTALL_RUST || INSTALL_DEPS)) || [[ -n "$FROM_SOURCE" ]]; then
+    if ((INSTALL_DEPS)); then
+        INSTALL_RUST=1
+        install_build_deps "$(uname -s)"
+    fi
     check_deps "$INSTALL_RUST"
     if ((MISSING_REQUIRED > 0)); then
         echo ""
@@ -476,6 +521,9 @@ case ":$PATH:" in
 esac
 
 if ((NO_INIT)) || { ((!APPLIANCE && !NO_PULL)) && [[ -z "$MODEL$HF_REPO" ]]; }; then
+    if ((!NO_INIT && !NO_AUTO_DEPS)); then
+        "$INSTALL_DIR/dubu" doctor --fix deps >/dev/null 2>&1 || true
+    fi
     echo "Installed dubu to $INSTALL_DIR/dubu"
     exit 0
 fi
@@ -490,6 +538,9 @@ else
     fi
     if ((!NO_PULL)); then
         INIT_ARGS+=(--pull)
+    fi
+    if ((NO_AUTO_DEPS)); then
+        INIT_ARGS+=(--no-auto-deps)
     fi
 fi
 SET_ARGS=()

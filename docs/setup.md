@@ -34,7 +34,7 @@ Invoke-WebRequest https://raw.githubusercontent.com/han-minhee/dubu-stack/main/s
 dubu
 ```
 
-Choose a specific binary with `bash install.sh --backend cuda --version v0.1.0` or `.\install.ps1 -Backend cuda -Version v0.1.0`. Check build prerequisites with `--check-deps` or `-CheckDeps`. Use `--source` or `-Source` for Git and `--from-source .` or `-FromSource .` for a local checkout. The installer leaves first launch to you unless you pass initialization options.
+Choose a specific binary with `bash install.sh --backend cuda --version v0.1.0` or `.\install.ps1 -Backend cuda -Version v0.1.0`. Check build prerequisites with `--check-deps` or `-CheckDeps`. Pass `--install-deps` / `-InstallDeps` when building from source to install missing build tools (`--no-auto-deps` / `-NoAutoDeps` skips post-install runtime dependency setup). Use `--source` or `-Source` for Git and `--from-source .` or `-FromSource .` for a local checkout. The installer leaves first launch to you unless you pass initialization options.
 
 Manual build by backend:
 
@@ -66,6 +66,7 @@ If a download stops, retry the same model to resume its partial file. Check free
 ```sh
 dubu                                            # interactive TUI (in a terminal)
 dubu doctor                                     # live server, workspace, and hardware readiness
+dubu doctor --fix deps                          # raise soft limits & install verified runtime deps
 dubu doctor --fix npu                           # install SHA-256-verified minimal NPU runtimes
 dubu init --setup-npu                           # headless setup with optional NPU runtime install
 dubu models fit                                 # rank models by UMA/SSD fit and est. speed
@@ -130,6 +131,7 @@ The [single-file native index](../catalog/native-weights.json) tracks single-fil
 | `DUBU_HOME` | Config and model cache directory | `%LOCALAPPDATA%\dubu` / `~/.local/share/dubu` |
 | `DUBU_HUB__REPO` | Default Hugging Face catalog repo | `dubu-stack/catalog` |
 | `DUBU_HUB__REVISION` | Catalog branch or commit SHA | `main` |
+| `DUBU_RUNTIME__AUTO_DEPS` | Auto-raise soft limits & install verified runtimes (`DUBU_OFFLINE=1` disables) | `true` |
 | `DUBU_NPU_RUNTIME_DIR` | Override managed NPU runtime lookup directory | unset |
 | `DUBU_NPU_MIRROR_URL` | Optional mirror base URL for `dubu doctor --fix npu` | unset |
 | `HF_TOKEN_FILE` | Path to a read-only Hub token | unset |

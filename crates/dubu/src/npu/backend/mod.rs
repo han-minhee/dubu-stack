@@ -316,6 +316,7 @@ impl NpuSession {
                 None,
             )
         } else {
+            let _ = crate::npu::deps::ensure_stack_runtime_deps_auto(config.preferred_vendor);
             let registry = ProviderRegistry::with_builtin_providers();
             registry.select(config.preferred_vendor)
         };

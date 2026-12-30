@@ -13,7 +13,9 @@ param(
     [switch]$NoPull,
     [switch]$NoInit,
     [switch]$AddToPath,
-    [switch]$CheckDeps
+    [switch]$CheckDeps,
+    [switch]$InstallDeps,
+    [switch]$NoAutoDeps
 )
 
 $ErrorActionPreference = "Stop"
@@ -131,7 +133,7 @@ function Test-WindowsNpuDeps {
         $reported++
     } elseif ($qnnSeen -or $env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
         Write-DepWarn "Qualcomm Hexagon QnnHtp.dll not found" `
-            "Install Qualcomm NPU driver via Windows Update or set QNN_SDK_ROOT (QnnHtp.dll)"
+            "Run 'dubu doctor --fix deps' or set QNN_SDK_ROOT (QnnHtp.dll)"
         $reported++
     }
 
@@ -140,7 +142,7 @@ function Test-WindowsNpuDeps {
         $reported++
     } elseif ($intelSeen) {
         Write-DepWarn "Intel NPU driver folder found, but ze_intel_vpu.dll / openvino_c.dll missing" `
-            "Install Intel NPU Driver or set OPENVINO_DIR"
+            "Run 'dubu doctor --fix deps' to install minimal OpenVINO runtime"
         $reported++
     }
 
@@ -282,9 +284,27 @@ function Install-Release {
     }
 }
 
-$TargetExe = Join-Path $InstallDir "dubu.exe"
-if ($Source -or $FromSource -or $CheckDeps -or $PSBoundParameters.ContainsKey('SrcDir')) {
+function Install-WindowsBuildDeps {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Write-Warning "winget not found; install Rust, Git, and MSVC Build Tools manually."
+        return
+    }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        winget install --id Rustlang.Rustup -e --accept-package-agreements --accept-source-agreements
+    }
+    if (-not $FromSource -and -not (Get-Command git -ErrorAction SilentlyContinue)) {
+        winget install --id Git.Git -e --accept-package-agreements --accept-source-agreements
+    }
+    if (-not (Test-MsvcLinker)) {
+        winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements --accept-source-agreements --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+    }
+}
 
+$TargetExe = Join-Path $InstallDir "dubu.exe"
+if ($Source -or $FromSource -or $CheckDeps -or $InstallDeps -or $PSBoundParameters.ContainsKey('SrcDir')) {
+    if ($InstallDeps) {
+        Install-WindowsBuildDeps
+    }
     Invoke-DepCheck
 
     if ($CheckDeps) {
@@ -355,6 +375,9 @@ if ($AddToPath) {
 }
 
 if ($NoInit -or (-not ($Model -or $HfRepo -or $NoPull))) {
+    if (-not $NoInit -and -not $NoAutoDeps) {
+        try { & $TargetExe doctor --fix deps *> $null } catch { }
+    }
     Write-Host "Installed dubu to $TargetExe"
     exit 0
 }
@@ -369,6 +392,9 @@ if ($Model) {
 }
 if (-not $NoPull) {
     $InitArgs += "--pull"
+}
+if ($NoAutoDeps) {
+    $InitArgs += "--no-auto-deps"
 }
 
 "" | & $TargetExe @InitArgs

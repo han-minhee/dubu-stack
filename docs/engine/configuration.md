@@ -44,6 +44,9 @@ NPU defaults (`NpuOffloadConfig::for_hardware`) also scale by vendor and capacit
 
 ## Sections & Environment Variables
 
+### `[runtime]`
+- `DUBU_RUNTIME__AUTO_DEPS` -> `runtime.auto_deps` (`true` by default; auto-raises Linux soft `RLIMIT_MEMLOCK` and installs pinned, SHA-256-verified runtimes only for detected hardware; disable with `false`, `DUBU_OFFLINE=1`, `DUBU_AUTO_DEPS=0`, or `dubu init --no-auto-deps`)
+
 ### `[engine]` & CLI Inference/Quantization Flags
 - `DUBU_ENGINE__CTX` -> `engine.ctx` (`>= 64`)
 - `DUBU_ENGINE__MAX_BATCH` -> `engine.max_batch` (`>= 1`)

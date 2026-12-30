@@ -2,7 +2,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::NpuVendor;
 use crate::npu::error::{NpuError, Result};
@@ -11,6 +13,115 @@ use sha2::{Digest, Sha256};
 
 /// Minimum recommended `RLIMIT_MEMLOCK` bytes for AMD XDNA 2 XRT 64 MiB ring `mmap`.
 pub const XDNA_MIN_MEMLOCK_BYTES: u64 = 64 * 1024 * 1024;
+/// Failure cooldown before retrying an automatic runtime download (`24h`).
+pub const AUTO_DEP_FAILURE_COOLDOWN_SECS: u64 = 24 * 60 * 60;
+const AUTO_DEPS_STATE_FILE: &str = ".auto-deps-state.json";
+
+static AUTO_DEPS_ENABLED: AtomicBool = AtomicBool::new(true);
+static AUTO_DEPS_RAN_ONCE: Mutex<bool> = Mutex::new(false);
+
+/// Set the process-wide toggle synced from `runtime.auto_deps`.
+pub fn set_auto_deps_enabled(enabled: bool) {
+    AUTO_DEPS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(not(test))]
+fn env_is_truthy(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Pure env/toggle gate deciding whether automatic runtime downloads may run.
+pub fn auto_deps_allowed() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        if !AUTO_DEPS_ENABLED.load(Ordering::Relaxed) {
+            return false;
+        }
+        if env_is_truthy("DUBU_OFFLINE") == Some(true) {
+            return false;
+        }
+        if env_is_truthy("DUBU_AUTO_DEPS") == Some(false) {
+            return false;
+        }
+        if env_is_truthy("DUBU_RUNTIME__AUTO_DEPS") == Some(false) {
+            return false;
+        }
+        if env_is_truthy("CI") == Some(true) && env_is_truthy("DUBU_AUTO_DEPS") != Some(true) {
+            return false;
+        }
+        true
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum MemlockAdjustResult {
+    AlreadySufficient { bytes: u64 },
+    Raised { from_bytes: u64, to_bytes: u64 },
+    HardLimitTooLow { soft_bytes: u64, hard_bytes: u64 },
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDepAttempt {
+    pub artifact: String,
+    pub vendor: String,
+    pub sha256: String,
+    pub status: String,
+    pub attempted_at_unix: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDepsState {
+    #[serde(default)]
+    pub attempts: Vec<AutoDepAttempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoDepsOutcome {
+    pub enabled: bool,
+    pub memlock: MemlockAdjustResult,
+    pub installed: Vec<NpuFixAction>,
+    pub skipped_cooldown: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDependencyReport {
+    pub os: String,
+    pub arch: String,
+    pub auto_deps_enabled: bool,
+    pub managed_runtime_root: PathBuf,
+    pub gpu_checks: Vec<DepCheck>,
+    pub host_checks: Vec<DepCheck>,
+    pub npu: DependencyReport,
+    pub media_checks: Vec<DepCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_state: Option<AutoDepsState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackFixReport {
+    pub memlock: MemlockAdjustResult,
+    pub npu_fixes: Vec<NpuFixReport>,
+    pub after: StackDependencyReport,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -367,6 +478,7 @@ fn download_verified_archive(url: &str, expected_sha256: &str, dest_part: &Path)
             .map_err(|e| NpuError::RuntimeLoad(format!("create dir {}: {e}", parent.display())))?;
     }
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| NpuError::RuntimeLoad(format!("build HTTP client: {e}")))?;
@@ -862,6 +974,620 @@ fn try_windows_pnputil_hint() -> Option<String> {
     } else {
         None
     }
+}
+
+/// Raise the soft `RLIMIT_MEMLOCK` to the process hard limit when below 64 MiB (Linux only, no sudo).
+pub fn ensure_memlock_limit() -> MemlockAdjustResult {
+    #[cfg(target_os = "linux")]
+    {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid writable `rlimit` pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut rl) } != 0 {
+            return MemlockAdjustResult::Unsupported;
+        }
+        let to_bytes = |v: libc::rlim_t| {
+            if v == libc::RLIM_INFINITY {
+                u64::MAX
+            } else {
+                v as u64
+            }
+        };
+        let cur = to_bytes(rl.rlim_cur);
+        let max = to_bytes(rl.rlim_max);
+        if cur >= XDNA_MIN_MEMLOCK_BYTES {
+            return MemlockAdjustResult::AlreadySufficient { bytes: cur };
+        }
+        if max > cur {
+            let new_rl = libc::rlimit {
+                rlim_cur: rl.rlim_max,
+                rlim_max: rl.rlim_max,
+            };
+            // SAFETY: valid `rlimit` pointer raising soft limit up to existing hard limit.
+            if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const new_rl) } == 0 {
+                return MemlockAdjustResult::Raised {
+                    from_bytes: cur,
+                    to_bytes: max,
+                };
+            }
+        }
+        MemlockAdjustResult::HardLimitTooLow {
+            soft_bytes: cur,
+            hard_bytes: max,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        MemlockAdjustResult::Unsupported
+    }
+}
+
+/// Load persisted automatic dependency attempt state from `<managed_root>/.auto-deps-state.json`.
+pub fn load_auto_deps_state(root: &Path) -> Option<AutoDepsState> {
+    let path = root.join(AUTO_DEPS_STATE_FILE);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Save persisted automatic dependency attempt state atomically.
+pub fn save_auto_deps_state(root: &Path, state: &AutoDepsState) -> Result<()> {
+    fs::create_dir_all(root).map_err(|e| {
+        NpuError::RuntimeLoad(format!("create runtime root {}: {e}", root.display()))
+    })?;
+    let path = root.join(AUTO_DEPS_STATE_FILE);
+    let tmp = root.join(format!("{AUTO_DEPS_STATE_FILE}.tmp"));
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| NpuError::RuntimeLoad(format!("serialize auto-deps state: {e}")))?;
+    fs::write(&tmp, json)
+        .map_err(|e| NpuError::RuntimeLoad(format!("write {}: {e}", tmp.display())))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        NpuError::RuntimeLoad(format!(
+            "rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Return true if `artifact` recorded a failed attempt within the 24h cooldown window.
+pub fn is_in_failure_cooldown(state: &AutoDepsState, artifact: &str, now_unix: u64) -> bool {
+    state.attempts.iter().any(|a| {
+        a.artifact == artifact
+            && a.status == "failed"
+            && now_unix.saturating_sub(a.attempted_at_unix) < AUTO_DEP_FAILURE_COOLDOWN_SECS
+    })
+}
+
+/// Clear all failed cooldown entries while retaining successful installs.
+pub fn clear_failure_cooldown(root: &Path) {
+    let Some(mut state) = load_auto_deps_state(root) else {
+        return;
+    };
+    let before = state.attempts.len();
+    state.attempts.retain(|a| a.status != "failed");
+    if state.attempts.len() != before {
+        let _ = save_auto_deps_state(root, &state);
+    }
+}
+
+fn record_auto_dep_attempt(state: &mut AutoDepsState, attempt: AutoDepAttempt) {
+    state.attempts.retain(|a| a.artifact != attempt.artifact);
+    state.attempts.push(attempt);
+}
+
+/// Pure helper detecting NPU vendors whose hardware is present on this host yet lacks a raw-GEMM
+/// runtime and has no managed marker file installed yet.
+pub fn detect_missing_npu_vendors_from(
+    os: &str,
+    arch: &str,
+    probed: &[crate::core::NpuCapability],
+    report: &DependencyReport,
+    managed_root: &Path,
+) -> Vec<NpuVendor> {
+    let mut missing = Vec::new();
+    for art in pinned_npu_artifacts() {
+        if art.os != os || art.arch != arch {
+            continue;
+        }
+        let vendor = art.vendor;
+        if missing.contains(&vendor) {
+            continue;
+        }
+        let has_raw_gemm = probed
+            .iter()
+            .any(|c| c.vendor == vendor && c.available && c.supports_raw_gemm);
+        if has_raw_gemm {
+            continue;
+        }
+        let slug = vendor_slug(vendor);
+        let hardware_present = probed.iter().any(|c| c.vendor == vendor && c.available)
+            || report.checks.iter().any(|c| {
+                c.vendor == slug && matches!(c.status, DepStatus::Missing | DepStatus::Warn)
+            });
+        if !hardware_present {
+            continue;
+        }
+        let marker = managed_root.join(slug).join(art.marker_file);
+        if marker.is_file() {
+            continue;
+        }
+        missing.push(vendor);
+    }
+    missing
+}
+
+/// Detect hardware-present NPU vendors missing pinned managed runtimes on the current host.
+pub fn detect_missing_npu_vendors() -> Vec<NpuVendor> {
+    let probed = crate::npu::probe_all_npus();
+    let report = check_npu_dependencies();
+    detect_missing_npu_vendors_from(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &probed,
+        &report,
+        &managed_npu_runtime_root(),
+    )
+}
+
+/// Automatically raise host soft limits and provision missing pinned runtimes for detected NPUs.
+/// Runs the download check at most once per process; never panics or returns an error.
+pub fn ensure_stack_runtime_deps_auto(preferred_vendor: Option<NpuVendor>) -> AutoDepsOutcome {
+    let memlock = ensure_memlock_limit();
+    if let MemlockAdjustResult::Raised {
+        from_bytes,
+        to_bytes,
+    } = memlock
+    {
+        tracing::info!(
+            from_mib = from_bytes / (1024 * 1024),
+            to_mib = if to_bytes == u64::MAX {
+                u64::MAX
+            } else {
+                to_bytes / (1024 * 1024)
+            },
+            "raised soft RLIMIT_MEMLOCK for NPU/DMA-buf access"
+        );
+    }
+    if !auto_deps_allowed() {
+        return AutoDepsOutcome {
+            enabled: false,
+            memlock,
+            installed: Vec::new(),
+            skipped_cooldown: Vec::new(),
+            warnings: Vec::new(),
+        };
+    }
+
+    {
+        let mut ran = AUTO_DEPS_RAN_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+        if *ran {
+            return AutoDepsOutcome {
+                enabled: true,
+                memlock,
+                installed: Vec::new(),
+                skipped_cooldown: Vec::new(),
+                warnings: Vec::new(),
+            };
+        }
+        *ran = true;
+    }
+
+    let root = managed_npu_runtime_root();
+    let mut state = load_auto_deps_state(&root).unwrap_or_default();
+    let now = now_unix_secs();
+    let mut installed = Vec::new();
+    let mut skipped_cooldown = Vec::new();
+    let mut warnings = Vec::new();
+
+    let missing: Vec<NpuVendor> = detect_missing_npu_vendors()
+        .into_iter()
+        .filter(|v| preferred_vendor.is_none_or(|p| p == *v))
+        .collect();
+    if missing.is_empty() {
+        return AutoDepsOutcome {
+            enabled: true,
+            memlock,
+            installed,
+            skipped_cooldown,
+            warnings,
+        };
+    }
+
+    let cur_os = std::env::consts::OS;
+    let cur_arch = std::env::consts::ARCH;
+    let mut state_dirty = false;
+    for vendor in missing {
+        let art = pinned_npu_artifacts()
+            .iter()
+            .find(|a| a.vendor == vendor && a.os == cur_os && a.arch == cur_arch);
+        if let Some(art) = art
+            && is_in_failure_cooldown(&state, art.name, now)
+        {
+            skipped_cooldown.push(art.name.to_owned());
+            continue;
+        }
+        tracing::info!(
+            vendor = vendor_slug(vendor),
+            "installing missing pinned NPU runtime automatically"
+        );
+        match apply_npu_fixes(&NpuFixOptions {
+            vendor: Some(vendor),
+            force: false,
+            dry_run: false,
+            mirror_base_url: None,
+        }) {
+            Ok(rep) => {
+                warnings.extend(rep.warnings);
+                for act in rep.actions {
+                    let sha = pinned_npu_artifacts()
+                        .iter()
+                        .find(|a| a.name == act.artifact)
+                        .map_or("", |a| a.sha256)
+                        .to_owned();
+                    record_auto_dep_attempt(
+                        &mut state,
+                        AutoDepAttempt {
+                            artifact: act.artifact.clone(),
+                            vendor: act.vendor.clone(),
+                            sha256: sha,
+                            status: act.status.clone(),
+                            attempted_at_unix: now,
+                            detail: act.detail.clone(),
+                        },
+                    );
+                    state_dirty = true;
+                    if act.status == "installed" {
+                        installed.push(act);
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", vendor_slug(vendor));
+                warnings.push(msg.clone());
+                if let Some(art) = art {
+                    record_auto_dep_attempt(
+                        &mut state,
+                        AutoDepAttempt {
+                            artifact: art.name.to_owned(),
+                            vendor: vendor_slug(vendor).to_owned(),
+                            sha256: art.sha256.to_owned(),
+                            status: "failed".to_owned(),
+                            attempted_at_unix: now,
+                            detail: err.to_string(),
+                        },
+                    );
+                    state_dirty = true;
+                }
+            }
+        }
+    }
+    if state_dirty {
+        let _ = save_auto_deps_state(&root, &state);
+    }
+    AutoDepsOutcome {
+        enabled: true,
+        memlock,
+        installed,
+        skipped_cooldown,
+        warnings,
+    }
+}
+
+fn command_exists(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if dir.join(format!("{name}.exe")).is_file() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn collect_gpu_checks() -> Vec<DepCheck> {
+    let mut checks = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/dev/kfd").exists() {
+            let rw = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kfd")
+                .is_ok();
+            checks.push(DepCheck {
+                vendor: "amd".to_owned(),
+                name: "/dev/kfd".to_owned(),
+                status: if rw { DepStatus::Ok } else { DepStatus::Warn },
+                detail: if rw {
+                    "accessible".to_owned()
+                } else {
+                    "exists but not read/write accessible".to_owned()
+                },
+                hint: if rw {
+                    None
+                } else {
+                    Some("sudo usermod -aG render,video \"$USER\"".to_owned())
+                },
+            });
+        }
+        let mut render_ok = false;
+        let mut render_seen = false;
+        if let Ok(entries) = fs::read_dir("/dev/dri") {
+            for e in entries.filter_map(|e| e.ok()) {
+                let name = e.file_name();
+                if name.to_string_lossy().starts_with("renderD") {
+                    render_seen = true;
+                    if fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(e.path())
+                        .is_ok()
+                    {
+                        render_ok = true;
+                    }
+                }
+            }
+        }
+        if render_seen {
+            checks.push(DepCheck {
+                vendor: "linux".to_owned(),
+                name: "/dev/dri/renderD*".to_owned(),
+                status: if render_ok {
+                    DepStatus::Ok
+                } else {
+                    DepStatus::Warn
+                },
+                detail: if render_ok {
+                    "accessible".to_owned()
+                } else {
+                    "exists but not read/write accessible".to_owned()
+                },
+                hint: if render_ok {
+                    None
+                } else {
+                    Some("sudo usermod -aG render,video \"$USER\"".to_owned())
+                },
+            });
+        }
+        for (label, candidates) in [
+            (
+                "Vulkan loader",
+                &[
+                    "libvulkan.so.1",
+                    "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+                    "/usr/lib64/libvulkan.so.1",
+                ][..],
+            ),
+            (
+                "ROCm HIP runtime",
+                &[
+                    "libamdhip64.so.6",
+                    "libamdhip64.so",
+                    "/opt/rocm/lib/libamdhip64.so",
+                ][..],
+            ),
+            ("CUDA runtime", &["libcudart.so.12", "libcudart.so"][..]),
+        ] {
+            if let Some(lib) = linux_dlopen_any(candidates) {
+                checks.push(DepCheck {
+                    vendor: "linux".to_owned(),
+                    name: label.to_owned(),
+                    status: DepStatus::Ok,
+                    detail: format!("loaded {lib}"),
+                    hint: None,
+                });
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let metal = Path::new("/System/Library/Frameworks/Metal.framework/Metal").exists();
+        checks.push(DepCheck {
+            vendor: "apple".to_owned(),
+            name: "Metal.framework".to_owned(),
+            status: if metal {
+                DepStatus::Ok
+            } else {
+                DepStatus::Warn
+            },
+            detail: if metal {
+                "available".to_owned()
+            } else {
+                "not found".to_owned()
+            },
+            hint: None,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let dx12 = Path::new(r"C:\Windows\System32\d3d12.dll").is_file();
+        let vk = Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file();
+        checks.push(DepCheck {
+            vendor: "windows".to_owned(),
+            name: "Direct3D 12".to_owned(),
+            status: if dx12 { DepStatus::Ok } else { DepStatus::Warn },
+            detail: if dx12 {
+                "d3d12.dll available".to_owned()
+            } else {
+                "d3d12.dll missing".to_owned()
+            },
+            hint: None,
+        });
+        checks.push(DepCheck {
+            vendor: "windows".to_owned(),
+            name: "Vulkan loader".to_owned(),
+            status: if vk { DepStatus::Ok } else { DepStatus::Warn },
+            detail: if vk {
+                "vulkan-1.dll available".to_owned()
+            } else {
+                "vulkan-1.dll missing".to_owned()
+            },
+            hint: None,
+        });
+    }
+    checks
+}
+
+fn collect_host_checks() -> Vec<DepCheck> {
+    let mut checks = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid writable `rlimit` pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut rl) } == 0 {
+            let soft = if rl.rlim_cur == libc::RLIM_INFINITY {
+                u64::MAX
+            } else {
+                rl.rlim_cur as u64
+            };
+            let hard = if rl.rlim_max == libc::RLIM_INFINITY {
+                u64::MAX
+            } else {
+                rl.rlim_max as u64
+            };
+            let fmt_lim = |v: u64| {
+                if v == u64::MAX {
+                    "unlimited".to_owned()
+                } else {
+                    format!("{} MiB", v / (1024 * 1024))
+                }
+            };
+            let ok = soft >= XDNA_MIN_MEMLOCK_BYTES;
+            checks.push(DepCheck {
+                vendor: "linux".to_owned(),
+                name: "RLIMIT_MEMLOCK".to_owned(),
+                status: if ok { DepStatus::Ok } else { DepStatus::Warn },
+                detail: format!("soft={}, hard={}", fmt_lim(soft), fmt_lim(hard)),
+                hint: if ok {
+                    None
+                } else {
+                    Some(
+                        "Run 'dubu doctor --fix deps' or set '* - memlock unlimited' in /etc/security/limits.d/99-dubu-xdna.conf"
+                            .to_owned(),
+                    )
+                },
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        checks.push(DepCheck {
+            vendor: std::env::consts::OS.to_owned(),
+            name: "Host limits".to_owned(),
+            status: DepStatus::Ok,
+            detail: "managed by OS".to_owned(),
+            hint: None,
+        });
+    }
+    checks
+}
+
+/// Produce a unified dependency report across GPU, host limits, NPU runtimes, and optional media tools.
+pub fn check_stack_dependencies(media_enabled: bool) -> StackDependencyReport {
+    let root = managed_npu_runtime_root();
+    let media_checks = if media_enabled {
+        let has_ffmpeg = command_exists("ffmpeg");
+        vec![DepCheck {
+            vendor: "media".to_owned(),
+            name: "ffmpeg".to_owned(),
+            status: if has_ffmpeg {
+                DepStatus::Ok
+            } else {
+                DepStatus::Warn
+            },
+            detail: if has_ffmpeg {
+                "found on PATH".to_owned()
+            } else {
+                "not found on PATH (optional for audio/video transcoding)".to_owned()
+            },
+            hint: if has_ffmpeg {
+                None
+            } else {
+                Some("Install ffmpeg with your OS package manager".to_owned())
+            },
+        }]
+    } else {
+        Vec::new()
+    };
+    StackDependencyReport {
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        auto_deps_enabled: auto_deps_allowed(),
+        managed_state: load_auto_deps_state(&root),
+        managed_runtime_root: root,
+        gpu_checks: collect_gpu_checks(),
+        host_checks: collect_host_checks(),
+        npu: check_npu_dependencies(),
+        media_checks,
+    }
+}
+
+/// Apply host soft-limit adjustments and install verified runtimes for detected missing NPU vendors
+/// (or all platform-matching pinned NPU artifacts when `force_all_platform_npus` is true).
+pub fn apply_stack_dep_fixes(force_all_platform_npus: bool) -> Result<StackFixReport> {
+    let memlock = ensure_memlock_limit();
+    let root = managed_npu_runtime_root();
+    clear_failure_cooldown(&root);
+    let mut state = load_auto_deps_state(&root).unwrap_or_default();
+    let now = now_unix_secs();
+    let mut npu_fixes = Vec::new();
+    let mut state_dirty = false;
+
+    let targets: Vec<Option<NpuVendor>> = if force_all_platform_npus {
+        vec![None]
+    } else {
+        detect_missing_npu_vendors().into_iter().map(Some).collect()
+    };
+    for vendor in targets {
+        let rep = apply_npu_fixes(&NpuFixOptions {
+            vendor,
+            force: false,
+            dry_run: false,
+            mirror_base_url: None,
+        })?;
+        for act in &rep.actions {
+            let sha = pinned_npu_artifacts()
+                .iter()
+                .find(|a| a.name == act.artifact)
+                .map_or("", |a| a.sha256)
+                .to_owned();
+            record_auto_dep_attempt(
+                &mut state,
+                AutoDepAttempt {
+                    artifact: act.artifact.clone(),
+                    vendor: act.vendor.clone(),
+                    sha256: sha,
+                    status: act.status.clone(),
+                    attempted_at_unix: now,
+                    detail: act.detail.clone(),
+                },
+            );
+            state_dirty = true;
+        }
+        npu_fixes.push(rep);
+    }
+    if state_dirty {
+        let _ = save_auto_deps_state(&root, &state);
+    }
+    Ok(StackFixReport {
+        memlock,
+        npu_fixes,
+        after: check_stack_dependencies(false),
+    })
 }
 
 /// Current soft `RLIMIT_MEMLOCK` in bytes on Linux (`u64::MAX` when unlimited).
@@ -1416,5 +2142,78 @@ mod tests {
             b"fake-xclbin"
         );
         assert!(extract_subset(&tgz, "tar.gz", &dst, &["nonexistent.bin"], true).is_err());
+    }
+
+    #[test]
+    fn detect_missing_npu_vendors_only_targets_present_hardware_without_marker() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let report_amd = DependencyReport {
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            ready: false,
+            detected_npus: 0,
+            checks: vec![DepCheck {
+                vendor: "amd".to_owned(),
+                name: "AMD XDNA 2".to_owned(),
+                status: DepStatus::Warn,
+                detail: "xclbin missing".to_owned(),
+                hint: None,
+            }],
+        };
+        let missing =
+            detect_missing_npu_vendors_from("linux", "x86_64", &[], &report_amd, tmp.path());
+        assert_eq!(missing, vec![NpuVendor::AmdXdna]);
+
+        // Once the marker file exists, the vendor is no longer reported as missing.
+        let amd_dir = tmp.path().join("amd");
+        fs::create_dir_all(&amd_dir).expect("mkdir amd");
+        fs::write(amd_dir.join("audio_gemm.xclbin"), b"ok").expect("write marker");
+        assert!(
+            detect_missing_npu_vendors_from("linux", "x86_64", &[], &report_amd, tmp.path())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn auto_deps_state_persists_and_honors_failure_cooldown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut state = AutoDepsState::default();
+        record_auto_dep_attempt(
+            &mut state,
+            AutoDepAttempt {
+                artifact: "openvino-2026.5.1-win-x64".to_owned(),
+                vendor: "intel".to_owned(),
+                sha256: "deadbeef".to_owned(),
+                status: "failed".to_owned(),
+                attempted_at_unix: 1000,
+                detail: "offline".to_owned(),
+            },
+        );
+        save_auto_deps_state(tmp.path(), &state).expect("save state");
+        let loaded = load_auto_deps_state(tmp.path()).expect("load state");
+        assert!(is_in_failure_cooldown(
+            &loaded,
+            "openvino-2026.5.1-win-x64",
+            1000 + 60
+        ));
+        assert!(!is_in_failure_cooldown(
+            &loaded,
+            "openvino-2026.5.1-win-x64",
+            1000 + AUTO_DEP_FAILURE_COOLDOWN_SECS + 1
+        ));
+        clear_failure_cooldown(tmp.path());
+        let cleared = load_auto_deps_state(tmp.path()).expect("load cleared");
+        assert!(cleared.attempts.is_empty());
+    }
+
+    #[test]
+    fn auto_deps_allowed_is_false_under_unit_tests_and_memlock_runs() {
+        assert!(!auto_deps_allowed());
+        let _ = ensure_memlock_limit();
+        let report = check_stack_dependencies(true);
+        let json = serde_json::to_string(&report).expect("serialize StackDependencyReport");
+        let parsed: StackDependencyReport = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, report);
+        assert_eq!(parsed.media_checks.len(), 1);
     }
 }

@@ -127,6 +127,31 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
     if let Some(patch) = saved {
         cfg.merge_partial(patch, None);
     }
+    dubu::tooling::npu::set_auto_deps_enabled(cfg.runtime.auto_deps);
+    if cfg.runtime.auto_deps {
+        let auto = dubu::tooling::npu::ensure_stack_runtime_deps_auto(cfg.npu.preferred_vendor);
+        if let dubu::tooling::npu::MemlockAdjustResult::Raised {
+            from_bytes,
+            to_bytes,
+        } = auto.memlock
+        {
+            let to_s = if to_bytes == u64::MAX {
+                "unlimited".to_owned()
+            } else {
+                format!("{} MiB", to_bytes / (1024 * 1024))
+            };
+            println!(
+                "  Raised soft RLIMIT_MEMLOCK ({} MiB -> {to_s})",
+                from_bytes / (1024 * 1024)
+            );
+        }
+        for act in &auto.installed {
+            println!(
+                "  Installed {}/{} (SHA-256 verified)",
+                act.vendor, act.artifact
+            );
+        }
+    }
     let registry = ModelRegistry::load(&paths.registry_path)?;
     let hub = resolve_selected_hub(&paths, None, None)?;
     let snapshot = discover_catalog(&paths, None, &hub);

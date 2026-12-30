@@ -30,6 +30,9 @@ pub struct InitArgs {
     /// Download and verify pinned NPU runtime dependencies during `dubu init`
     #[arg(long, default_value_t = false)]
     pub setup_npu: bool,
+    /// Skip automatic host-limit adjustment and verified runtime dependency setup
+    #[arg(long, default_value_t = false)]
+    pub no_auto_deps: bool,
     /// Default HTTP server bind host (127.0.0.1)
     #[arg(long)]
     pub host: Option<String>,
@@ -358,6 +361,8 @@ pub fn run_init(
     let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
     let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
+    let allow_auto = !args.no_auto_deps && stack.runtime.auto_deps;
+    dubu::tooling::npu::set_auto_deps_enabled(allow_auto);
     let npu_fix = if args.setup_npu {
         match dubu::tooling::npu::apply_npu_fixes(&dubu::tooling::npu::NpuFixOptions::default()) {
             Ok(rep) => Some(rep),
@@ -368,6 +373,13 @@ pub fn run_init(
                 None
             }
         }
+    } else {
+        None
+    };
+    let auto_deps = if !args.setup_npu && allow_auto {
+        Some(dubu::tooling::npu::ensure_stack_runtime_deps_auto(
+            stack.npu.preferred_vendor,
+        ))
     } else {
         None
     };
@@ -421,6 +433,7 @@ pub fn run_init(
             },
             "npu_deps": npu_deps,
             "npu_fix": npu_fix,
+            "auto_deps": auto_deps,
             "recommendation": rec,
             "pulled": pulled,
         });
@@ -450,6 +463,14 @@ pub fn run_init(
         report.hf_repo, report.hf_revision
     );
     println!("  Recommended   : {} ({})", rec.recommended, rec.reason);
+    if let Some(ref auto) = auto_deps {
+        for act in &auto.installed {
+            println!(
+                "  Auto deps     : [{}] {}/{}",
+                act.status, act.vendor, act.artifact
+            );
+        }
+    }
     println!(
         "  NPU deps      : {}",
         if npu_deps.ready {

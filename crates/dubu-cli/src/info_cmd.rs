@@ -24,6 +24,7 @@ pub(crate) fn profile_config(config: Option<&Path>, sets: &[String]) -> Result<D
         cfg.apply_set(s, None)?;
     }
     cfg.validate()?;
+    dubu::tooling::npu::set_auto_deps_enabled(cfg.runtime.auto_deps);
     Ok(cfg)
 }
 
@@ -56,6 +57,7 @@ pub(crate) fn resolve_stack_config(
         prov.record("runtime.backend", ConfigSource::Cli);
     }
     stack.validate()?;
+    dubu::tooling::npu::set_auto_deps_enabled(stack.runtime.auto_deps);
     Ok((stack, prov, npu))
 }
 
@@ -976,6 +978,67 @@ pub(crate) async fn cmd_doctor(
                 }
                 Ok(())
             }
+            DoctorFixArg::Deps => {
+                let rep = dubu::tooling::npu::apply_stack_dep_fixes(false)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    match rep.memlock {
+                        dubu::tooling::npu::MemlockAdjustResult::Raised {
+                            from_bytes,
+                            to_bytes,
+                        } => {
+                            let to_s = if to_bytes == u64::MAX {
+                                "unlimited".to_owned()
+                            } else {
+                                format!("{} MiB", to_bytes / (1024 * 1024))
+                            };
+                            println!(
+                                "Host RLIMIT_MEMLOCK: raised {} MiB -> {to_s}",
+                                from_bytes / (1024 * 1024)
+                            );
+                        }
+                        dubu::tooling::npu::MemlockAdjustResult::HardLimitTooLow {
+                            soft_bytes,
+                            hard_bytes,
+                        } => {
+                            println!(
+                                "Host RLIMIT_MEMLOCK: soft={} MiB, hard={} MiB (< 64 MiB; set '* - memlock unlimited' in /etc/security/limits.d/99-dubu-xdna.conf)",
+                                soft_bytes / (1024 * 1024),
+                                hard_bytes / (1024 * 1024)
+                            );
+                        }
+                        dubu::tooling::npu::MemlockAdjustResult::AlreadySufficient { .. }
+                        | dubu::tooling::npu::MemlockAdjustResult::Unsupported => {}
+                    }
+                    println!("Runtime root: {}", rep.after.managed_runtime_root.display());
+                    if rep.npu_fixes.is_empty() {
+                        println!("No missing NPU runtime artifacts detected.");
+                    } else {
+                        for fix in &rep.npu_fixes {
+                            for act in &fix.actions {
+                                println!(
+                                    "  [{}] {}/{}: {}",
+                                    act.status, act.vendor, act.artifact, act.detail
+                                );
+                            }
+                            for w in &fix.warnings {
+                                println!("  [warn] {w}");
+                            }
+                        }
+                    }
+                    println!(
+                        "NPU status after setup: {}",
+                        if rep.after.npu.ready {
+                            "ready"
+                        } else {
+                            "not ready (GPU fallback remains active)"
+                        }
+                    );
+                }
+                Ok(())
+            }
         };
     }
 
@@ -994,6 +1057,7 @@ pub(crate) async fn cmd_doctor(
     let topo = MemoryTopology::detect();
     let budget = MemoryBudget::for_topology(&topo);
     let npu_deps = dubu::tooling::npu::check_npu_dependencies();
+    let stack_deps = dubu::tooling::npu::check_stack_dependencies(mem_cfg.media.enabled);
     let probed;
     let npu = match npu_override {
         Some(n) => n,
@@ -1081,6 +1145,7 @@ pub(crate) async fn cmd_doctor(
             "topology": topology_json,
             "npu": npu,
             "npu_deps": npu_deps,
+            "stack_deps": stack_deps,
             "usb4_links": usb4_ifaces,
             "workspace": {
                 "home_dir": paths.home_dir,
@@ -1247,15 +1312,40 @@ pub(crate) async fn cmd_doctor(
             output::render_table(&server.models, &cols, output::terminal_width())
         );
     }
+    let non_ok_stack: Vec<&dubu::tooling::npu::DepCheck> = stack_deps
+        .gpu_checks
+        .iter()
+        .chain(stack_deps.host_checks.iter())
+        .chain(stack_deps.media_checks.iter())
+        .filter(|c| c.status != dubu::tooling::npu::DepStatus::Ok)
+        .collect();
+    if !non_ok_stack.is_empty() {
+        println!();
+        let dep_fields: Vec<(&str, String)> = non_ok_stack
+            .iter()
+            .map(|c| {
+                let mut msg = format!("[{}] {}", c.status.as_str(), c.detail);
+                if let Some(ref h) = c.hint {
+                    msg.push_str(&format!(" — {h}"));
+                }
+                (c.name.as_str(), msg)
+            })
+            .collect();
+        print!(
+            "{}",
+            output::render_section("Stack Dependencies", &dep_fields)
+        );
+    }
     if !resolved_cfg_path.is_file() || installed_models == 0 {
         println!("\nTip: run `dubu init --pull` to write dubu.toml and download qwen3-0.6b.");
     }
     if npu_deps.checks.iter().any(|c| {
         c.status != dubu::tooling::npu::DepStatus::Ok
-            && c.hint.as_deref().is_some_and(|h| h.contains("--fix npu"))
-    }) {
+            && c.hint.as_deref().is_some_and(|h| h.contains("--fix"))
+    }) || !non_ok_stack.is_empty()
+    {
         println!(
-            "\nTip: run `dubu doctor --fix npu` to install pinned, SHA-256-verified NPU runtime dependencies."
+            "\nTip: run `dubu doctor --fix deps` to adjust host limits and install verified runtime dependencies (controlled by runtime.auto_deps)."
         );
     }
     Ok(())

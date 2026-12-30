@@ -190,6 +190,7 @@ pub(crate) enum DoctorFixArg {
     Wddm,
     Ttm,
     Npu,
+    Deps,
 }
 
 #[derive(Subcommand)]
@@ -576,7 +577,7 @@ pub(crate) enum Commands {
     },
     /// Show live server status, workspace summary, and GPU/RAM/NPU/USB4 readiness
     Doctor {
-        /// Apply host fix (`wddm` on Windows, `ttm` on Linux, or `npu` pinned runtime setup)
+        /// Apply host fix (`wddm` on Windows, `ttm` on Linux, `npu`, or `deps` for all stack deps)
         #[arg(long, value_enum)]
         fix: Option<DoctorFixArg>,
         /// Target WDDM shared-memory commit percentage of physical RAM (50..=95)
