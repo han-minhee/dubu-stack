@@ -6,21 +6,18 @@
 
 :root {
   color-scheme: light dark;
-  --color-bg: light-dark(#eeede9, #0c0c0e);
-  --color-surface: light-dark(#f8f8f6, #131316);
-  --color-surface-subtle: light-dark(#e5e4df, #18181c);
+  --color-bg: light-dark(#f5f5f3, #0a0a0b);
+  --color-surface: light-dark(#ffffff, #121214);
+  --color-surface-subtle: light-dark(#ecece8, #18181b);
   --color-text: light-dark(#111113, #f3f3f5);
-  --color-text-muted: light-dark(#57575e, #8e8e98);
+  --color-text-muted: light-dark(#5c5c63, #8e8e98);
   --color-accent: light-dark(#a8446c, #d483a3);
   --color-accent-hover: light-dark(#8e3559, #e3a1bb);
-  --color-accent-ink: light-dark(#ffffff, #0c0c0e);
-  --color-accent-tint: light-dark(rgba(168, 68, 108, 0.1), rgba(212, 131, 163, 0.13));
-  --color-accent-glow: light-dark(rgba(168, 68, 108, 0.32), rgba(212, 131, 163, 0.34));
+  --color-accent-ink: light-dark(#ffffff, #0a0a0b);
   --color-ok: light-dark(#16a34a, #4ade80);
-  --color-border: light-dark(rgba(17, 17, 19, 0.14), rgba(255, 255, 255, 0.11));
-  --color-border-strong: light-dark(rgba(17, 17, 19, 0.28), rgba(255, 255, 255, 0.22));
-  --color-code-bg: light-dark(#f4f3ef, #101013);
-  --color-dot: light-dark(rgba(17, 17, 19, 0.11), rgba(255, 255, 255, 0.08));
+  --color-border: light-dark(rgba(17, 17, 19, 0.1), rgba(255, 255, 255, 0.09));
+  --color-border-strong: light-dark(rgba(17, 17, 19, 0.18), rgba(255, 255, 255, 0.17));
+  --color-code-bg: light-dark(#ecece8, #141416);
   --color-backdrop: rgba(9, 9, 11, 0.72);
 
   /* 4px/8px spacing tokens */
@@ -40,7 +37,7 @@
   --radius-sm: 2px;
   --radius-md: 4px;
   --radius-lg: 6px;
-  --shadow-popover: light-dark(0 12px 28px rgba(17, 17, 19, 0.14), 0 16px 40px rgba(0, 0, 0, 0.65));
+  --shadow-popover: light-dark(0 12px 28px rgba(17, 17, 19, 0.12), 0 16px 40px rgba(0, 0, 0, 0.65));
   --container-max: 74rem;
   --prose-max: 48rem;
 
@@ -54,17 +51,12 @@
   -webkit-text-size-adjust: 100%;
 }
 
-/* Subtle industrial hardware chrome for docs pages */
 .site-header {
-  background-image: radial-gradient(var(--color-dot) 0.75px, transparent 0.75px);
-  background-size: 16px 16px;
-  border-block-end: 1px solid var(--color-border-strong);
+  border-block-end: 1px solid var(--color-border);
 }
 
 .docs-index-wrap .section-header {
-  background-image: radial-gradient(var(--color-dot) 1px, transparent 1px);
-  background-size: 16px 16px;
-  border: 1px solid var(--color-border-strong);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   padding: 1.5rem;
   background-color: var(--color-surface);
@@ -72,14 +64,13 @@
 
 .eyebrow {
   font-family: var(--font-mono);
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
 .icon-btn,
 .copy-btn {
   border-radius: var(--radius-sm);
-  box-shadow: inset 0 -1px 0 var(--color-border);
 }
 
 .docs-index-row {

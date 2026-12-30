@@ -1,98 +1,65 @@
 ---
 const tiers = [
-  {
-    id: 'uma',
-    label: 'Interface',
-    metric: 'CLI · OpenAI API · Rust crate',
-  },
-  {
-    id: 'kv',
-    label: 'Engine',
-    metric: 'CubeCL kernels · Row-Quad · Hetero split',
-  },
-  {
-    id: 'nvme',
-    label: 'Hardware',
-    metric: 'GPU · 4/4 NPUs · CPU · NVMe · Cluster',
-  },
+  { id: 'uma', label: 'Interface', metric: 'CLI · OpenAI API · Rust crate' },
+  { id: 'kv', label: 'Engine', metric: 'CubeCL kernels · Row-Quad · Hetero split' },
+  { id: 'nvme', label: 'Hardware', metric: 'GPU · 4/4 NPUs · CPU · NVMe · Cluster' },
 ];
 ---
 
 <div class="dk-unit" data-tofu-cube>
-  <div class="dk-unit-viewport">
-    <svg
-      class="dk-cube-svg"
-      viewBox="0 0 360 300"
-      role="img"
-      aria-label="Three-layer dubu-stack architecture: Interface, Engine, and Hardware"
+  <svg
+    class="dk-cube-svg"
+    viewBox="0 0 360 280"
+    role="img"
+    aria-label="Three-layer dubu-stack architecture: Interface, Engine, and Hardware"
+  >
+    <g
+      class="dk-slab"
+      data-cube-slab="nvme"
+      tabindex="0"
+      role="button"
+      aria-label="Hardware layer: GPU, 4/4 NPUs, CPU, NVMe, and Cluster"
+      aria-pressed="false"
     >
-      <g
-        class="dk-slab"
-        data-cube-slab="nvme"
-        tabindex="0"
-        role="button"
-        aria-label="Hardware layer: GPU, 4/4 NPUs, CPU, NVMe, and Cluster"
-        aria-pressed="false"
-      >
-        <path class="dk-face-left" d="M76 186 L180 238 L180 268 L76 216 Z" />
-        <path class="dk-face-right" d="M180 238 L284 186 L284 216 L180 268 Z" />
-        <path class="dk-face-top" d="M76 186 L180 134 L284 186 L180 238 Z" />
-        <path class="dk-slab-edge" d="M76 186 L180 134 L284 186 L284 216 L180 268 L76 216 Z" />
-        <path class="dk-glyph-line" d="M84 186 L180 138 L276 186 L180 234 Z" />
-        <text class="dk-slab-label" x="96" y="214">Hardware</text>
-      </g>
+      <path class="dk-face-left" d="M76 174 L180 226 L180 256 L76 204 Z" />
+      <path class="dk-face-right" d="M180 226 L284 174 L284 204 L180 256 Z" />
+      <path class="dk-face-top" d="M76 174 L180 122 L284 174 L180 226 Z" />
+      <path class="dk-slab-edge" d="M76 174 L180 122 L284 174 L284 204 L180 256 L76 204 Z" />
+      <text class="dk-slab-label" x="96" y="202">Hardware</text>
+    </g>
 
-      <g
-        class="dk-slab"
-        data-cube-slab="kv"
-        tabindex="0"
-        role="button"
-        aria-label="Engine layer: CubeCL kernels, Row-Quad, and hetero split"
-        aria-pressed="false"
-      >
-        <path class="dk-face-left" d="M76 136 L180 188 L180 218 L76 166 Z" />
-        <path class="dk-face-right" d="M180 188 L284 136 L284 166 L180 218 Z" />
-        <path class="dk-face-top" d="M76 136 L180 84 L284 136 L180 188 Z" />
-        <path class="dk-slab-edge" d="M76 136 L180 84 L284 136 L284 166 L180 218 L76 166 Z" />
-        <path class="dk-glyph-line" d="M84 136 L180 88 L276 136 L180 184 Z" />
-        <text class="dk-slab-label" x="96" y="164">Engine</text>
-      </g>
+    <g
+      class="dk-slab"
+      data-cube-slab="kv"
+      tabindex="0"
+      role="button"
+      aria-label="Engine layer: CubeCL kernels, Row-Quad, and hetero split"
+      aria-pressed="false"
+    >
+      <path class="dk-face-left" d="M76 124 L180 176 L180 206 L76 154 Z" />
+      <path class="dk-face-right" d="M180 176 L284 124 L284 154 L180 206 Z" />
+      <path class="dk-face-top" d="M76 124 L180 72 L284 124 L180 176 Z" />
+      <path class="dk-slab-edge" d="M76 124 L180 72 L284 124 L284 154 L180 206 L76 154 Z" />
+      <text class="dk-slab-label" x="96" y="152">Engine</text>
+    </g>
 
-      <g
-        class="dk-slab is-active"
-        data-cube-slab="uma"
-        tabindex="0"
-        role="button"
-        aria-label="Interface layer: CLI, OpenAI API, and Rust crate"
-        aria-pressed="true"
-      >
-        <path class="dk-face-left" d="M76 84 L180 136 L180 166 L76 114 Z" />
-        <path class="dk-face-right" d="M180 136 L284 84 L284 114 L180 166 Z" />
-        <path class="dk-face-top" d="M76 84 L180 32 L284 84 L180 136 Z" />
-        <path class="dk-slab-edge" d="M76 84 L180 32 L284 84 L284 114 L180 166 L76 114 Z" />
-        <path class="dk-glyph-line" d="M84 84 L180 36 L276 84 L180 132 Z" />
-        <text class="dk-slab-label" x="96" y="112">Interface</text>
-      </g>
-    </svg>
-  </div>
+    <g
+      class="dk-slab is-active"
+      data-cube-slab="uma"
+      tabindex="0"
+      role="button"
+      aria-label="Interface layer: CLI, OpenAI API, and Rust crate"
+      aria-pressed="true"
+    >
+      <path class="dk-face-left" d="M76 72 L180 124 L180 154 L76 102 Z" />
+      <path class="dk-face-right" d="M180 124 L284 72 L284 102 L180 154 Z" />
+      <path class="dk-face-top" d="M76 72 L180 20 L284 72 L180 124 Z" />
+      <path class="dk-slab-edge" d="M76 72 L180 20 L284 72 L284 102 L180 154 L76 102 Z" />
+      <text class="dk-slab-label" x="96" y="100">Interface</text>
+    </g>
+  </svg>
 
-  <div class="dk-unit-keys" role="group" aria-label="Stack layer">
-    {tiers.map((t, i) => (
-      <button
-        type="button"
-        class="dk-mech-key"
-        data-cube-pick={t.id}
-        aria-pressed={i === 0 ? 'true' : 'false'}
-      >
-        <span class="dk-led" aria-hidden="true"></span>
-        <span>{t.label}</span>
-      </button>
-    ))}
-  </div>
-
-  <div class="dk-oled-bay" aria-live="polite">
-    <strong data-cube-metric>{tiers[0].metric}</strong>
-  </div>
+  <p class="dk-unit-caption" aria-live="polite" data-cube-metric>{tiers[0].metric}</p>
 
   <script is:inline define:vars={{ tiers }}>
     (function () {
@@ -103,7 +70,6 @@ const tiers = [
       tiers.forEach(function (t) { byId[t.id] = t; });
 
       var slabs = Array.from(root.querySelectorAll('[data-cube-slab]'));
-      var pills = Array.from(root.querySelectorAll('[data-cube-pick]'));
       var metricEl = root.querySelector('[data-cube-metric]');
 
       function select(id) {
@@ -113,9 +79,6 @@ const tiers = [
           var on = s.getAttribute('data-cube-slab') === id;
           s.classList.toggle('is-active', on);
           s.setAttribute('aria-pressed', on ? 'true' : 'false');
-        });
-        pills.forEach(function (p) {
-          p.setAttribute('aria-pressed', p.getAttribute('data-cube-pick') === id ? 'true' : 'false');
         });
         if (metricEl) metricEl.textContent = t.metric;
       }
@@ -131,12 +94,6 @@ const tiers = [
             e.preventDefault();
             select(id);
           }
-        });
-      });
-
-      pills.forEach(function (p) {
-        p.addEventListener('click', function () {
-          select(p.getAttribute('data-cube-pick'));
         });
       });
 
