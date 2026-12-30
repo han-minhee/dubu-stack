@@ -115,6 +115,184 @@ fn parse_kv_dtype_or_auto(s: &str) -> KvDType {
     }
 }
 
+const COMPACT_RESIDENT_DRAFT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn extract_matrix_f16_bits(
+    dev: &Device,
+    mat: &crate::models::WeightMatrix,
+    rows: usize,
+    cols: usize,
+) -> Option<Vec<u16>> {
+    use crate::models::WeightMatrix;
+    use crate::models::scratch::HostMatrixLayout;
+    match mat {
+        WeightMatrix::F16Packed {
+            buf,
+            rows: r,
+            cols: c,
+        } if *r == rows && *c == cols && cols.is_multiple_of(2) => {
+            let words = dev.read_u32(buf).ok()?;
+            if words.len() != rows * (cols / 2) {
+                return None;
+            }
+            let mut out = Vec::with_capacity(rows * cols);
+            for w in words {
+                out.push((w & 0xffff) as u16);
+                out.push((w >> 16) as u16);
+            }
+            Some(out)
+        }
+        WeightMatrix::F32 {
+            buf,
+            rows: r,
+            cols: c,
+        } if *r == rows && *c == cols => {
+            let vals = dev.read_f32(buf).ok()?;
+            if vals.len() != rows * cols {
+                return None;
+            }
+            Some(
+                vals.into_iter()
+                    .map(|v| half::f16::from_f32(v).to_bits())
+                    .collect(),
+            )
+        }
+        WeightMatrix::HostSpilled(h) if h.rows == rows && h.cols == cols && h.planes.len() == 1 => {
+            let bytes = &h.planes[0];
+            match h.layout {
+                HostMatrixLayout::F16Packed if bytes.len() == rows * cols * 2 => Some(
+                    bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect(),
+                ),
+                HostMatrixLayout::F32 if bytes.len() == rows * cols * 4 => Some(
+                    bytes
+                        .chunks_exact(4)
+                        .map(|c| {
+                            half::f16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .to_bits()
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_init_resident_npu_drafter(
+    dev: &Device,
+    model: &TransformerModel,
+    npu: &Arc<NpuSession>,
+) -> Option<Box<dyn crate::npu::DraftTokenSource>> {
+    if !npu.supports_f16_gemm() {
+        tracing::debug!("resident NPU drafter skipped: NPU backend does not support f16 GEMM");
+        return None;
+    }
+    let env_val = std::env::var("DUBU_NPU_RESIDENT_DRAFT").ok();
+    let env_norm = env_val.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    if matches!(env_norm.as_deref(), Some("0" | "off" | "false")) {
+        tracing::debug!("resident NPU drafter skipped: disabled by DUBU_NPU_RESIDENT_DRAFT");
+        return None;
+    }
+    let explicit_opt_in = matches!(env_norm.as_deref(), Some("1" | "true" | "on"));
+
+    let vocab = model.config.vocab_size;
+    let hidden = model.config.hidden_size;
+    if vocab == 0 || hidden == 0 {
+        return None;
+    }
+    let Some(weights_bytes) = vocab
+        .checked_mul(hidden)
+        .and_then(|n| n.checked_mul(4))
+        .map(|n| n as u64)
+    else {
+        tracing::debug!(
+            vocab,
+            hidden,
+            "resident NPU drafter skipped: weight size overflow"
+        );
+        return None;
+    };
+    if let Some(limit) = npu.config.max_npu_ram_bytes
+        && weights_bytes > limit
+    {
+        tracing::debug!(
+            weights_bytes,
+            max_npu_ram_bytes = limit,
+            "resident NPU drafter skipped: exceeds max_npu_ram_bytes"
+        );
+        return None;
+    }
+    if !explicit_opt_in
+        && !(matches!(npu.config.mode, NpuMode::Draft)
+            && weights_bytes <= COMPACT_RESIDENT_DRAFT_MAX_BYTES)
+    {
+        tracing::debug!(
+            mode = ?npu.config.mode,
+            weights_bytes,
+            compact_limit = COMPACT_RESIDENT_DRAFT_MAX_BYTES,
+            "resident NPU drafter skipped: set DUBU_NPU_RESIDENT_DRAFT=1 or use compact model in draft mode"
+        );
+        return None;
+    }
+
+    let Some(embed_nk) = extract_matrix_f16_bits(dev, &model.weights.token_embd, vocab, hidden)
+    else {
+        tracing::debug!(
+            "resident NPU drafter skipped: token_embd is not directly extractable as f16/f32"
+        );
+        return None;
+    };
+    let head_nk = match model.weights.output.as_ref() {
+        Some(head) => match extract_matrix_f16_bits(dev, head, vocab, hidden) {
+            Some(v) => v,
+            None => {
+                tracing::debug!(
+                    "resident NPU drafter skipped: lm_head is not directly extractable as f16/f32"
+                );
+                return None;
+            }
+        },
+        None => embed_nk.clone(),
+    };
+
+    let mut head_kn = vec![0u16; hidden * vocab];
+    for r in 0..vocab {
+        let row_off = r * hidden;
+        for c in 0..hidden {
+            head_kn[c * vocab + r] = head_nk[row_off + c];
+        }
+    }
+
+    match crate::npu::ResidentInt4NpuDrafter::new(Arc::clone(npu), embed_nk, head_kn, hidden, vocab)
+    {
+        Ok(drafter) => {
+            tracing::info!(
+                vocab,
+                hidden,
+                weights_bytes,
+                async_draft = npu.config.async_draft,
+                "resident NPU speculative drafter activated"
+            );
+            let src: Box<dyn crate::npu::DraftTokenSource> = if npu.config.async_draft {
+                Box::new(crate::npu::AsyncSpeculativeDrafter::spawn(Box::new(
+                    drafter,
+                )))
+            } else {
+                Box::new(drafter)
+            };
+            Some(src)
+        }
+        Err(e) => {
+            npu.record_fallback(format!("resident NPU drafter init failed: {e}"));
+            None
+        }
+    }
+}
+
 fn estimate_active_params(cfg: &crate::models::ModelConfig) -> f64 {
     let h = cfg.hidden_size.max(1) as f64;
     let l = cfg.n_layers.max(1) as f64;
@@ -704,6 +882,16 @@ impl Engine {
                     npu.record_fallback(format!("NPU HTTP draft source init failed: {e}"));
                 }
             }
+        }
+        if npu_draft_source.is_none()
+            && (!is_dist_run || rank == 0)
+            && cfg.npu_offload.draft_url.is_none()
+            && cfg.npu_offload.draft_model.is_none()
+            && cfg.npu_offload.mode != NpuMode::Off
+            && cfg.npu_offload.mode.allows_draft()
+            && let Some(src) = try_init_resident_npu_drafter(&dev, &model, &npu)
+        {
+            npu_draft_source = Some(Mutex::new(src));
         }
 
         let mut draft_engine = None;

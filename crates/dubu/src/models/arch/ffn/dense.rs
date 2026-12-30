@@ -257,7 +257,35 @@ pub fn gpu_forward_ffn_ex(
     batch: usize,
     scratch: &mut ExecutionScratch,
     prequant_x_q8: bool,
+    moe_prof: Option<&mut PackedMoeProf>,
+) -> Result<()> {
+    gpu_forward_ffn_with_npu(
+        dev,
+        cfg,
+        ffn,
+        inp,
+        router_inp_opt,
+        out_buf,
+        batch,
+        scratch,
+        prequant_x_q8,
+        moe_prof,
+        None,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ffn_with_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    ffn: &FrontierFfnWeights,
+    inp: &GpuBuffer,
+    router_inp_opt: Option<&GpuBuffer>,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+    prequant_x_q8: bool,
     mut moe_prof: Option<&mut PackedMoeProf>,
+    npu_prefill: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let h = cfg.hidden_size;
     match ffn {
@@ -342,18 +370,75 @@ pub fn gpu_forward_ffn_ex(
         }
         FrontierFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
-            if !try_fused_swiglu_ffn_b1(
-                dev,
-                cfg,
-                gate,
-                up,
-                down,
-                inp,
-                out_buf,
-                batch,
-                scratch,
-                prequant_x_q8,
-            ) {
+            let mut done = false;
+            if batch > 1
+                && let Some(n) = npu_prefill
+            {
+                let force_fused = std::env::var_os("DUBU_NPU_FUSED_FFN").is_some_and(|v| v == "1");
+                let parallel_split = n.should_parallel_split_gemm(
+                    crate::core::DType::F16,
+                    batch,
+                    gate.rows() * 2,
+                    gate.cols(),
+                );
+                if (force_fused || !parallel_split)
+                    && crate::models::npu_bridge::try_ffn_npu_fused(
+                        dev, n, cfg, gate, up, down, inp, out_buf, batch, false,
+                    )
+                {
+                    done = true;
+                } else if parallel_split
+                    || n.should_offload_prefill_gemm(
+                        crate::core::DType::F16,
+                        batch,
+                        gate.rows(),
+                        gate.cols(),
+                    )
+                {
+                    let g_buf = scratch.gate.clone();
+                    let u_buf = scratch.up.clone();
+                    crate::models::npu_bridge::linear_pair_gpu_npu(
+                        dev,
+                        Some(n),
+                        gate,
+                        up,
+                        inp,
+                        &g_buf,
+                        &u_buf,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    );
+                    apply_ffn_activation_gpu(
+                        dev,
+                        cfg,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * inter,
+                    );
+                    if !crate::models::npu_bridge::try_linear_npu(
+                        dev, n, down, &g_buf, out_buf, batch, false,
+                    ) {
+                        linear_blocksum(dev, scratch, down, &g_buf, out_buf, batch);
+                    }
+                    done = true;
+                }
+            }
+            if !done
+                && !try_fused_swiglu_ffn_b1(
+                    dev,
+                    cfg,
+                    gate,
+                    up,
+                    down,
+                    inp,
+                    out_buf,
+                    batch,
+                    scratch,
+                    prequant_x_q8,
+                )
+            {
                 let g_buf = scratch.gate.clone();
                 let u_buf = scratch.up.clone();
                 linear_normed_group_prequant_fwht(

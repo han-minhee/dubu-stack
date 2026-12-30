@@ -1777,6 +1777,7 @@ struct GpuTrLayer {
 pub struct GpuEarVaeDecoder {
     pub dev: Arc<Device>,
     pub config: EarVaeConfig,
+    pub npu: Option<Arc<crate::npu::NpuSession>>,
     mean: GpuBuffer,
     std: GpuBuffer,
     tr_layers: Vec<GpuTrLayer>,
@@ -1787,6 +1788,12 @@ pub struct GpuEarVaeDecoder {
 }
 
 impl GpuEarVaeDecoder {
+    /// Attach an optional NPU session so transformer linear projections can run on the `Audio` lane.
+    pub fn with_npu_session(mut self, npu: Option<Arc<crate::npu::NpuSession>>) -> Self {
+        self.npu = npu;
+        self
+    }
+
     pub fn from_host(dev: Arc<Device>, cpu: &EarVaeDecoder) -> Self {
         let up_c1 = |c: &Conv1dWeights| GpuConv1d {
             w: dev.create_f32(&c.weight),
@@ -1852,6 +1859,7 @@ impl GpuEarVaeDecoder {
             conv_out: up_c1(&cpu.weights.conv_out),
             dev,
             config: cpu.config.clone(),
+            npu: None,
         }
     }
 
@@ -1966,6 +1974,38 @@ impl GpuEarVaeDecoder {
         od: usize,
         id: usize,
     ) -> GpuBuffer {
+        if let Some(ref session) = self.npu
+            && rows >= 16
+            && session.supports_f16_gemm()
+            && crate::npu::lane::can_dispatch_lane(
+                session,
+                crate::npu::lane::NpuLaneKind::Audio,
+                crate::core::DType::F16,
+            )
+            && let (Ok(x_h), Ok(w_h)) = (self.dev.read_f32(x), self.dev.read_f32(w))
+            && x_h.len() == rows * id
+            && w_h.len() == od * id
+        {
+            let mut w_kn = vec![0u16; id * od];
+            for r in 0..od {
+                for c in 0..id {
+                    w_kn[c * od + r] = half::f16::from_f32(w_h[r * id + c]).to_bits();
+                }
+            }
+            if let Some(mut y) = try_earvae_linear_npu(session, &x_h, &w_kn, rows, od, id) {
+                if let Some(bias_buf) = b
+                    && let Ok(bias) = self.dev.read_f32(bias_buf)
+                    && bias.len() == od
+                {
+                    for row in y.chunks_exact_mut(od) {
+                        for (dst, &bv) in row.iter_mut().zip(&bias) {
+                            *dst += bv;
+                        }
+                    }
+                }
+                return self.dev.create_f32(&y);
+            }
+        }
         let total = rows * od;
         let out = self.dev.empty_f32(total);
         let wg = self.dev.cube_dim_1d(256);

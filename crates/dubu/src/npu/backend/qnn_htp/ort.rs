@@ -1,20 +1,243 @@
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum QnnSessionKind {
+    Single,
+    Dual,
+    Q4Nbits { block_size: usize },
+    Q8W8a8,
+}
+
+/// Dynamic-input graph cache key (no weight hash needed: ONNX graphs take weights as runtime inputs).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct QnnSessionKey {
+    kind: QnnSessionKind,
+    m: usize,
+    k: usize,
+    n: usize,
+}
+
+#[allow(dead_code)]
+pub(crate) fn quant_graphs_enabled_from_val(val: Option<&str>) -> bool {
+    val != Some("0")
+}
+
+#[allow(dead_code)]
+pub(crate) fn quant_graphs_enabled() -> bool {
+    quant_graphs_enabled_from_val(std::env::var("DUBU_NPU_QUANT_GRAPHS").ok().as_deref())
+}
+
+#[allow(dead_code)]
+pub(crate) fn make_q4_zero_points(rows: usize, n_blocks: usize) -> Vec<u8> {
+    // Two unsigned 4-bit zero-points (value 8 for Q4_0 offset-8 signed [-8..=7]) per byte.
+    vec![0x88u8; rows * n_blocks.div_ceil(2)]
+}
+
+#[allow(dead_code)]
+pub(crate) fn dequant_q4_packed_to_f16_kn(
+    w_q4_packed: &[u8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> crate::npu::error::Result<Vec<u16>> {
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+    use crate::npu::error::NpuError;
+    use rayon::prelude::*;
+
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let block_bytes = (bs * 4).div_ceil(8);
+    let need_w = rows
+        .checked_mul(n_blocks)
+        .and_then(|v| v.checked_mul(block_bytes))
+        .ok_or_else(|| NpuError::ShapeMismatch("Q4 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q4 scale buffer size overflow".into()))?;
+    if w_q4_packed.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q4 buffer too small for [{rows}x{cols}] block_size={bs}: got w={} (need {need_w}), s={} (need {need_s})",
+            w_q4_packed.len(),
+            w_scales_f16.len()
+        )));
+    }
+
+    let mut w_kn = vec![0u16; cols * rows];
+    w_kn.par_chunks_mut(rows)
+        .enumerate()
+        .for_each(|(c, dst_row)| {
+            let blk = c / bs;
+            let within = c % bs;
+            let byte_idx = within / 2;
+            let hi = (within & 1) == 1;
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                let s_bits = w_scales_f16[r * n_blocks + blk];
+                let d = f16_bits_to_f32(s_bits);
+                let byte = w_q4_packed[(r * n_blocks + blk) * block_bytes + byte_idx];
+                let nib = if hi { byte >> 4 } else { byte & 0x0F };
+                *dst = f32_to_f16_bits(d * ((nib as i32 - 8) as f32));
+            }
+        });
+    Ok(w_kn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dequant_q8_to_f16_kn(
+    w_q8: &[i8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> crate::npu::error::Result<Vec<u16>> {
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+    use crate::npu::error::NpuError;
+    use rayon::prelude::*;
+
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let need_w = rows
+        .checked_mul(cols)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 scale buffer size overflow".into()))?;
+    if w_q8.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q8 buffer too small for [{rows}x{cols}] block_size={bs}: got w={} (need {need_w}), s={} (need {need_s})",
+            w_q8.len(),
+            w_scales_f16.len()
+        )));
+    }
+
+    let mut w_kn = vec![0u16; cols * rows];
+    w_kn.par_chunks_mut(rows)
+        .enumerate()
+        .for_each(|(c, dst_row)| {
+            let blk = c / bs;
+            for (r, dst) in dst_row.iter_mut().enumerate() {
+                let d = f16_bits_to_f32(w_scales_f16[r * n_blocks + blk]);
+                let q = w_q8[r * cols + c] as f32;
+                *dst = f32_to_f16_bits(d * q);
+            }
+        });
+    Ok(w_kn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn pack_w8_weights_per_channel_kn(
+    w_q8: &[i8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> crate::npu::error::Result<(Vec<i8>, Vec<u16>)> {
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+    use crate::npu::error::NpuError;
+
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let need_w = rows
+        .checked_mul(cols)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 weight buffer size overflow".into()))?;
+    let need_s = rows
+        .checked_mul(n_blocks)
+        .ok_or_else(|| NpuError::ShapeMismatch("Q8 scale buffer size overflow".into()))?;
+    if w_q8.len() < need_w || w_scales_f16.len() < need_s {
+        return Err(NpuError::ShapeMismatch(format!(
+            "Q8 buffer too small for [{rows}x{cols}] block_size={bs}"
+        )));
+    }
+
+    let mut w_q_kn = vec![0i8; cols * rows];
+    let mut w_scale_n = vec![0u16; rows];
+    if n_blocks == 1 {
+        for r in 0..rows {
+            w_scale_n[r] = w_scales_f16[r];
+            let src_row = &w_q8[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                w_q_kn[c * rows + r] = src_row[c];
+            }
+        }
+    } else {
+        // Requantize block-scaled rows into per-output-channel INT8 for `DequantizeLinear(axis=1)`.
+        for r in 0..rows {
+            let src_row = &w_q8[r * cols..(r + 1) * cols];
+            let s_row = &w_scales_f16[r * n_blocks..(r + 1) * n_blocks];
+            let mut max_abs = 0.0f32;
+            for (c, &q) in src_row.iter().enumerate() {
+                let d = f16_bits_to_f32(s_row[c / bs]);
+                max_abs = max_abs.max((d * (q as f32)).abs());
+            }
+            if max_abs > 0.0 && max_abs.is_finite() {
+                let s_bits = f32_to_f16_bits(max_abs / 127.0).clamp(1, 0x7BFF);
+                let s = f16_bits_to_f32(s_bits);
+                let inv = 1.0 / s;
+                w_scale_n[r] = s_bits;
+                for (c, &q) in src_row.iter().enumerate() {
+                    let v = f16_bits_to_f32(s_row[c / bs]) * (q as f32);
+                    w_q_kn[c * rows + r] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+    }
+    Ok((w_q_kn, w_scale_n))
+}
+
+#[allow(dead_code)]
+pub(crate) fn quantize_activations_per_row_i8(
+    x_f32: &[f32],
+    m: usize,
+    bucket_m: usize,
+    k: usize,
+) -> (Vec<i8>, Vec<u16>) {
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+
+    let mut x_q = vec![0i8; bucket_m * k];
+    let mut x_scale = vec![0u16; bucket_m];
+    for r in 0..m {
+        let src = &x_f32[r * k..(r + 1) * k];
+        let max_abs = src.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        if max_abs > 0.0 && max_abs.is_finite() {
+            let s_bits = f32_to_f16_bits(max_abs / 127.0).clamp(1, 0x7BFF);
+            let s = f16_bits_to_f32(s_bits);
+            let inv = 1.0 / s;
+            x_scale[r] = s_bits;
+            let dst = &mut x_q[r * k..(r + 1) * k];
+            for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                *d = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+    (x_q, x_scale)
+}
+
 #[cfg(target_os = "windows")]
 pub mod windows_ort_qnn {
     use std::collections::{HashMap, VecDeque};
     use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::core::{DType, f16_bits_to_f32, f32_to_f16_bits};
     use half::{f16, slice::HalfFloatSliceExt};
     use rayon::prelude::*;
 
+    use super::{
+        QnnSessionKey as SessionKey, QnnSessionKind as SessionKind, dequant_q4_packed_to_f16_kn,
+        dequant_q8_to_f16_kn, make_q4_zero_points, pack_w8_weights_per_channel_kn,
+        quant_graphs_enabled, quantize_activations_per_row_i8,
+    };
     use crate::npu::backend::GemmExecutor;
     use crate::npu::backend::qnn_htp::detect_htp_arch;
     use crate::npu::cache::ArtifactCache;
     use crate::npu::error::{NpuError, Result};
-    use crate::npu::onnx_proto::{build_fp16_dual_matmul_model, build_fp16_matmul_model};
+    use crate::npu::onnx_proto::{
+        build_fp16_dual_matmul_model, build_fp16_matmul_model, build_matmul_nbits_model,
+        build_w8a8_matmul_model,
+    };
     use crate::npu::win_dll::WinDll;
 
     const ORT_API_VERSION: u32 = 22;
@@ -22,6 +245,8 @@ pub mod windows_ort_qnn {
     const ORT_DEVICE_ALLOCATOR: c_int = 0;
     const ORT_ARENA_ALLOCATOR: c_int = 1;
     const ORT_MEM_TYPE_DEFAULT: c_int = 0;
+    const ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: c_int = 2;
+    const ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: c_int = 3;
     const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: c_int = 10;
 
     // Exact 0-based `struct OrtApi` v22 function table indices verified against onnxruntime_c_api.h v1.22.0.
@@ -435,12 +660,17 @@ pub mod windows_ort_qnn {
         }
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    struct SessionKey {
-        dual: bool,
-        m: usize,
-        k: usize,
-        n: usize,
+    struct OrtValueGuard<'a> {
+        val: *mut c_void,
+        fns: &'a OrtFns,
+    }
+
+    impl Drop for OrtValueGuard<'_> {
+        fn drop(&mut self) {
+            if !self.val.is_null() {
+                unsafe { (self.fns.release_value)(self.val) };
+            }
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -640,6 +870,7 @@ pub mod windows_ort_qnn {
     /// which drop BEFORE `ctx` (`OrtEnv`)!
     pub struct OrtQnnHtpExecutor {
         io_scratch: Mutex<HashMap<SessionKey, Arc<Mutex<SessionIoScratch>>>>,
+        x_f16_scratch: Mutex<Vec<u16>>,
         weight_cache: Mutex<SharedWeightCache>,
         shared_pool: Mutex<Option<Arc<SharedMemPool>>>,
         sessions: Mutex<HashMap<SessionKey, Arc<OrtSessionHandle>>>,
@@ -648,6 +879,8 @@ pub mod windows_ort_qnn {
         qnn_htp_dll_c: CString,
         htp_arch_c: Option<CString>,
         cache_dir: PathBuf,
+        quant_q4_unsupported: AtomicBool,
+        quant_q8_unsupported: AtomicBool,
     }
 
     impl Drop for OrtQnnHtpExecutor {
@@ -730,6 +963,7 @@ pub mod windows_ort_qnn {
 
             Ok(Self {
                 io_scratch: Mutex::new(HashMap::new()),
+                x_f16_scratch: Mutex::new(Vec::new()),
                 weight_cache: Mutex::new(SharedWeightCache::new()),
                 shared_pool: Mutex::new(None),
                 sessions: Mutex::new(HashMap::new()),
@@ -738,6 +972,8 @@ pub mod windows_ort_qnn {
                 qnn_htp_dll_c,
                 htp_arch_c,
                 cache_dir: resolved_cache,
+                quant_q4_unsupported: AtomicBool::new(false),
+                quant_q8_unsupported: AtomicBool::new(false),
             })
         }
 
@@ -763,9 +999,18 @@ pub mod windows_ort_qnn {
         }
 
         fn context_cache_path(&self, key: SessionKey) -> PathBuf {
-            let tag = if key.dual { "dual" } else { "mm" };
-            self.cache_dir
-                .join(format!("qnn_{tag}_m{}_k{}_n{}.onnx", key.m, key.k, key.n))
+            let name = match key.kind {
+                SessionKind::Single => format!("qnn_mm_m{}_k{}_n{}.onnx", key.m, key.k, key.n),
+                SessionKind::Dual => format!("qnn_dual_m{}_k{}_n{}.onnx", key.m, key.k, key.n),
+                SessionKind::Q4Nbits { block_size } => format!(
+                    "qnn_q4nbits_bs{block_size}_m{}_k{}_n{}.onnx",
+                    key.m, key.k, key.n
+                ),
+                SessionKind::Q8W8a8 => {
+                    format!("qnn_q8w8a8_m{}_k{}_n{}.onnx", key.m, key.k, key.n)
+                }
+            };
+            self.cache_dir.join(name)
         }
 
         fn create_session_options(&self, ctx_file: Option<&Path>) -> Result<*mut c_void> {
@@ -970,10 +1215,13 @@ pub mod windows_ort_qnn {
             }
 
             let _ = std::fs::create_dir_all(&self.cache_dir);
-            let model_bytes = if key.dual {
-                build_fp16_dual_matmul_model(key.m, key.k, key.n)
-            } else {
-                build_fp16_matmul_model(key.m, key.k, key.n)
+            let model_bytes = match key.kind {
+                SessionKind::Single => build_fp16_matmul_model(key.m, key.k, key.n),
+                SessionKind::Dual => build_fp16_dual_matmul_model(key.m, key.k, key.n),
+                SessionKind::Q4Nbits { block_size } => {
+                    build_matmul_nbits_model(key.m, key.k, key.n, 4, block_size)
+                }
+                SessionKind::Q8W8a8 => build_w8a8_matmul_model(key.m, key.k, key.n),
             };
 
             let so = self.create_session_options(Some(&ctx_path))?;
@@ -1004,6 +1252,32 @@ pub mod windows_ort_qnn {
             drop(guard);
             let _ = self.ensure_shared_pool(&out);
             Ok(out)
+        }
+
+        fn make_cpu_typed_tensor(
+            &self,
+            ptr: *mut c_void,
+            byte_len: usize,
+            dims: &[i64],
+            elem_type: c_int,
+        ) -> Result<OrtValueGuard<'_>> {
+            let mut val: *mut c_void = core::ptr::null_mut();
+            let st = unsafe {
+                (self.fns.create_tensor_with_data)(
+                    self.ctx.mem_info,
+                    ptr,
+                    byte_len,
+                    dims.as_ptr(),
+                    dims.len(),
+                    elem_type,
+                    &raw mut val,
+                )
+            };
+            self.fns.check(st, "CreateTensorWithDataAsOrtValue")?;
+            Ok(OrtValueGuard {
+                val,
+                fns: &self.fns,
+            })
         }
 
         fn make_cpu_f16_tensor(&self, data: &[u16], dims: &[i64; 2]) -> Result<*mut c_void> {
@@ -1092,7 +1366,7 @@ pub mod windows_ort_qnn {
             }
             let x = SharedTensor::alloc_f16(pool, key.m, key.k)?;
             let y0 = SharedTensor::alloc_f16(pool, key.m, key.n)?;
-            let y1 = if key.dual {
+            let y1 = if key.kind == SessionKind::Dual {
                 Some(SharedTensor::alloc_f16(pool, key.m, key.n)?)
             } else {
                 None
@@ -1273,7 +1547,7 @@ pub mod windows_ort_qnn {
         ) -> Result<Vec<u16>> {
             let bucket_m = Self::select_m_bucket(m);
             let key = SessionKey {
-                dual: false,
+                kind: SessionKind::Single,
                 m: bucket_m,
                 k,
                 n,
@@ -1361,7 +1635,11 @@ pub mod windows_ort_qnn {
             let need_dual = n_tiles >= 2;
             let need_single = (n_tiles & 1) == 1;
             let anchor_key = SessionKey {
-                dual: need_dual,
+                kind: if need_dual {
+                    SessionKind::Dual
+                } else {
+                    SessionKind::Single
+                },
                 m: first_bucket,
                 k: tile_k,
                 n: tile_n,
@@ -1381,7 +1659,7 @@ pub mod windows_ort_qnn {
                     let bucket_m = Self::select_m_bucket(cm);
                     let dual_sess = if need_dual {
                         let dk = SessionKey {
-                            dual: true,
+                            kind: SessionKind::Dual,
                             m: bucket_m,
                             k: tile_k,
                             n: tile_n,
@@ -1392,7 +1670,7 @@ pub mod windows_ort_qnn {
                     };
                     let single_sess = if need_single {
                         let sk = SessionKey {
-                            dual: false,
+                            kind: SessionKind::Single,
                             m: bucket_m,
                             k: tile_k,
                             n: tile_n,
@@ -1547,7 +1825,7 @@ pub mod windows_ort_qnn {
                 let cm = (m - m0).min(QNN_MAX_M_BUCKET);
                 let bucket_m = Self::select_m_bucket(cm);
                 let sk = SessionKey {
-                    dual: false,
+                    kind: SessionKind::Single,
                     m: bucket_m,
                     k: tile_k,
                     n: tile_n,
@@ -1655,7 +1933,7 @@ pub mod windows_ort_qnn {
                     let cm = (m - row).min(QNN_MAX_M_BUCKET);
                     let bucket_m = Self::select_m_bucket(cm);
                     let key = SessionKey {
-                        dual: true,
+                        kind: SessionKind::Dual,
                         m: bucket_m,
                         k,
                         n,
@@ -1731,7 +2009,7 @@ pub mod windows_ort_qnn {
             let n_tiles = n.div_ceil(tile_n);
             let first_bucket = Self::select_m_bucket(m.min(QNN_MAX_M_BUCKET));
             let anchor_key = SessionKey {
-                dual: true,
+                kind: SessionKind::Dual,
                 m: first_bucket,
                 k: tile_k,
                 n: tile_n,
@@ -1757,7 +2035,7 @@ pub mod windows_ort_qnn {
                 let cm = (m - m0).min(QNN_MAX_M_BUCKET);
                 let bucket_m = Self::select_m_bucket(cm);
                 let dk = SessionKey {
-                    dual: true,
+                    kind: SessionKind::Dual,
                     m: bucket_m,
                     k: tile_k,
                     n: tile_n,
@@ -1841,6 +2119,217 @@ pub mod windows_ort_qnn {
             }
             Ok((acc0, acc1))
         }
+        #[allow(clippy::too_many_arguments)]
+        fn try_run_q4_nbits(
+            &self,
+            x_f32: &[f32],
+            w_q4_packed: &[u8],
+            w_scales_f16: &[u16],
+            m: usize,
+            k: usize,
+            n: usize,
+            bs: usize,
+        ) -> Result<Vec<f32>> {
+            let n_blocks = k.div_ceil(bs);
+            let block_bytes = (bs * 4).div_ceil(8);
+            let zero_points = make_q4_zero_points(n, n_blocks);
+            let b_slice = &w_q4_packed[..n * n_blocks * block_bytes];
+            let s_slice = &w_scales_f16[..n * n_blocks];
+
+            let mut out_f32 = vec![0.0f32; m * n];
+            let mut row = 0;
+            while row < m {
+                let cm = (m - row).min(QNN_MAX_M_BUCKET);
+                let bucket_m = Self::select_m_bucket(cm);
+                let key = SessionKey {
+                    kind: SessionKind::Q4Nbits { block_size: bs },
+                    m: bucket_m,
+                    k,
+                    n,
+                };
+                let sess = self.get_or_compile_session(key)?;
+
+                let mut x_scratch = self.x_f16_scratch.lock().unwrap_or_else(|e| e.into_inner());
+                let x_need = bucket_m * k;
+                if x_scratch.len() < x_need {
+                    x_scratch.resize(x_need, 0);
+                }
+                f32_to_f16_bits_slice(&x_f32[row * k..(row + cm) * k], &mut x_scratch[..cm * k]);
+                if cm < bucket_m {
+                    x_scratch[cm * k..x_need].fill(0);
+                }
+                let mut y_buf = vec![0u16; bucket_m * n];
+
+                let x_val = self.make_cpu_typed_tensor(
+                    x_scratch.as_ptr() as *mut c_void,
+                    x_need * core::mem::size_of::<u16>(),
+                    &[bucket_m as i64, k as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )?;
+                let b_val = self.make_cpu_typed_tensor(
+                    b_slice.as_ptr() as *mut c_void,
+                    b_slice.len(),
+                    &[n as i64, n_blocks as i64, block_bytes as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                )?;
+                let s_val = self.make_cpu_typed_tensor(
+                    s_slice.as_ptr() as *mut c_void,
+                    core::mem::size_of_val(s_slice),
+                    &[n as i64, n_blocks as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )?;
+                let zp_val = self.make_cpu_typed_tensor(
+                    zero_points.as_ptr() as *mut c_void,
+                    zero_points.len(),
+                    &[n as i64, n_blocks.div_ceil(2) as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+                )?;
+                let y_val = self.make_cpu_typed_tensor(
+                    y_buf.as_mut_ptr().cast(),
+                    core::mem::size_of_val(y_buf.as_slice()),
+                    &[bucket_m as i64, n as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )?;
+
+                let in_names = [
+                    c"X".as_ptr(),
+                    c"B".as_ptr(),
+                    c"scales".as_ptr(),
+                    c"zero_points".as_ptr(),
+                ];
+                let in_vals = [
+                    x_val.val.cast_const(),
+                    b_val.val.cast_const(),
+                    s_val.val.cast_const(),
+                    zp_val.val.cast_const(),
+                ];
+                let out_names = [c"Y".as_ptr()];
+                let mut out_vals = [y_val.val];
+                let st = unsafe {
+                    (self.fns.run)(
+                        sess.session,
+                        core::ptr::null(),
+                        in_names.as_ptr(),
+                        in_vals.as_ptr(),
+                        4,
+                        out_names.as_ptr(),
+                        1,
+                        out_vals.as_mut_ptr(),
+                    )
+                };
+                drop(y_val);
+                drop(zp_val);
+                drop(s_val);
+                drop(b_val);
+                drop(x_val);
+                drop(x_scratch);
+                self.fns.check(st, "OrtRun(QNN MatMulNBits Q4)")?;
+                f16_bits_to_f32_slice(&y_buf[..cm * n], &mut out_f32[row * n..(row + cm) * n]);
+                row += cm;
+            }
+            Ok(out_f32)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn try_run_q8_w8a8(
+            &self,
+            x_f32: &[f32],
+            w_q8: &[i8],
+            w_scales_f16: &[u16],
+            m: usize,
+            k: usize,
+            n: usize,
+            bs: usize,
+        ) -> Result<Vec<f32>> {
+            let (w_q_kn, w_scale_n) = pack_w8_weights_per_channel_kn(w_q8, w_scales_f16, k, n, bs)?;
+            let mut out_f32 = vec![0.0f32; m * n];
+            let mut row = 0;
+            while row < m {
+                let cm = (m - row).min(QNN_MAX_M_BUCKET);
+                let bucket_m = Self::select_m_bucket(cm);
+                let key = SessionKey {
+                    kind: SessionKind::Q8W8a8,
+                    m: bucket_m,
+                    k,
+                    n,
+                };
+                let sess = self.get_or_compile_session(key)?;
+                let (x_q, x_scale) = quantize_activations_per_row_i8(
+                    &x_f32[row * k..(row + cm) * k],
+                    cm,
+                    bucket_m,
+                    k,
+                );
+                let mut y_buf = vec![0u16; bucket_m * n];
+
+                let xq_val = self.make_cpu_typed_tensor(
+                    x_q.as_ptr() as *mut c_void,
+                    x_q.len(),
+                    &[bucket_m as i64, k as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+                )?;
+                let xs_val = self.make_cpu_typed_tensor(
+                    x_scale.as_ptr() as *mut c_void,
+                    core::mem::size_of_val(x_scale.as_slice()),
+                    &[bucket_m as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )?;
+                let wq_val = self.make_cpu_typed_tensor(
+                    w_q_kn.as_ptr() as *mut c_void,
+                    w_q_kn.len(),
+                    &[k as i64, n as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+                )?;
+                let ws_val = self.make_cpu_typed_tensor(
+                    w_scale_n.as_ptr() as *mut c_void,
+                    core::mem::size_of_val(w_scale_n.as_slice()),
+                    &[n as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )?;
+                let y_val = self.make_cpu_typed_tensor(
+                    y_buf.as_mut_ptr().cast(),
+                    core::mem::size_of_val(y_buf.as_slice()),
+                    &[bucket_m as i64, n as i64],
+                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                )?;
+
+                let in_names = [
+                    c"X_q".as_ptr(),
+                    c"X_scale".as_ptr(),
+                    c"W_q".as_ptr(),
+                    c"W_scale".as_ptr(),
+                ];
+                let in_vals = [
+                    xq_val.val.cast_const(),
+                    xs_val.val.cast_const(),
+                    wq_val.val.cast_const(),
+                    ws_val.val.cast_const(),
+                ];
+                let out_names = [c"Y".as_ptr()];
+                let mut out_vals = [y_val.val];
+                let st = unsafe {
+                    (self.fns.run)(
+                        sess.session,
+                        core::ptr::null(),
+                        in_names.as_ptr(),
+                        in_vals.as_ptr(),
+                        4,
+                        out_names.as_ptr(),
+                        1,
+                        out_vals.as_mut_ptr(),
+                    )
+                };
+                drop(y_val);
+                drop(ws_val);
+                drop(wq_val);
+                drop(xs_val);
+                drop(xq_val);
+                self.fns.check(st, "OrtRun(QNN W8A8 MatMul)")?;
+                f16_bits_to_f32_slice(&y_buf[..cm * n], &mut out_f32[row * n..(row + cm) * n]);
+                row += cm;
+            }
+            Ok(out_f32)
+        }
     }
 
     impl GemmExecutor for OrtQnnHtpExecutor {
@@ -1854,6 +2343,112 @@ pub mod windows_ort_qnn {
 
         fn supports_f16_gemm(&self) -> bool {
             true
+        }
+
+        fn supports_quantized_gemm(&self, dtype: DType) -> bool {
+            if !quant_graphs_enabled() {
+                return false;
+            }
+            match dtype {
+                DType::Q4_0 => !self.quant_q4_unsupported.load(Ordering::Relaxed),
+                DType::Q8_0 => !self.quant_q8_unsupported.load(Ordering::Relaxed),
+                _ => false,
+            }
+        }
+
+        fn gemm_f32_with_q4_weights(
+            &self,
+            x_f32: &[f32],
+            w_q4_packed: &[u8],
+            w_scales_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+            block_size: usize,
+        ) -> Result<Vec<f32>> {
+            if x_f32.len() < batch * cols {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "x_f32 len {} < batch*cols ({batch}*{cols})",
+                    x_f32.len()
+                )));
+            }
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            let bs = block_size.max(16);
+            let n_blocks = cols.div_ceil(bs);
+            let block_bytes = (bs * 4).div_ceil(8);
+            if w_q4_packed.len() < rows * n_blocks * block_bytes
+                || w_scales_f16.len() < rows * n_blocks
+            {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "Q4 weight/scale buffer too small for [{rows}x{cols}] block_size={bs}"
+                )));
+            }
+            if quant_graphs_enabled() && !self.quant_q4_unsupported.load(Ordering::Relaxed) {
+                match self.try_run_q4_nbits(x_f32, w_q4_packed, w_scales_f16, batch, cols, rows, bs)
+                {
+                    Ok(out) => return Ok(out),
+                    Err(e @ NpuError::ShapeMismatch(_)) => return Err(e),
+                    Err(e) => {
+                        if !self.quant_q4_unsupported.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "QNN HTP rejected native MatMulNBits Q4 graph ({e}); falling back to FP16 dequant path"
+                            );
+                        }
+                    }
+                }
+            }
+            let w_kn = dequant_q4_packed_to_f16_kn(w_q4_packed, w_scales_f16, cols, rows, bs)?;
+            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+        }
+
+        fn gemm_f32_with_q8_weights(
+            &self,
+            x_f32: &[f32],
+            w_q8: &[i8],
+            w_scales_f16: &[u16],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+            block_size: usize,
+        ) -> Result<Vec<f32>> {
+            if x_f32.len() < batch * cols {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "x_f32 len {} < batch*cols ({batch}*{cols})",
+                    x_f32.len()
+                )));
+            }
+            if batch == 0 || cols == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            let bs = block_size.max(16);
+            let n_blocks = cols.div_ceil(bs);
+            if w_q8.len() < rows * cols || w_scales_f16.len() < rows * n_blocks {
+                return Err(NpuError::ShapeMismatch(format!(
+                    "Q8 weight/scale buffer too small for [{rows}x{cols}] block_size={bs}"
+                )));
+            }
+            // `build_w8a8_matmul_model` uses per-channel (`axis=1`) weight scales; bypass lossy
+            // requantization for block-quantized inputs (`n_blocks > 1`) to preserve exact parity.
+            if n_blocks == 1
+                && quant_graphs_enabled()
+                && !self.quant_q8_unsupported.load(Ordering::Relaxed)
+            {
+                match self.try_run_q8_w8a8(x_f32, w_q8, w_scales_f16, batch, cols, rows, bs) {
+                    Ok(out) => return Ok(out),
+                    Err(e @ NpuError::ShapeMismatch(_)) => return Err(e),
+                    Err(e) => {
+                        if !self.quant_q8_unsupported.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "QNN HTP rejected native W8A8 graph ({e}); falling back to FP16 dequant path"
+                            );
+                        }
+                    }
+                }
+            }
+            let w_kn = dequant_q8_to_f16_kn(w_q8, w_scales_f16, cols, rows, bs)?;
+            self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
         }
 
         fn gemm_f16(
@@ -1875,15 +2470,22 @@ pub mod windows_ort_qnn {
             cols: usize,
             rows: usize,
         ) -> Result<Vec<f32>> {
-            if x_f32.len() < batch * cols {
+            let need = batch * cols;
+            if x_f32.len() < need {
                 return Err(NpuError::ShapeMismatch(format!(
                     "x_f32 len {} < batch*cols ({batch}*{cols})",
                     x_f32.len()
                 )));
             }
-            let mut x_f16 = vec![0u16; batch * cols];
-            f32_to_f16_bits_slice(&x_f32[..batch * cols], &mut x_f16);
-            self.execute_f32_out(&x_f16, w_kn_f16, batch, cols, rows)
+            if need == 0 || rows == 0 {
+                return Ok(Vec::new());
+            }
+            let mut x_scratch = self.x_f16_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if x_scratch.len() < need {
+                x_scratch.resize(need, 0);
+            }
+            f32_to_f16_bits_slice(&x_f32[..need], &mut x_scratch[..need]);
+            self.execute_f32_out(&x_scratch[..need], w_kn_f16, batch, cols, rows)
         }
 
         fn gemm_dual_f32_with_f16_weights(
@@ -1895,15 +2497,22 @@ pub mod windows_ort_qnn {
             cols: usize,
             rows: usize,
         ) -> Result<(Vec<f32>, Vec<f32>)> {
-            if x_f32.len() < batch * cols {
+            let need = batch * cols;
+            if x_f32.len() < need {
                 return Err(NpuError::ShapeMismatch(format!(
                     "x_f32 len {} < batch*cols ({batch}*{cols})",
                     x_f32.len()
                 )));
             }
-            let mut x_f16 = vec![0u16; batch * cols];
-            f32_to_f16_bits_slice(&x_f32[..batch * cols], &mut x_f16);
-            self.execute_dual_f32_out(&x_f16, w0_kn_f16, w1_kn_f16, batch, cols, rows)
+            if need == 0 || rows == 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let mut x_scratch = self.x_f16_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if x_scratch.len() < need {
+                x_scratch.resize(need, 0);
+            }
+            f32_to_f16_bits_slice(&x_f32[..need], &mut x_scratch[..need]);
+            self.execute_dual_f32_out(&x_scratch[..need], w0_kn_f16, w1_kn_f16, batch, cols, rows)
         }
 
         fn gemm_q8_0_soa(
@@ -2006,6 +2615,196 @@ pub mod windows_ort_qnn {
                     }
                 });
             self.gemm_f32_with_f16_weights(x_f32, &w_kn, batch, cols, rows)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+    use std::collections::HashMap;
+
+    #[test]
+    fn qnn_quant_env_var_gating() {
+        assert!(quant_graphs_enabled_from_val(None));
+        assert!(quant_graphs_enabled_from_val(Some("")));
+        assert!(quant_graphs_enabled_from_val(Some("1")));
+        assert!(quant_graphs_enabled_from_val(Some("true")));
+        assert!(!quant_graphs_enabled_from_val(Some("0")));
+    }
+
+    #[test]
+    fn qnn_quantized_session_key_caching_distinguishes_kind_and_block_size() {
+        let mut cache = HashMap::new();
+        let k_single = QnnSessionKey {
+            kind: QnnSessionKind::Single,
+            m: 64,
+            k: 1024,
+            n: 1024,
+        };
+        let k_q4_32 = QnnSessionKey {
+            kind: QnnSessionKind::Q4Nbits { block_size: 32 },
+            m: 64,
+            k: 1024,
+            n: 1024,
+        };
+        let k_q4_64 = QnnSessionKey {
+            kind: QnnSessionKind::Q4Nbits { block_size: 64 },
+            m: 64,
+            k: 1024,
+            n: 1024,
+        };
+        let k_q8 = QnnSessionKey {
+            kind: QnnSessionKind::Q8W8a8,
+            m: 64,
+            k: 1024,
+            n: 1024,
+        };
+        cache.insert(k_single, "single");
+        cache.insert(k_q4_32, "q4_32");
+        cache.insert(k_q4_64, "q4_64");
+        cache.insert(k_q8, "q8");
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.get(&k_q4_32), Some(&"q4_32"));
+        assert_eq!(cache.get(&k_q4_64), Some(&"q4_64"));
+        assert_eq!(cache.get(&k_q8), Some(&"q8"));
+    }
+
+    #[test]
+    fn qnn_q4_dequant_fallback_and_zero_points_math_parity() {
+        let (m, k, n, bs) = (4usize, 64usize, 8usize, 32usize);
+        let n_blocks = k.div_ceil(bs);
+        let block_bytes = (bs * 4).div_ceil(8);
+        let mut w_q4_packed = vec![0u8; n * n_blocks * block_bytes];
+        let mut w_scales_f16 = vec![0u16; n * n_blocks];
+        let mut w_ref = vec![0.0f64; k * n];
+
+        for r in 0..n {
+            for b in 0..n_blocks {
+                let s = 0.02 + ((r * 3 + b) % 7) as f32 * 0.005;
+                let s_bits = f32_to_f16_bits(s);
+                let s_f32 = f16_bits_to_f32(s_bits);
+                w_scales_f16[r * n_blocks + b] = s_bits;
+                for i in 0..bs {
+                    let q_u4 = ((r * 5 + b * 11 + i * 3) % 16) as u8;
+                    let idx = (r * n_blocks + b) * block_bytes + (i / 2);
+                    if i % 2 == 0 {
+                        w_q4_packed[idx] |= q_u4;
+                    } else {
+                        w_q4_packed[idx] |= q_u4 << 4;
+                    }
+                    w_ref[(b * bs + i) * n + r] = (s_f32 * ((q_u4 as i32 - 8) as f32)) as f64;
+                }
+            }
+        }
+
+        let zp = make_q4_zero_points(n, n_blocks);
+        assert_eq!(zp.len(), n * n_blocks.div_ceil(2));
+        assert!(zp.iter().all(|&b| b == 0x88));
+
+        let w_kn_f16 = dequant_q4_packed_to_f16_kn(&w_q4_packed, &w_scales_f16, k, n, bs).unwrap();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc_ref = 0.0f64;
+                let mut acc_f16 = 0.0f64;
+                for c in 0..k {
+                    acc_ref += x[i * k + c] as f64 * w_ref[c * n + j];
+                    acc_f16 += x[i * k + c] as f64 * f16_bits_to_f32(w_kn_f16[c * n + j]) as f64;
+                }
+                assert!(
+                    (acc_ref - acc_f16).abs() < 1e-3,
+                    "Q4 fallback parity mismatch at ({i},{j}): ref={acc_ref} got={acc_f16}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qnn_q8_dequant_fallback_and_w8a8_packing_math_parity() {
+        let (m, k, n, bs) = (4usize, 64usize, 8usize, 32usize);
+        let n_blocks = k.div_ceil(bs);
+        let mut w_q8 = vec![0i8; n * k];
+        let mut w_scales_f16 = vec![0u16; n * n_blocks];
+        let mut w_ref = vec![0.0f64; k * n];
+
+        for r in 0..n {
+            for b in 0..n_blocks {
+                let s = 0.015 + ((r * 2 + b) % 5) as f32 * 0.004;
+                let s_bits = f32_to_f16_bits(s);
+                let s_f32 = f16_bits_to_f32(s_bits);
+                w_scales_f16[r * n_blocks + b] = s_bits;
+                for i in 0..bs {
+                    let q = (((r * 17 + b * 29 + i * 7) % 127) as i32 - 63) as i8;
+                    w_q8[r * k + b * bs + i] = q;
+                    w_ref[(b * bs + i) * n + r] = (s_f32 * q as f32) as f64;
+                }
+            }
+        }
+
+        let w_kn_f16 = dequant_q8_to_f16_kn(&w_q8, &w_scales_f16, k, n, bs).unwrap();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 5) % 29) as f32 - 14.0) * 0.04)
+            .collect();
+
+        // Exact block-dequant fallback parity.
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc_ref = 0.0f64;
+                let mut acc_f16 = 0.0f64;
+                for c in 0..k {
+                    acc_ref += x[i * k + c] as f64 * w_ref[c * n + j];
+                    acc_f16 += x[i * k + c] as f64 * f16_bits_to_f32(w_kn_f16[c * n + j]) as f64;
+                }
+                assert!(
+                    (acc_ref - acc_f16).abs() < 2e-3,
+                    "Q8 fallback parity mismatch at ({i},{j}): ref={acc_ref} got={acc_f16}"
+                );
+            }
+        }
+
+        // Per-channel W8A8 packing math parity (both block-quantized and exact single-block).
+        let (x_q, x_s) = quantize_activations_per_row_i8(&x, m, 32, k);
+        assert_eq!(x_q.len(), 32 * k);
+        assert_eq!(x_s.len(), 32);
+        assert!(x_s[m..].iter().all(|&s| s == 0));
+
+        let (w_q_kn, w_s_n) =
+            pack_w8_weights_per_channel_kn(&w_q8, &w_scales_f16, k, n, bs).unwrap();
+        let mut max_err = 0.0f64;
+        for i in 0..m {
+            let sx = f16_bits_to_f32(x_s[i]) as f64;
+            for j in 0..n {
+                let sw = f16_bits_to_f32(w_s_n[j]) as f64;
+                let mut acc_ref = 0.0f64;
+                let mut acc_q8 = 0.0f64;
+                for c in 0..k {
+                    acc_ref += x[i * k + c] as f64 * w_ref[c * n + j];
+                    acc_q8 += (x_q[i * k + c] as f64 * sx) * (w_q_kn[c * n + j] as f64 * sw);
+                }
+                max_err = max_err.max((acc_ref - acc_q8).abs());
+            }
+        }
+        assert!(
+            max_err < 0.15,
+            "W8A8 packing max_err={max_err:.5} exceeded tolerance"
+        );
+
+        // Single-block (per-channel) weight scales must pass through untouched.
+        let one_block_scales: Vec<u16> = (0..n)
+            .map(|r| f32_to_f16_bits(0.02 + r as f32 * 0.003))
+            .collect();
+        let (wq_pc, ws_pc) =
+            pack_w8_weights_per_channel_kn(&w_q8, &one_block_scales, k, n, k).unwrap();
+        assert_eq!(ws_pc, one_block_scales);
+        for c in 0..k {
+            for r in 0..n {
+                assert_eq!(wq_pc[c * n + r], w_q8[r * k + c]);
+            }
         }
     }
 }

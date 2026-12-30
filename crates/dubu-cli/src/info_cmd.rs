@@ -1182,17 +1182,48 @@ pub(crate) async fn cmd_doctor(
             ),
         ));
         server_fields.push(("Tokens".to_owned(), server.tokens_generated.to_string()));
-        if server.npu_gemm_ops > 0 || server.npu_fallbacks > 0 || server.npu_measured_gflops > 0.0 {
-            server_fields.push((
-                "NPU offload".to_owned(),
-                format!(
-                    "{} ops ({} concurrent, {:.2} TF/s, {} fallback)",
-                    server.npu_gemm_ops,
-                    server.npu_concurrent_ops,
-                    server.npu_measured_gflops / 1000.0,
-                    server.npu_fallbacks
-                ),
-            ));
+        if server.npu_gemm_ops > 0
+            || server.npu_fallbacks > 0
+            || server.npu_measured_gflops > 0.0
+            || server.npu_zero_copy_ops > 0
+            || server.npu_quant_ops > 0
+            || server.npu_fused_ffn_ops > 0
+            || server.npu_cpu_moe_ops > 0
+        {
+            let mut summary = format!(
+                "{} ops ({} concurrent, {:.2} TF/s, {} fallback)",
+                server.npu_gemm_ops,
+                server.npu_concurrent_ops,
+                server.npu_measured_gflops / 1000.0,
+                server.npu_fallbacks
+            );
+            if server.npu_zero_copy_ops > 0
+                || server.npu_quant_ops > 0
+                || server.npu_fused_ffn_ops > 0
+                || server.npu_cpu_moe_ops > 0
+            {
+                summary.push_str(&format!(
+                    " [zc={} q={} ffn={} cpu_moe={}]",
+                    server.npu_zero_copy_ops,
+                    server.npu_quant_ops,
+                    server.npu_fused_ffn_ops,
+                    server.npu_cpu_moe_ops
+                ));
+            }
+            if server.npu_pack_us > 0
+                || server.npu_handoff_us > 0
+                || server.npu_exec_us > 0
+                || server.npu_unpack_us > 0
+            {
+                summary.push_str(&format!(
+                    " [us pack={} handoff={} exec={} unpack={}]",
+                    server.npu_pack_us,
+                    server.npu_handoff_us,
+                    server.npu_exec_us,
+                    server.npu_unpack_us
+                ));
+            }
+            server_fields.push(("NPU offload".to_owned(), summary));
         }
     } else {
         server_fields.push((

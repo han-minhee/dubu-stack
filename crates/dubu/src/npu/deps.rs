@@ -1296,6 +1296,10 @@ fn command_exists(name: &str) -> bool {
 }
 
 fn collect_gpu_checks() -> Vec<DepCheck> {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        allow(unused_mut)
+    )]
     let mut checks = Vec::new();
     #[cfg(target_os = "linux")]
     {

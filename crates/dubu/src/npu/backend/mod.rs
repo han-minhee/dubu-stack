@@ -55,6 +55,11 @@ pub trait GemmExecutor: Send + Sync {
         None
     }
 
+    /// Optional cumulative zero-copy profiling counters `(ops, pack_us, exec_us, unpack_us)`.
+    fn zero_copy_profile(&self) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
+
     /// Returns `true` when this executor supports native quantized weight graphs (`W4A16` / `INT4` / `W8A8`).
     fn supports_quantized_gemm(&self, _dtype: DType) -> bool {
         false
@@ -283,10 +288,19 @@ pub struct NpuSession {
     circuit_open: AtomicBool,
     active_jobs: AtomicUsize,
     fallback_reason: Mutex<Option<String>>,
+    rejected_weight_keys: Mutex<std::collections::HashSet<u64>>,
     concurrent_branch_ops: AtomicU64,
     shared_expert_ops: AtomicU64,
     overflow_layer_ops: AtomicU64,
     measured_gflops_bits: AtomicU64,
+    zero_copy_ops: AtomicU64,
+    quant_ops: AtomicU64,
+    fused_ffn_ops: AtomicU64,
+    cpu_moe_ops: AtomicU64,
+    pack_us: AtomicU64,
+    handoff_us: AtomicU64,
+    exec_us: AtomicU64,
+    unpack_us: AtomicU64,
     lane_telemetry: crate::npu::lane::NpuLaneTelemetry,
 }
 
@@ -404,10 +418,19 @@ impl NpuSession {
             circuit_open: AtomicBool::new(false),
             active_jobs: AtomicUsize::new(0),
             fallback_reason: Mutex::new(None),
+            rejected_weight_keys: Mutex::new(std::collections::HashSet::new()),
             concurrent_branch_ops: AtomicU64::new(0),
             shared_expert_ops: AtomicU64::new(0),
             overflow_layer_ops: AtomicU64::new(0),
             measured_gflops_bits: AtomicU64::new(0.0f64.to_bits()),
+            zero_copy_ops: AtomicU64::new(0),
+            quant_ops: AtomicU64::new(0),
+            fused_ffn_ops: AtomicU64::new(0),
+            cpu_moe_ops: AtomicU64::new(0),
+            pack_us: AtomicU64::new(0),
+            handoff_us: AtomicU64::new(0),
+            exec_us: AtomicU64::new(0),
+            unpack_us: AtomicU64::new(0),
             lane_telemetry: crate::npu::lane::NpuLaneTelemetry::default(),
         }
     }
@@ -867,7 +890,11 @@ impl NpuSession {
                 Some(out)
             }
             Err(e) => {
-                self.record_fallback(format!("f16 gemm fallback: {e}"));
+                if e.to_string().contains("bfp16ebs8 guard") {
+                    self.record_numerical_decline(format!("f16 gemm guard decline: {e}"));
+                } else {
+                    self.record_fallback(format!("f16 gemm fallback: {e}"));
+                }
                 None
             }
         }
@@ -892,9 +919,19 @@ impl NpuSession {
         let _guard = self.try_acquire_job()?;
         let exec = self.gemm_executor.as_ref()?;
         let t0 = Instant::now();
+        let before = exec.zero_copy_profile();
         let ran = exec.try_gemm_gpu_buffers(dev, x, out, w_kn_f16, batch, cols, rows)?;
         if ran {
             let us = t0.elapsed().as_micros() as u64;
+            let after = exec.zero_copy_profile();
+            let d_pack = after.1.saturating_sub(before.1);
+            let d_exec = after.2.saturating_sub(before.2);
+            let d_unpack = after.3.saturating_sub(before.3);
+            if after.0 > before.0 {
+                self.record_zero_copy_op(d_pack, d_exec, d_unpack);
+            } else {
+                self.record_zero_copy_op(0, us, 0);
+            }
             self.consecutive_fallbacks.store(0, Ordering::Release);
             self.prefill_us.fetch_add(us, Ordering::Relaxed);
             self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
@@ -971,7 +1008,11 @@ impl NpuSession {
                 Some((y0, y1))
             }
             Err(e) => {
-                self.record_fallback(format!("dual f16 gemm fallback: {e}"));
+                if e.to_string().contains("bfp16ebs8 guard") {
+                    self.record_numerical_decline(format!("dual f16 gemm guard decline: {e}"));
+                } else {
+                    self.record_fallback(format!("dual f16 gemm fallback: {e}"));
+                }
                 None
             }
         }
@@ -1003,8 +1044,150 @@ impl NpuSession {
         self.run_dual_f16_gemm_internal(true, x_f32, w0_kn_f16, w1_kn_f16, batch, rows, cols)
     }
 
+    /// Returns `true` when the active executor supports native quantized weight graphs (`Q4_0` / `Q8_0`).
+    pub fn supports_quantized_gemm(&self, dtype: DType) -> bool {
+        self.gemm_executor
+            .as_ref()
+            .is_some_and(|e| e.supports_quantized_gemm(dtype))
+    }
+
+    /// Execute `out[batch, rows] = x[batch, cols] * dequant(W_q4)^T` on the active NPU executor
+    /// when prefill offload policy and executor support permit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemm_f32_with_q4_weights(
+        &self,
+        x_f32: &[f32],
+        w_q4_packed: &[u8],
+        w_scales_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+        block_size: usize,
+    ) -> Option<Vec<f32>> {
+        if !self.supports_quantized_gemm(DType::Q4_0)
+            || !self.should_offload_prefill_gemm(DType::Q4_0, batch, rows, cols)
+        {
+            return None;
+        }
+        let _guard = self.try_acquire_job()?;
+        let exec = self.gemm_executor.as_ref()?;
+        let t0 = Instant::now();
+        match exec.gemm_f32_with_q4_weights(
+            x_f32,
+            w_q4_packed,
+            w_scales_f16,
+            batch,
+            cols,
+            rows,
+            block_size,
+        ) {
+            Ok(out) => {
+                let us = t0.elapsed().as_micros() as u64;
+                self.consecutive_fallbacks.store(0, Ordering::Release);
+                self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.exec_us.fetch_add(us, Ordering::Relaxed);
+                self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
+                self.quant_ops.fetch_add(1, Ordering::Relaxed);
+                if us > 0 {
+                    let gf = (2.0 * (batch as f64) * (rows as f64) * (cols as f64))
+                        / ((us as f64) * 1.0e3);
+                    self.measured_gflops_bits
+                        .store(gf.to_bits(), Ordering::Relaxed);
+                }
+                Some(out)
+            }
+            Err(e) => {
+                self.record_fallback(format!("quant Q4 gemm fallback: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Execute `out[batch, rows] = x[batch, cols] * dequant(W_q8)^T` on the active NPU executor
+    /// when prefill offload policy and executor support permit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemm_f32_with_q8_weights(
+        &self,
+        x_f32: &[f32],
+        w_q8: &[i8],
+        w_scales_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+        block_size: usize,
+    ) -> Option<Vec<f32>> {
+        if !self.supports_quantized_gemm(DType::Q8_0)
+            || !self.should_offload_prefill_gemm(DType::Q8_0, batch, rows, cols)
+        {
+            return None;
+        }
+        let _guard = self.try_acquire_job()?;
+        let exec = self.gemm_executor.as_ref()?;
+        let t0 = Instant::now();
+        match exec.gemm_f32_with_q8_weights(
+            x_f32,
+            w_q8,
+            w_scales_f16,
+            batch,
+            cols,
+            rows,
+            block_size,
+        ) {
+            Ok(out) => {
+                let us = t0.elapsed().as_micros() as u64;
+                self.consecutive_fallbacks.store(0, Ordering::Release);
+                self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.exec_us.fetch_add(us, Ordering::Relaxed);
+                self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
+                self.quant_ops.fetch_add(1, Ordering::Relaxed);
+                if us > 0 {
+                    let gf = (2.0 * (batch as f64) * (rows as f64) * (cols as f64))
+                        / ((us as f64) * 1.0e3);
+                    self.measured_gflops_bits
+                        .store(gf.to_bits(), Ordering::Relaxed);
+                }
+                Some(out)
+            }
+            Err(e) => {
+                self.record_fallback(format!("quant Q8 gemm fallback: {e}"));
+                None
+            }
+        }
+    }
+
     pub fn record_concurrent_branch_op(&self) {
         self.concurrent_branch_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_zero_copy_op(&self, pack_us: u64, exec_us: u64, unpack_us: u64) {
+        self.zero_copy_ops.fetch_add(1, Ordering::Relaxed);
+        if pack_us > 0 {
+            self.pack_us.fetch_add(pack_us, Ordering::Relaxed);
+        }
+        if exec_us > 0 {
+            self.exec_us.fetch_add(exec_us, Ordering::Relaxed);
+        }
+        if unpack_us > 0 {
+            self.unpack_us.fetch_add(unpack_us, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_quant_op(&self) {
+        self.quant_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_fused_ffn_op(&self) {
+        self.fused_ffn_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_cpu_moe_op(&self) {
+        self.cpu_moe_ops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_handoff_us(&self, us: u64) {
+        if us > 0 {
+            self.handoff_us.fetch_add(us, Ordering::Relaxed);
+        }
     }
 
     pub fn record_shared_expert_op(&self) {
@@ -1244,6 +1427,41 @@ impl NpuSession {
         }
     }
 
+    /// Record a per-matrix numerical guard decline (e.g. `bfp16ebs8` outlier clipping).
+    ///
+    /// Opens the circuit breaker once `consecutive_fallbacks` reaches `max_consecutive_fallbacks`
+    /// so outlier-heavy models fail fast back to the GPU instead of paying CPU FP16 dequantization
+    /// across every layer.
+    pub fn record_numerical_decline(&self, reason: impl Into<String>) {
+        self.fallback_count.fetch_add(1, Ordering::Relaxed);
+        let consec = self.consecutive_fallbacks.fetch_add(1, Ordering::AcqRel) + 1;
+        let max_f = self.config.max_consecutive_fallbacks;
+        let r = reason.into();
+        tracing::debug!(reason = %r, consecutive = consec, "NPU numerical guard declined matrix; falling back to GPU");
+        if max_f > 0 && consec >= max_f && !self.circuit_open.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                consecutive = consec,
+                limit = max_f,
+                "NPU numerical guard rejected consecutive layers; pinning outlier-heavy model to GPU"
+            );
+        }
+        if let Ok(mut slot) = self.fallback_reason.lock() {
+            *slot = Some(r);
+        }
+    }
+
+    pub fn is_weight_rejected(&self, key: u64) -> bool {
+        self.rejected_weight_keys
+            .lock()
+            .is_ok_and(|g| g.contains(&key))
+    }
+
+    pub fn mark_weight_rejected(&self, key: u64) {
+        if let Ok(mut g) = self.rejected_weight_keys.lock() {
+            g.insert(key);
+        }
+    }
+
     pub fn record_fallback(&self, reason: impl Into<String>) {
         self.fallback_count.fetch_add(1, Ordering::Relaxed);
         let consec = self.consecutive_fallbacks.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1274,9 +1492,20 @@ impl NpuSession {
         self.concurrent_branch_ops.store(0, Ordering::Relaxed);
         self.shared_expert_ops.store(0, Ordering::Relaxed);
         self.overflow_layer_ops.store(0, Ordering::Relaxed);
+        self.zero_copy_ops.store(0, Ordering::Relaxed);
+        self.quant_ops.store(0, Ordering::Relaxed);
+        self.fused_ffn_ops.store(0, Ordering::Relaxed);
+        self.cpu_moe_ops.store(0, Ordering::Relaxed);
+        self.pack_us.store(0, Ordering::Relaxed);
+        self.handoff_us.store(0, Ordering::Relaxed);
+        self.exec_us.store(0, Ordering::Relaxed);
+        self.unpack_us.store(0, Ordering::Relaxed);
         self.reset_circuit();
         if let Ok(mut slot) = self.fallback_reason.lock() {
             *slot = None;
+        }
+        if let Ok(mut rej) = self.rejected_weight_keys.lock() {
+            rej.clear();
         }
     }
 
@@ -1314,6 +1543,14 @@ impl NpuSession {
             shared_expert_ops: self.shared_expert_ops.load(Ordering::Relaxed),
             overflow_layer_ops: self.overflow_layer_ops.load(Ordering::Relaxed),
             npu_measured_gflops: f64::from_bits(self.measured_gflops_bits.load(Ordering::Relaxed)),
+            zero_copy_ops: self.zero_copy_ops.load(Ordering::Relaxed),
+            quant_ops: self.quant_ops.load(Ordering::Relaxed),
+            fused_ffn_ops: self.fused_ffn_ops.load(Ordering::Relaxed),
+            cpu_moe_ops: self.cpu_moe_ops.load(Ordering::Relaxed),
+            pack_us: self.pack_us.load(Ordering::Relaxed),
+            handoff_us: self.handoff_us.load(Ordering::Relaxed),
+            exec_us: self.exec_us.load(Ordering::Relaxed),
+            unpack_us: self.unpack_us.load(Ordering::Relaxed),
         }
     }
 }

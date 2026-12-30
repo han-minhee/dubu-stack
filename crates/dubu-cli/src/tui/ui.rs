@@ -921,13 +921,30 @@ fn render_system(frame: &mut Frame, app: &AppState, area: Rect) {
     let live_npu_suffix = if app.server.reachable
         && (app.server.npu_gemm_ops > 0
             || app.server.npu_fallbacks > 0
-            || app.server.npu_measured_gflops > 0.0)
+            || app.server.npu_measured_gflops > 0.0
+            || app.server.npu_zero_copy_ops > 0
+            || app.server.npu_quant_ops > 0
+            || app.server.npu_fused_ffn_ops > 0
+            || app.server.npu_cpu_moe_ops > 0)
     {
-        Some(format!(
+        let mut s = format!(
             " · {} ops · {:.2} TF/s",
             app.server.npu_gemm_ops,
             app.server.npu_measured_gflops / 1000.0
-        ))
+        );
+        if app.server.npu_zero_copy_ops > 0 {
+            s.push_str(&format!(" · zc {}", app.server.npu_zero_copy_ops));
+        }
+        if app.server.npu_quant_ops > 0 {
+            s.push_str(&format!(" · q {}", app.server.npu_quant_ops));
+        }
+        if app.server.npu_fused_ffn_ops > 0 {
+            s.push_str(&format!(" · ffn {}", app.server.npu_fused_ffn_ops));
+        }
+        if app.server.npu_cpu_moe_ops > 0 {
+            s.push_str(&format!(" · moe {}", app.server.npu_cpu_moe_ops));
+        }
+        Some(s)
     } else {
         None
     };

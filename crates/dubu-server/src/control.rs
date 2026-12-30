@@ -417,6 +417,14 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
         npu_shared_expert_ops,
         npu_overflow_ops,
         npu_weight_cache_bytes,
+        npu_zero_copy_ops,
+        npu_quant_ops,
+        npu_fused_ffn_ops,
+        npu_cpu_moe_ops,
+        npu_pack_us,
+        npu_handoff_us,
+        npu_exec_us,
+        npu_unpack_us,
     ) = {
         let slots = state
             .slots
@@ -429,6 +437,14 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
         let mut shared_ops = 0u64;
         let mut overflow_ops = 0u64;
         let mut cache_bytes = 0u64;
+        let mut zero_copy_ops = 0u64;
+        let mut quant_ops = 0u64;
+        let mut fused_ffn_ops = 0u64;
+        let mut cpu_moe_ops = 0u64;
+        let mut pack_us = 0u64;
+        let mut handoff_us = 0u64;
+        let mut exec_us = 0u64;
+        let mut unpack_us = 0u64;
         for s in slots.values() {
             if let Some(ref eng) = s.engine {
                 let st = eng.npu.stats();
@@ -441,6 +457,14 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
                 shared_ops = shared_ops.saturating_add(st.shared_expert_ops);
                 overflow_ops = overflow_ops.saturating_add(st.overflow_layer_ops);
                 cache_bytes = cache_bytes.saturating_add(eng.npu.weight_cache_used_bytes());
+                zero_copy_ops = zero_copy_ops.saturating_add(st.zero_copy_ops);
+                quant_ops = quant_ops.saturating_add(st.quant_ops);
+                fused_ffn_ops = fused_ffn_ops.saturating_add(st.fused_ffn_ops);
+                cpu_moe_ops = cpu_moe_ops.saturating_add(st.cpu_moe_ops);
+                pack_us = pack_us.saturating_add(st.pack_us);
+                handoff_us = handoff_us.saturating_add(st.handoff_us);
+                exec_us = exec_us.saturating_add(st.exec_us);
+                unpack_us = unpack_us.saturating_add(st.unpack_us);
             }
         }
         (
@@ -451,6 +475,14 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             shared_ops,
             overflow_ops,
             cache_bytes,
+            zero_copy_ops,
+            quant_ops,
+            fused_ffn_ops,
+            cpu_moe_ops,
+            pack_us,
+            handoff_us,
+            exec_us,
+            unpack_us,
         )
     };
     Json(json!({
@@ -471,6 +503,14 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             "shared_expert_ops": npu_shared_expert_ops,
             "overflow_layer_ops": npu_overflow_ops,
             "weight_cache_used_bytes": npu_weight_cache_bytes,
+            "zero_copy_ops": npu_zero_copy_ops,
+            "quant_ops": npu_quant_ops,
+            "fused_ffn_ops": npu_fused_ffn_ops,
+            "cpu_moe_ops": npu_cpu_moe_ops,
+            "pack_us": npu_pack_us,
+            "handoff_us": npu_handoff_us,
+            "exec_us": npu_exec_us,
+            "unpack_us": npu_unpack_us,
         },
         "stack": {
             "max_concurrent_requests": state.server_cfg.max_concurrent_requests,

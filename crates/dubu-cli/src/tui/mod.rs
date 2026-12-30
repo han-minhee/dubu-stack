@@ -785,6 +785,14 @@ mod tests {
             npu_concurrent_ops: 12,
             npu_measured_gflops: 19660.0,
             npu_fallbacks: 0,
+            npu_zero_copy_ops: 0,
+            npu_quant_ops: 0,
+            npu_fused_ffn_ops: 0,
+            npu_cpu_moe_ops: 0,
+            npu_pack_us: 0,
+            npu_handoff_us: 0,
+            npu_exec_us: 0,
+            npu_unpack_us: 0,
         };
         let models = vec![
             assess_model(

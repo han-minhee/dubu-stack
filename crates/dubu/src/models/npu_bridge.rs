@@ -7,18 +7,23 @@
 use std::sync::Arc;
 
 use crate::core::{
-    DType, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedU2I8, RepackedU2I8_64, RepackedU3Sliced,
-    RepackedU8H, RepackedUProg24, RepackedUProg45, RepackedUProg46, RepackedURes24,
-    RepackedUSpq3Ldlq, dequantize_q4_0_row, dequantize_q4_k_row, dequantize_q8_0_row,
-    dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row, dequantize_repacked_q6_k_row,
-    dequantize_u2_i8_64_row, dequantize_u2_i8_row, dequantize_u3_sliced_row, dequantize_u8_h_row,
-    dequantize_uprog24_row, dequantize_uprog45_row, dequantize_uprog46_row, dequantize_ures24_row,
-    dequantize_uspq3_ldlq_row, f16_bits_to_f32, f32_to_f16_bits, fwht_blocks32,
+    DType, NpuZeroCopyKind, RepackedQ4K, RepackedQ5K, RepackedQ6K, RepackedU2I8, RepackedU2I8_64,
+    RepackedU3Sliced, RepackedU8H, RepackedUProg24, RepackedUProg45, RepackedUProg46,
+    RepackedURes24, RepackedUSpq3Ldlq, dequantize_q4_0_row, dequantize_q4_k_row,
+    dequantize_q8_0_row, dequantize_repacked_q4_k_row, dequantize_repacked_q5_k_row,
+    dequantize_repacked_q6_k_row, dequantize_u2_i8_64_row, dequantize_u2_i8_row,
+    dequantize_u3_sliced_row, dequantize_u8_h_row, dequantize_uprog24_row, dequantize_uprog45_row,
+    dequantize_uprog46_row, dequantize_ures24_row, dequantize_uspq3_ldlq_row, f16_bits_to_f32,
+    f32_to_f16_bits, fwht_blocks32,
 };
 use crate::kernels::{Device, GpuBuffer};
+use crate::models::config::{FfnActivation, ModelConfig};
 use crate::npu::NpuSession;
 use half::bf16;
 use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::models::scratch::WeightMatrix;
 
@@ -516,6 +521,270 @@ fn read_x_for_npu(
     Some(x_h)
 }
 
+fn quant_graphs_enabled() -> bool {
+    std::env::var_os("DUBU_NPU_QUANT_GRAPHS").is_none_or(|v| v != "0")
+}
+
+enum QuantWeightPayload {
+    Q4 {
+        q4_packed: Arc<Vec<u8>>,
+        scales_f16: Arc<Vec<u16>>,
+        block_size: usize,
+    },
+    Q8 {
+        q8: Arc<Vec<i8>>,
+        scales_f16: Arc<Vec<u16>>,
+        block_size: usize,
+    },
+}
+
+impl QuantWeightPayload {
+    fn byte_len(&self) -> u64 {
+        match self {
+            Self::Q4 {
+                q4_packed,
+                scales_f16,
+                ..
+            } => (q4_packed.len() as u64).saturating_add((scales_f16.len() as u64) * 2),
+            Self::Q8 { q8, scales_f16, .. } => {
+                (q8.len() as u64).saturating_add((scales_f16.len() as u64) * 2)
+            }
+        }
+    }
+
+    fn clone_handles(&self) -> Self {
+        match self {
+            Self::Q4 {
+                q4_packed,
+                scales_f16,
+                block_size,
+            } => Self::Q4 {
+                q4_packed: Arc::clone(q4_packed),
+                scales_f16: Arc::clone(scales_f16),
+                block_size: *block_size,
+            },
+            Self::Q8 {
+                q8,
+                scales_f16,
+                block_size,
+            } => Self::Q8 {
+                q8: Arc::clone(q8),
+                scales_f16: Arc::clone(scales_f16),
+                block_size: *block_size,
+            },
+        }
+    }
+}
+
+struct QuantWeightCache {
+    used_bytes: u64,
+    entries: HashMap<u64, QuantWeightPayload>,
+    order: VecDeque<u64>,
+}
+
+impl QuantWeightCache {
+    fn get(&mut self, key: u64) -> Option<QuantWeightPayload> {
+        let val = self.entries.get(&key)?.clone_handles();
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: u64, payload: QuantWeightPayload, max_bytes: u64) {
+        let bytes = payload.byte_len();
+        if max_bytes == 0 || bytes > max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.byte_len());
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.used_bytes.saturating_add(bytes) > max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.byte_len());
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.entries.insert(key, payload);
+        self.order.push_back(key);
+    }
+}
+
+fn extract_q8_0_compact(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+) -> Result<(Vec<i8>, Vec<u16>), String> {
+    if !cols.is_multiple_of(32) {
+        return Err("Q8_0 cols must be divisible by 32".into());
+    }
+    let blocks_per_row = cols / 32;
+    if qs_row_stride_u32 < blocks_per_row * 8 || scales_per_row_u32 < blocks_per_row.div_ceil(2) {
+        return Err("Q8_0SoA stride smaller than row layout".into());
+    }
+    let qs_h = dev.read_u32(qs).map_err(|e| e.to_string())?;
+    let sc_h = dev.read_u32(scales).map_err(|e| e.to_string())?;
+    if qs_h.len() < rows * qs_row_stride_u32 || sc_h.len() < rows * scales_per_row_u32 {
+        return Err("Q8_0SoA buffer smaller than declared matrix".into());
+    }
+    let mut w_q8 = vec![0i8; rows * cols];
+    let mut w_scales = vec![0u16; rows * blocks_per_row];
+    w_q8.par_chunks_mut(cols)
+        .zip(w_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(r, (q_dst, s_dst))| {
+            let q_row = &qs_h[r * qs_row_stride_u32..];
+            let s_row = &sc_h[r * scales_per_row_u32..];
+            for blk in 0..blocks_per_row {
+                let sw = s_row[blk / 2];
+                s_dst[blk] = if blk % 2 == 0 {
+                    (sw & 0xFFFF) as u16
+                } else {
+                    (sw >> 16) as u16
+                };
+                let dst_blk = &mut q_dst[blk * 32..(blk + 1) * 32];
+                for w in 0..8 {
+                    let bytes = q_row[blk * 8 + w].to_le_bytes();
+                    dst_blk[w * 4] = bytes[0] as i8;
+                    dst_blk[w * 4 + 1] = bytes[1] as i8;
+                    dst_blk[w * 4 + 2] = bytes[2] as i8;
+                    dst_blk[w * 4 + 3] = bytes[3] as i8;
+                }
+            }
+        });
+    Ok((w_q8, w_scales))
+}
+
+fn extract_q4_0_compact(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    scales_per_row_u32: usize,
+) -> Result<(Vec<u8>, Vec<u16>), String> {
+    if !cols.is_multiple_of(32) {
+        return Err("Q4_0 cols must be divisible by 32".into());
+    }
+    let blocks_per_row = cols / 32;
+    if scales_per_row_u32 < blocks_per_row.div_ceil(2) {
+        return Err("Q4_0SoA scale stride smaller than row layout".into());
+    }
+    let qs_h = dev.read_u32(qs).map_err(|e| e.to_string())?;
+    let sc_h = dev.read_u32(scales).map_err(|e| e.to_string())?;
+    if qs_h.len() < rows * blocks_per_row * 4 || sc_h.len() < rows * scales_per_row_u32 {
+        return Err("Q4_0SoA buffer smaller than declared matrix".into());
+    }
+    let mut w_q4 = vec![0u8; rows * blocks_per_row * 16];
+    let mut w_scales = vec![0u16; rows * blocks_per_row];
+    w_q4.par_chunks_mut(blocks_per_row * 16)
+        .zip(w_scales.par_chunks_mut(blocks_per_row))
+        .enumerate()
+        .for_each(|(r, (q_dst, s_dst))| {
+            let q_row = &qs_h[r * blocks_per_row * 4..];
+            let s_row = &sc_h[r * scales_per_row_u32..];
+            for blk in 0..blocks_per_row {
+                let sw = s_row[blk / 2];
+                s_dst[blk] = if blk % 2 == 0 {
+                    (sw & 0xFFFF) as u16
+                } else {
+                    (sw >> 16) as u16
+                };
+                let dst_blk = &mut q_dst[blk * 16..(blk + 1) * 16];
+                for w in 0..4 {
+                    let bytes = q_row[blk * 4 + w].to_le_bytes();
+                    dst_blk[w * 4..w * 4 + 4].copy_from_slice(&bytes);
+                }
+            }
+        });
+    Ok((w_q4, w_scales))
+}
+
+fn get_cached_quant_payload(
+    dev: &Device,
+    session: &NpuSession,
+    weight: &WeightMatrix,
+) -> Option<QuantWeightPayload> {
+    static QUANT_CACHE: OnceLock<Mutex<QuantWeightCache>> = OnceLock::new();
+    let max_bytes = session
+        .config
+        .max_npu_ram_bytes
+        .unwrap_or(2 * 1024 * 1024 * 1024);
+    let key = weight_cache_key(weight);
+    let cache = QUANT_CACHE.get_or_init(|| {
+        Mutex::new(QuantWeightCache {
+            used_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    });
+    if let Ok(mut guard) = cache.lock()
+        && let Some(hit) = guard.get(key)
+    {
+        return Some(hit);
+    }
+    let built = match weight {
+        WeightMatrix::Q4_0SoA {
+            qs,
+            scales,
+            rows,
+            cols,
+            scales_per_row_u32,
+        } => {
+            let (q4, sc) =
+                extract_q4_0_compact(dev, qs, scales, *rows, *cols, *scales_per_row_u32).ok()?;
+            QuantWeightPayload::Q4 {
+                q4_packed: Arc::new(q4),
+                scales_f16: Arc::new(sc),
+                block_size: 32,
+            }
+        }
+        WeightMatrix::Q8_0SoA {
+            qs,
+            scales,
+            rows,
+            cols,
+            qs_row_stride_u32,
+            scales_per_row_u32,
+        } => {
+            let (q8, sc) = extract_q8_0_compact(
+                dev,
+                qs,
+                scales,
+                *rows,
+                *cols,
+                *qs_row_stride_u32,
+                *scales_per_row_u32,
+            )
+            .ok()?;
+            QuantWeightPayload::Q8 {
+                q8: Arc::new(q8),
+                scales_f16: Arc::new(sc),
+                block_size: 32,
+            }
+        }
+        _ => return None,
+    };
+    if max_bytes > 0
+        && built.byte_len() <= max_bytes
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(key, built.clone_handles(), max_bytes);
+    }
+    Some(built)
+}
+
 /// Execute a single linear projection split along the token (`M`) dimension concurrently across
 /// GPU (`[0..m_gpu]`) and NPU (`[m_gpu..batch]`) when calibrated throughput predicts overlap speedup.
 /// Returns `true` when executed via `M`-split, or `false` so the caller falls through cleanly.
@@ -544,20 +813,107 @@ pub fn try_linear_m_split_gpu_npu(
     let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
         return false;
     };
-    let Some(x_full) = read_x_for_npu(
+    let x_gpu_slice = dev.empty_f32(m_gpu * cols);
+    let out_gpu_slice = dev.empty_f32(m_gpu * rows);
+    crate::models::arch::copy_slice(dev, x, &x_gpu_slice, 0, 0, m_gpu * cols);
+
+    enum MSplitOutcome {
+        ZeroCopy(u64),
+        Host(Vec<f32>),
+        Failed,
+    }
+
+    let can_zero_copy = !(x_is_pre_fwht && weight.expects_fwht_input());
+    if can_zero_copy {
+        let x_npu_slice = dev.empty_f32(m_npu * cols);
+        let out_npu_slice = dev.empty_f32(m_npu * rows);
+        crate::models::arch::copy_slice(dev, x, &x_npu_slice, m_gpu * cols, 0, m_npu * cols);
+        // Ensure slice copies are visible before NPU reads `x_npu_slice` on the scoped thread.
+        let _ = dev.sync();
+        let outcome = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let t_zc = Instant::now();
+                if session
+                    .try_gemm_gpu_buffers(
+                        dev,
+                        &x_npu_slice,
+                        &out_npu_slice,
+                        &w_kn,
+                        m_npu,
+                        rows,
+                        cols,
+                    )
+                    .is_some_and(|ran| ran)
+                {
+                    return MSplitOutcome::ZeroCopy(t_zc.elapsed().as_micros() as u64);
+                }
+                let t_rd = Instant::now();
+                let x_npu = read_x_for_npu(dev, &x_npu_slice, m_npu, cols, false, false);
+                session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+                let Some(x_npu) = x_npu else {
+                    return MSplitOutcome::Failed;
+                };
+                match session.try_gemm_f32_with_f16_weights_split(
+                    weight.dtype(),
+                    &x_npu,
+                    &w_kn,
+                    m_npu,
+                    rows,
+                    cols,
+                ) {
+                    Some(res) => MSplitOutcome::Host(res),
+                    None => MSplitOutcome::Failed,
+                }
+            });
+            if x_is_pre_fwht {
+                weight.linear_pre_fwht(dev, &x_gpu_slice, &out_gpu_slice, partial_scratch, m_gpu);
+            } else {
+                weight.linear(dev, &x_gpu_slice, &out_gpu_slice, partial_scratch, m_gpu);
+            }
+            let _ = dev.sync();
+            h.join().unwrap_or(MSplitOutcome::Failed)
+        });
+        return match outcome {
+            MSplitOutcome::ZeroCopy(_us) => {
+                crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
+                crate::models::arch::copy_slice(
+                    dev,
+                    &out_npu_slice,
+                    out,
+                    0,
+                    m_gpu * rows,
+                    m_npu * rows,
+                );
+                session.record_concurrent_branch_op();
+                true
+            }
+            MSplitOutcome::Host(res_npu) => {
+                crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
+                let t_up = Instant::now();
+                let tmp_npu = dev.create_f32(&res_npu);
+                crate::models::arch::copy_slice(dev, &tmp_npu, out, 0, m_gpu * rows, res_npu.len());
+                session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+                session.record_concurrent_branch_op();
+                true
+            }
+            MSplitOutcome::Failed => false,
+        };
+    }
+
+    let t_rd = Instant::now();
+    let x_full = read_x_for_npu(
         dev,
         x,
         batch,
         cols,
         x_is_pre_fwht,
         weight.expects_fwht_input(),
-    ) else {
+    );
+    session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+    let Some(x_full) = x_full else {
         return false;
     };
     let x_npu = &x_full[m_gpu * cols..batch * cols];
-    let x_gpu_slice = dev.empty_f32(m_gpu * cols);
-    let out_gpu_slice = dev.empty_f32(m_gpu * rows);
-    crate::models::arch::copy_slice(dev, x, &x_gpu_slice, 0, 0, m_gpu * cols);
 
     let npu_res: Option<Vec<f32>> = std::thread::scope(|s| {
         let h = s.spawn(|| {
@@ -582,8 +938,10 @@ pub fn try_linear_m_split_gpu_npu(
         return false;
     };
     crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
+    let t_up = Instant::now();
     let tmp_npu = dev.create_f32(&res_npu);
     crate::models::arch::copy_slice(dev, &tmp_npu, out, 0, m_gpu * rows, res_npu.len());
+    session.record_handoff_us(t_up.elapsed().as_micros() as u64);
     session.record_concurrent_branch_op();
     true
 }
@@ -601,6 +959,60 @@ pub fn try_linear_npu(
 ) -> bool {
     let rows = weight.rows();
     let cols = weight.cols();
+
+    // Native quantized weight path (avoids 4x FP16 weight expansion when backend supports it).
+    if !x_is_pre_fwht
+        && quant_graphs_enabled()
+        && matches!(
+            weight,
+            WeightMatrix::Q4_0SoA { .. } | WeightMatrix::Q8_0SoA { .. }
+        )
+        && session.supports_quantized_gemm(weight.dtype())
+        && session.should_offload_prefill_gemm(weight.dtype(), batch, rows, cols)
+        && let Some(payload) = get_cached_quant_payload(dev, session, weight)
+    {
+        let t_rd = Instant::now();
+        let x_h = read_x_for_npu(dev, x, batch, cols, false, false);
+        session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+        if let Some(x_h) = x_h {
+            let res = match payload {
+                QuantWeightPayload::Q4 {
+                    q4_packed,
+                    scales_f16,
+                    block_size,
+                } => session.try_gemm_f32_with_q4_weights(
+                    &x_h,
+                    &q4_packed,
+                    &scales_f16,
+                    batch,
+                    rows,
+                    cols,
+                    block_size,
+                ),
+                QuantWeightPayload::Q8 {
+                    q8,
+                    scales_f16,
+                    block_size,
+                } => session.try_gemm_f32_with_q8_weights(
+                    &x_h,
+                    &q8,
+                    &scales_f16,
+                    batch,
+                    rows,
+                    cols,
+                    block_size,
+                ),
+            };
+            if let Some(res) = res {
+                let t_up = Instant::now();
+                let tmp = dev.create_f32(&res);
+                crate::models::arch::copy_slice(dev, &tmp, out, 0, 0, res.len());
+                session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+                return true;
+            }
+        }
+    }
+
     let check_dtype = if session.supports_f16_gemm() {
         DType::F16
     } else {
@@ -611,6 +1023,10 @@ pub fn try_linear_npu(
     }
 
     if session.supports_f16_gemm() {
+        let wkey = weight_cache_key(weight);
+        if session.is_weight_rejected(wkey) {
+            return false;
+        }
         let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
             return false;
         };
@@ -621,22 +1037,30 @@ pub fn try_linear_npu(
         {
             return true;
         }
-        let Some(x_h) = read_x_for_npu(
+        let t_rd = Instant::now();
+        let x_h = read_x_for_npu(
             dev,
             x,
             batch,
             cols,
             x_is_pre_fwht,
             weight.expects_fwht_input(),
-        ) else {
+        );
+        session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+        let Some(x_h) = x_h else {
             return false;
         };
         if let Some(res) =
             session.try_gemm_f32_with_f16_weights(weight.dtype(), &x_h, &w_kn, batch, rows, cols)
         {
+            let t_up = Instant::now();
             let tmp = dev.create_f32(&res);
             crate::models::arch::copy_slice(dev, &tmp, out, 0, 0, res.len());
+            session.record_handoff_us(t_up.elapsed().as_micros() as u64);
             return true;
+        }
+        if !session.is_circuit_open() {
+            session.mark_weight_rejected(wkey);
         }
         return false;
     }
@@ -732,49 +1156,128 @@ pub fn linear_pair_gpu_npu(
                 >= session.calibration.npu_prefill_gflops * 0.30;
 
         if gpu_competitive {
-            if let (Some(wb_kn), Some(x_h)) = (
-                get_cached_kn_f16(dev, session, w_b),
-                read_x_for_npu(
+            if let Some(wb_kn) = get_cached_kn_f16(dev, session, w_b) {
+                let can_zero_copy = !(x_is_pre_fwht && w_b.expects_fwht_input());
+                if can_zero_copy && session.capability.zero_copy != NpuZeroCopyKind::None {
+                    let _ = dev.sync();
+                    enum BranchOutcome {
+                        ZeroCopy(u64),
+                        Host(Vec<f32>),
+                        Failed,
+                    }
+                    let outcome = std::thread::scope(|s| {
+                        let handle = s.spawn(|| {
+                            let t_zc = Instant::now();
+                            if session
+                                .try_gemm_gpu_buffers(
+                                    dev,
+                                    x,
+                                    out_b,
+                                    &wb_kn,
+                                    batch,
+                                    w_b.rows(),
+                                    w_b.cols(),
+                                )
+                                .is_some_and(|ran| ran)
+                            {
+                                return BranchOutcome::ZeroCopy(t_zc.elapsed().as_micros() as u64);
+                            }
+                            let t_rd = Instant::now();
+                            let x_h = read_x_for_npu(dev, x, batch, w_b.cols(), false, false);
+                            session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+                            let Some(x_h) = x_h else {
+                                return BranchOutcome::Failed;
+                            };
+                            match session.try_gemm_f32_with_f16_weights_split(
+                                w_b.dtype(),
+                                &x_h,
+                                &wb_kn,
+                                batch,
+                                w_b.rows(),
+                                w_b.cols(),
+                            ) {
+                                Some(res_b) => BranchOutcome::Host(res_b),
+                                None => BranchOutcome::Failed,
+                            }
+                        });
+                        if x_is_pre_fwht {
+                            w_a.linear_pre_fwht(dev, x, out_a, partial_scratch, batch);
+                        } else {
+                            w_a.linear(dev, x, out_a, partial_scratch, batch);
+                        }
+                        let _ = dev.sync();
+                        handle.join().unwrap_or(BranchOutcome::Failed)
+                    });
+                    match outcome {
+                        BranchOutcome::ZeroCopy(_us) => {
+                            session.record_concurrent_branch_op();
+                            return;
+                        }
+                        BranchOutcome::Host(res_b) => {
+                            let t_up = Instant::now();
+                            let tmp_b = dev.create_f32(&res_b);
+                            crate::models::arch::copy_slice(dev, &tmp_b, out_b, 0, 0, res_b.len());
+                            session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+                            session.record_concurrent_branch_op();
+                            return;
+                        }
+                        BranchOutcome::Failed => {
+                            // `w_a` already executed on GPU; finish `w_b` on GPU and return.
+                            if x_is_pre_fwht {
+                                w_b.linear_pre_fwht(dev, x, out_b, partial_scratch, batch);
+                            } else {
+                                w_b.linear(dev, x, out_b, partial_scratch, batch);
+                            }
+                            return;
+                        }
+                    }
+                }
+                let t_rd = Instant::now();
+                let x_h = read_x_for_npu(
                     dev,
                     x,
                     batch,
                     w_b.cols(),
                     x_is_pre_fwht,
                     w_b.expects_fwht_input(),
-                ),
-            ) {
-                let npu_res: Option<Vec<f32>> = std::thread::scope(|s| {
-                    let handle = s.spawn(|| {
-                        session.try_gemm_f32_with_f16_weights_split(
-                            w_b.dtype(),
-                            &x_h,
-                            &wb_kn,
-                            batch,
-                            w_b.rows(),
-                            w_b.cols(),
-                        )
+                );
+                session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+                if let Some(x_h) = x_h {
+                    let npu_res: Option<Vec<f32>> = std::thread::scope(|s| {
+                        let handle = s.spawn(|| {
+                            session.try_gemm_f32_with_f16_weights_split(
+                                w_b.dtype(),
+                                &x_h,
+                                &wb_kn,
+                                batch,
+                                w_b.rows(),
+                                w_b.cols(),
+                            )
+                        });
+                        if x_is_pre_fwht {
+                            w_a.linear_pre_fwht(dev, x, out_a, partial_scratch, batch);
+                        } else {
+                            w_a.linear(dev, x, out_a, partial_scratch, batch);
+                        }
+                        let _ = dev.sync();
+                        handle.join().ok().flatten()
                     });
-                    if x_is_pre_fwht {
-                        w_a.linear_pre_fwht(dev, x, out_a, partial_scratch, batch);
-                    } else {
-                        w_a.linear(dev, x, out_a, partial_scratch, batch);
+                    if let Some(res_b) = npu_res {
+                        let t_up = Instant::now();
+                        let tmp_b = dev.create_f32(&res_b);
+                        crate::models::arch::copy_slice(dev, &tmp_b, out_b, 0, 0, res_b.len());
+                        session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+                        session.record_concurrent_branch_op();
+                        return;
                     }
-                    let _ = dev.sync();
-                    handle.join().ok().flatten()
-                });
-                if let Some(res_b) = npu_res {
-                    let tmp_b = dev.create_f32(&res_b);
-                    crate::models::arch::copy_slice(dev, &tmp_b, out_b, 0, 0, res_b.len());
-                    session.record_concurrent_branch_op();
+                    // `w_a` already executed on GPU; finish `w_b` on GPU and return.
+                    if x_is_pre_fwht {
+                        w_b.linear_pre_fwht(dev, x, out_b, partial_scratch, batch);
+                    } else {
+                        w_b.linear(dev, x, out_b, partial_scratch, batch);
+                    }
                     return;
                 }
-                // `w_a` already executed on GPU; finish `w_b` on GPU and return.
-                if x_is_pre_fwht {
-                    w_b.linear_pre_fwht(dev, x, out_b, partial_scratch, batch);
-                } else {
-                    w_b.linear(dev, x, out_b, partial_scratch, batch);
-                }
-                return;
             }
         } else if w_a.rows() == w_b.rows()
             && w_a.cols() == w_b.cols()
@@ -893,13 +1396,283 @@ pub fn run_shared_expert_host(
     Some(out)
 }
 
+/// Execute a dense FFN (`Gate + Up -> SwiGLU/GeGLU -> Down`) in a single host/NPU round-trip
+/// (one activation read, one output upload) backed by [`crate::npu::subgraph::NpuFusedFfnSubgraph`].
+///
+/// Returns `true` when executed on the NPU and written into `out_buf`, or `false` to fall back.
+#[allow(clippy::too_many_arguments)]
+pub fn try_ffn_npu_fused(
+    dev: &Device,
+    session: &NpuSession,
+    cfg: &ModelConfig,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    down: &WeightMatrix,
+    inp: &GpuBuffer,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    x_is_pre_fwht: bool,
+) -> bool {
+    let use_geglu = match cfg.frontier.ffn_activation {
+        FfnActivation::SwiGlu => false,
+        FfnActivation::GeGlu => true,
+        _ => return false,
+    };
+    let inter = gate.rows();
+    let hidden = gate.cols();
+    if batch <= 1
+        || hidden == 0
+        || inter == 0
+        || !session.supports_f16_gemm()
+        || up.rows() != inter
+        || up.cols() != hidden
+        || down.cols() != inter
+        || down.rows() == 0
+        || gate.expects_fwht_input() != up.expects_fwht_input()
+        || !session.should_offload_prefill_gemm(DType::F16, batch, inter, hidden)
+        || !session.should_offload_prefill_gemm(DType::F16, batch, inter * 2, hidden)
+        || !session.should_offload_prefill_gemm(DType::F16, batch, down.rows(), inter)
+        || out_buf.len < batch * down.rows()
+    {
+        return false;
+    }
+    let _subgraph = crate::npu::subgraph::NpuFusedFfnSubgraph::for_ffn_block(
+        "fused_ffn",
+        hidden as u32,
+        inter as u32,
+        &session.capability.arch_id,
+        session.capability.estimated_tops.max(0.1),
+        215.0e9,
+    );
+    let (Some(wg), Some(wu), Some(wd)) = (
+        get_cached_kn_f16(dev, session, gate),
+        get_cached_kn_f16(dev, session, up),
+        get_cached_kn_f16(dev, session, down),
+    ) else {
+        return false;
+    };
+    let t_rd = Instant::now();
+    let x_h = read_x_for_npu(
+        dev,
+        inp,
+        batch,
+        hidden,
+        x_is_pre_fwht,
+        gate.expects_fwht_input(),
+    );
+    session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+    let Some(x_h) = x_h else {
+        return false;
+    };
+    let Some((mut g_out, u_out)) =
+        session.try_gemm_dual_f32_with_f16_weights(&x_h, &wg, &wu, batch, inter, hidden)
+    else {
+        return false;
+    };
+    if use_geglu {
+        g_out
+            .par_iter_mut()
+            .zip(u_out.par_iter())
+            .for_each(|(g, &u)| {
+                *g = gelu_tanh_f32(*g) * u;
+            });
+    } else {
+        g_out
+            .par_iter_mut()
+            .zip(u_out.par_iter())
+            .for_each(|(g, &u)| {
+                let gv = *g;
+                *g = (gv / (1.0 + (-gv).exp())) * u;
+            });
+    }
+    let Some(out_h) =
+        session.try_gemm_f32_with_f16_weights(down.dtype(), &g_out, &wd, batch, down.rows(), inter)
+    else {
+        return false;
+    };
+    if out_h.len() > out_buf.len {
+        return false;
+    }
+    let t_up = Instant::now();
+    let tmp = dev.create_f32(&out_h);
+    crate::models::arch::copy_slice(dev, &tmp, out_buf, 0, 0, out_h.len());
+    session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+    session.record_fused_ffn_op();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{
         NpuMode, NpuOffloadConfig, quantize_u3_sliced, quantize_u8_h, quantize_uprog24,
     };
-    use crate::kernels::BackendPreference;
+    use crate::kernels::{BackendPreference, activation};
+    use crate::models::config::{FrontierConfig, ModelArch};
+    use crate::npu::subgraph::NpuFusedFfnSubgraph;
+
+    fn test_ffn_cfg(hidden: usize, inter: usize, act: FfnActivation) -> ModelConfig {
+        let mut frontier = FrontierConfig::default();
+        frontier.ffn_activation = act;
+        ModelConfig {
+            arch: ModelArch::Qwen4,
+            n_layers: 1,
+            hidden_size: hidden,
+            intermediate_size: inter,
+            expert_intermediate_size: 0,
+            n_heads: 4,
+            n_kv_heads: 4,
+            head_dim: hidden / 4,
+            vocab_size: 16,
+            max_context_len: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_neox: true,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            n_experts: 0,
+            n_experts_used: 0,
+            frontier,
+        }
+    }
+
+    #[test]
+    fn try_ffn_npu_fused_matches_reference_and_gpu_swiglu_and_geglu() {
+        let dev = Device::init(BackendPreference::Auto).unwrap();
+        let (batch, hidden, inter) = (16usize, 64usize, 128usize);
+        let wg: Vec<f32> = (0..inter * hidden)
+            .map(|i| (((i * 11 + 3) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let wu: Vec<f32> = (0..inter * hidden)
+            .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.02)
+            .collect();
+        let wd: Vec<f32> = (0..hidden * inter)
+            .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.02)
+            .collect();
+        let x: Vec<f32> = (0..batch * hidden)
+            .map(|i| (((i * 7 + 1) % 29) as f32 - 14.0) * 0.03)
+            .collect();
+
+        let wg_m = WeightMatrix::F32 {
+            buf: dev.create_f32(&wg),
+            rows: inter,
+            cols: hidden,
+        };
+        let wu_m = WeightMatrix::F32 {
+            buf: dev.create_f32(&wu),
+            rows: inter,
+            cols: hidden,
+        };
+        let wd_m = WeightMatrix::F32 {
+            buf: dev.create_f32(&wd),
+            rows: hidden,
+            cols: inter,
+        };
+        let x_buf = dev.create_f32(&x);
+        let out_npu = dev.empty_f32(batch * hidden);
+        let out_gpu = dev.empty_f32(batch * hidden);
+        let g_buf = dev.empty_f32(batch * inter);
+        let u_buf = dev.empty_f32(batch * inter);
+        let partial = dev.empty_f32(batch * inter.max(hidden) * 4);
+
+        let session = NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Prefill,
+            prefill_min_batch: 8,
+            min_speedup_ratio: 1.0,
+            ..NpuOffloadConfig::default()
+        });
+
+        // SwiGLU parity against NpuFusedFfnSubgraph::eval_reference (identity RMSNorm via unit rows)
+        // and against GPU dense FFN.
+        let cfg_swiglu = test_ffn_cfg(hidden, inter, FfnActivation::SwiGlu);
+        assert!(try_ffn_npu_fused(
+            &dev,
+            &session,
+            &cfg_swiglu,
+            &wg_m,
+            &wu_m,
+            &wd_m,
+            &x_buf,
+            &out_npu,
+            batch,
+            false,
+        ));
+        wg_m.linear(&dev, &x_buf, &g_buf, &partial, batch);
+        wu_m.linear(&dev, &x_buf, &u_buf, &partial, batch);
+        activation::fused_swiglu(&dev, &g_buf, &u_buf, &g_buf, batch * inter);
+        wd_m.linear(&dev, &g_buf, &out_gpu, &partial, batch);
+
+        let y_npu = dev.read_f32(&out_npu).unwrap();
+        let y_gpu = dev.read_f32(&out_gpu).unwrap();
+        let max_err_swiglu = y_npu
+            .iter()
+            .zip(y_gpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_swiglu < 5e-3,
+            "SwiGLU fused FFN NPU vs GPU max_err={max_err_swiglu}"
+        );
+
+        // Also cross-check against NpuFusedFfnSubgraph::eval_reference on normalized input.
+        let ones = vec![1.0f32; hidden];
+        let mut x_normed = x.clone();
+        for row in x_normed.chunks_mut(hidden) {
+            let ms = row.iter().map(|v| v * v).sum::<f32>() / (hidden as f32);
+            let inv = 1.0 / (ms + 1e-6).sqrt();
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+        let xn_buf = dev.create_f32(&x_normed);
+        assert!(try_ffn_npu_fused(
+            &dev,
+            &session,
+            &cfg_swiglu,
+            &wg_m,
+            &wu_m,
+            &wd_m,
+            &xn_buf,
+            &out_npu,
+            batch,
+            false,
+        ));
+        let y_npu_norm = dev.read_f32(&out_npu).unwrap();
+        let y_ref = NpuFusedFfnSubgraph::eval_reference(&x, &ones, &wg, &wu, &wd, batch, 1e-6);
+        let ref_err = y_npu_norm
+            .iter()
+            .zip(y_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            ref_err < 2e-2,
+            "SwiGLU fused FFN NPU vs eval_reference max_err={ref_err}"
+        );
+
+        // GeGLU parity against GPU dense FFN.
+        let cfg_geglu = test_ffn_cfg(hidden, inter, FfnActivation::GeGlu);
+        assert!(try_ffn_npu_fused(
+            &dev, &session, &cfg_geglu, &wg_m, &wu_m, &wd_m, &x_buf, &out_npu, batch, false,
+        ));
+        wg_m.linear(&dev, &x_buf, &g_buf, &partial, batch);
+        wu_m.linear(&dev, &x_buf, &u_buf, &partial, batch);
+        activation::fused_geglu(&dev, &g_buf, &u_buf, &g_buf, batch * inter);
+        wd_m.linear(&dev, &g_buf, &out_gpu, &partial, batch);
+
+        let yg_npu = dev.read_f32(&out_npu).unwrap();
+        let yg_gpu = dev.read_f32(&out_gpu).unwrap();
+        let max_err_geglu = yg_npu
+            .iter()
+            .zip(yg_gpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_geglu < 5e-3,
+            "GeGLU fused FFN NPU vs GPU max_err={max_err_geglu}"
+        );
+        assert_eq!(session.stats().fused_ffn_ops, 3);
+    }
 
     fn upload_uprog24(dev: &Device, w: &[f32], rows: usize, cols: usize) -> WeightMatrix {
         let rep = quantize_uprog24(w, rows, cols).unwrap();

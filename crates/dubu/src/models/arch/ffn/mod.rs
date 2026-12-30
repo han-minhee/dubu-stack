@@ -1,12 +1,15 @@
 mod dense;
 mod loader;
 mod moe_blocksum;
+pub mod moe_cpu_simd;
 mod moe_packed;
 
 pub use dense::PackedMoeProf;
 pub use dense::apply_ffn_activation_gpu;
 pub use dense::gpu_forward_ffn;
 pub use dense::gpu_forward_ffn_ex;
+#[allow(unused_imports)]
+pub use dense::gpu_forward_ffn_with_npu;
 pub use loader::FrontierFfnWeights;
 pub use loader::load_frontier_ffn_weights;
 pub(crate) use moe_blocksum::packed_moe_supports_b1_blocksum;
