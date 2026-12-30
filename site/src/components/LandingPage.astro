@@ -15,12 +15,6 @@ interface Props {
 
 const { title, description, canonicalPath } = Astro.props;
 
-const catLabels: Record<string, string> = {
-  text: 'Text & MoE',
-  media: 'Image & Video',
-  audio: 'Audio & Embeddings',
-};
-
 const modelTabs = [
   { id: 'all', label: 'All' },
   { id: 'text', label: 'Text & MoE' },
@@ -65,70 +59,14 @@ const supportedModels = [
 ];
 
 const hardwareRows = [
-  {
-    name: 'AMD Strix Halo & Gorgon Halo',
-    os: 'Linux',
-    backends: ['ROCm HIP', 'XDNA 2 NPU'],
-    actionLabel: 'Use Linux / macOS install',
-    actionKind: 'install',
-    actionValue: 'unix',
-  },
-  {
-    name: 'AMD Radeon & Ryzen GPU',
-    os: 'Linux / Windows',
-    backends: ['ROCm HIP', 'WGPU', 'Vulkan'],
-    actionLabel: 'Use Linux / macOS install',
-    actionKind: 'install',
-    actionValue: 'unix',
-  },
-  {
-    name: 'Apple Silicon',
-    os: 'macOS',
-    backends: ['Metal', 'Apple ANE'],
-    actionLabel: 'Use Linux / macOS install',
-    actionKind: 'install',
-    actionValue: 'unix',
-  },
-  {
-    name: 'NVIDIA',
-    os: 'Linux / Windows',
-    backends: ['CUDA', 'WGPU'],
-    actionLabel: 'Use CUDA install',
-    actionKind: 'install',
-    actionValue: 'cuda',
-  },
-  {
-    name: 'NVIDIA DGX Spark',
-    os: 'Linux Arm64',
-    backends: ['CUDA', 'UMA'],
-    actionLabel: 'Use CUDA install',
-    actionKind: 'install',
-    actionValue: 'cuda',
-  },
-  {
-    name: 'Snapdragon X Series',
-    os: 'Windows Arm64',
-    backends: ['WGPU', 'Hexagon V81'],
-    actionLabel: 'Use Windows install',
-    actionKind: 'install',
-    actionValue: 'windows',
-  },
-  {
-    name: 'Intel GPU',
-    os: 'Windows / Linux',
-    backends: ['WGPU', 'Vulkan', 'Intel NPU'],
-    actionLabel: 'Use Linux / macOS install',
-    actionKind: 'install',
-    actionValue: 'unix',
-  },
-  {
-    name: 'Multi-node Cluster',
-    os: 'Linux / macOS / Windows',
-    backends: ['usb4-rdma', 'usb4-ip', 'TCP'],
-    actionLabel: 'Open Cluster snippet',
-    actionKind: 'code',
-    actionValue: 'cluster',
-  },
+  { name: 'AMD Strix Halo & Gorgon Halo', os: 'Linux', backends: ['ROCm HIP', 'XDNA 2 NPU'] },
+  { name: 'AMD Radeon & Ryzen GPU', os: 'Linux / Windows', backends: ['ROCm HIP', 'WGPU', 'Vulkan'] },
+  { name: 'Apple Silicon', os: 'macOS', backends: ['Metal', 'Apple ANE'] },
+  { name: 'NVIDIA', os: 'Linux / Windows', backends: ['CUDA', 'WGPU'] },
+  { name: 'NVIDIA DGX Spark', os: 'Linux Arm64', backends: ['CUDA', 'UMA'] },
+  { name: 'Snapdragon X Series', os: 'Windows Arm64', backends: ['WGPU', 'Hexagon V81'] },
+  { name: 'Intel GPU', os: 'Windows / Linux', backends: ['WGPU', 'Vulkan', 'Intel NPU'] },
+  { name: 'Multi-node Cluster', os: 'Linux / macOS / Windows', backends: ['usb4-rdma', 'usb4-ip', 'TCP'] },
 ];
 ---
 
@@ -139,8 +77,6 @@ const hardwareRows = [
   hideChrome={true}
   bodyClass="theme-dubu"
 >
-  <div class="dk-spine" aria-hidden="true"></div>
-
   <header class="dk-topbar" id="top">
     <div class="dk-wrap dk-topbar-inner">
       <a class="dk-brand" href={withBase('/')} rel="home">
@@ -200,32 +136,26 @@ const hardwareRows = [
           Text LLMs, image and video diffusion, speech, and embeddings in one engine.
         </p>
 
-        <div class="dk-hero-logo-wrap">
-          <button
-            type="button"
-            class="dk-logo-stage"
-            data-logo-toggle
-            aria-pressed="false"
-            aria-label="Toggle exploded stack view"
-          >
-            <svg class="dk-logo-layer dk-logo-layer--bottom" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
+        <div class="dk-hero-logo-wrap" aria-hidden="true">
+          <div class="dk-logo-stage" data-logo-parallax>
+            <svg class="dk-logo-layer dk-logo-layer--bottom" viewBox="0 0 128 128" focusable="false">
               <path class="dk-lg-bot-top" d="M20 79 L64 56 L108 79 L64 102 Z" />
               <path class="dk-lg-bot-left" d="M20 79 L64 102 L64 117 L20 94 Z" />
               <path class="dk-lg-bot-right" d="M64 102 L108 79 L108 94 L64 117 Z" />
             </svg>
-            <svg class="dk-logo-layer dk-logo-layer--mid" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
+            <svg class="dk-logo-layer dk-logo-layer--mid" viewBox="0 0 128 128" focusable="false">
               <path class="dk-lg-mid-top" d="M20 57 L64 34 L108 57 L64 80 Z" />
               <path class="dk-lg-mid-left" d="M20 57 L64 80 L64 95 L20 72 Z" />
               <path class="dk-lg-mid-right" d="M64 80 L108 57 L108 72 L64 95 Z" />
             </svg>
-            <svg class="dk-logo-layer dk-logo-layer--top" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
+            <svg class="dk-logo-layer dk-logo-layer--top" viewBox="0 0 128 128" focusable="false">
               <path class="dk-lg-top-top" d="M20 35 L64 12 L108 35 L64 58 Z" />
               <path class="dk-lg-top-left" d="M20 35 L64 58 L64 73 L20 50 Z" />
               <path class="dk-lg-top-right" d="M64 58 L108 35 L108 50 L64 73 Z" />
               <path class="dk-lg-top-rim" d="M21 35 L64 13 L107 35" />
             </svg>
-          </button>
-          <span class="dk-hero-logo-shadow" aria-hidden="true"></span>
+          </div>
+          <span class="dk-hero-logo-shadow"></span>
         </div>
 
         <div class="dk-hero-install">
@@ -234,7 +164,6 @@ const hardwareRows = [
 
         <div class="dk-hero-actions">
           <a class="dk-inline-link" href={withBase('/docs/')}>Read docs</a>
-          <a class="dk-inline-link" href="#benchmarks">View benchmarks</a>
         </div>
       </div>
 
@@ -245,7 +174,7 @@ const hardwareRows = [
         </li>
         <li data-reveal="split" style="--reveal-i: 1">
           <strong class="dk-point-main">One engine across N-tier hardware</strong>
-          <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
+          <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD, and HDD.</span>
         </li>
         <li data-reveal="split" style="--reveal-i: 2">
           <strong class="dk-point-main">B=64 serving built in</strong>
@@ -270,7 +199,7 @@ const hardwareRows = [
       <div class="dk-mod-head" data-reveal>
         <div>
           <h2 id="models-heading" class="dk-heading">Models</h2>
-          <p class="dk-section-lead">One runtime for text LLMs, MoE architectures, native image and video diffusion, TTS/STT speech, and embeddings.</p>
+          <p class="dk-section-lead">Text LLMs, MoE, image and video diffusion, speech, and embeddings.</p>
         </div>
         <div class="dk-head-links">
           <a class="dk-inline-link" href={withBase('/docs/serving/')}>Serving</a>
@@ -294,25 +223,17 @@ const hardwareRows = [
             ))}
             <span class="dk-tab-indicator" aria-hidden="true"></span>
           </div>
-          <div class="dk-cloud-meta">
-            <span class="dk-cloud-selected" aria-live="polite" data-model-selected hidden></span>
-            <span class="dk-cloud-count" aria-live="polite" data-model-count>{supportedModels.length} models</span>
-          </div>
+          <span class="dk-cloud-count" aria-live="polite" data-model-count>{supportedModels.length} models</span>
         </div>
 
         <ul class="dk-cloud-grid" aria-label="Supported models" data-reveal="wave">
           {supportedModels.map((m, idx) => (
-            <li data-model-cat={m.cat}>
-              <button
-                type="button"
-                class={m.featured ? 'dk-cloud-chip is-featured' : 'dk-cloud-chip'}
-                data-model-chip={m.name}
-                data-model-cat-label={catLabels[m.cat]}
-                aria-pressed="false"
-                style={`--chip-i: ${idx}`}
-              >
-                {m.name}
-              </button>
+            <li
+              class={m.featured ? 'dk-cloud-chip is-featured' : 'dk-cloud-chip'}
+              data-model-cat={m.cat}
+              style={`--chip-i: ${idx}`}
+            >
+              {m.name}
             </li>
           ))}
         </ul>
@@ -327,7 +248,7 @@ const hardwareRows = [
       <div class="dk-code-split">
         <div class="dk-code-aside" data-reveal>
           <h2 id="code-heading" class="dk-heading">Code</h2>
-          <p class="dk-section-lead">Drop-in CLI, OpenAI SDK, embedded Rust crate, and cluster launch.</p>
+          <p class="dk-section-lead">CLI, OpenAI SDK, embedded Rust crate, and clusters.</p>
           <a class="dk-inline-link" href={withBase('/docs/architecture/')}>Architecture</a>
         </div>
         <LiveCodeDeck />
@@ -338,30 +259,21 @@ const hardwareRows = [
   <section class="dk-band dk-section" id="hardware" aria-labelledby="hardware-heading">
     <div class="dk-wrap">
       <div class="dk-mod-head" data-reveal>
-        <div>
-          <h2 id="hardware-heading" class="dk-heading">Hardware</h2>
-          <p class="dk-section-lead">Select any target row to jump to its matching install command or cluster snippet.</p>
-        </div>
+        <h2 id="hardware-heading" class="dk-heading">Hardware</h2>
         <div class="dk-head-links">
           <a class="dk-inline-link" href={withBase('/docs/systems/')}>Systems</a>
           <a class="dk-inline-link" href={withBase('/docs/engine/device-matrix/')}>Device matrix</a>
         </div>
       </div>
 
-      <div class="dk-ledger" role="list" data-hw-ledger data-reveal="cascade">
+      <div class="dk-ledger" role="list" data-reveal="cascade">
         <div class="dk-ledger-head" aria-hidden="true">
           <span>Platform</span>
           <span>OS</span>
           <span>Backends</span>
-          <span>Setup</span>
         </div>
         {hardwareRows.map((hw, idx) => (
-          <div
-            class={idx === 0 ? 'dk-ledger-row is-selected' : 'dk-ledger-row'}
-            role="listitem"
-            data-hw-row
-            style={`--row-i: ${idx}`}
-          >
+          <div class="dk-ledger-row" role="listitem" style={`--row-i: ${idx}`}>
             <span class="dk-ledger-name">{hw.name}</span>
             <span class="dk-ledger-os">{hw.os}</span>
             <div class="dk-ledger-backends">
@@ -369,14 +281,6 @@ const hardwareRows = [
                 <code class="dk-backend-chip">{b}</code>
               ))}
             </div>
-            <button
-              type="button"
-              class="dk-ledger-action"
-              data-hw-action={hw.actionKind}
-              data-hw-value={hw.actionValue}
-            >
-              {hw.actionLabel}
-            </button>
           </div>
         ))}
       </div>
@@ -445,7 +349,7 @@ const hardwareRows = [
         reveals.forEach(function (el) { revealIo.observe(el); });
       }
 
-      // Scroll-spy via IntersectionObserver (zero scroll listeners)
+      // Scroll-spy via IntersectionObserver
       var spyLinks = Array.from(document.querySelectorAll('[data-spy-link]'));
       if (spyLinks.length && 'IntersectionObserver' in window) {
         var bySection = {};
@@ -472,40 +376,24 @@ const hardwareRows = [
         });
       }
 
-      // Interactive exploded-view logo toggle
-      var logoBtn = document.querySelector('[data-logo-toggle]');
-      if (logoBtn) {
-        logoBtn.addEventListener('click', function () {
-          var on = logoBtn.classList.toggle('is-exploded');
-          logoBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-        });
-      }
-
-      // Single passive rAF scroll handler for logo parallax + spine fallback
+      // Passive rAF scroll parallax for the 3-tier hero logo
+      var logoStage = document.querySelector('[data-logo-parallax]');
       var heroEl = document.getElementById('install');
-      var hasScrollTimeline = window.CSS && CSS.supports && CSS.supports('animation-timeline: scroll()');
-      if (!reduceMotion && (logoBtn || !hasScrollTimeline)) {
+      if (!reduceMotion && logoStage && heroEl) {
         var ticking = false;
-        function updateScroll() {
+        function updateHeroParallax() {
           ticking = false;
-          if (logoBtn && heroEl) {
-            var h = heroEl.offsetHeight || 600;
-            var hp = Math.max(0, Math.min(1, window.scrollY / (h * 0.72)));
-            logoBtn.style.setProperty('--hero-p', hp.toFixed(4));
-          }
-          if (!hasScrollTimeline) {
-            var max = document.documentElement.scrollHeight - window.innerHeight;
-            var sp = max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 0;
-            document.documentElement.style.setProperty('--doc-scroll', sp.toFixed(4));
-          }
+          var h = heroEl.offsetHeight || 600;
+          var hp = Math.max(0, Math.min(1, window.scrollY / (h * 0.72)));
+          logoStage.style.setProperty('--hero-p', hp.toFixed(4));
         }
         window.addEventListener('scroll', function () {
           if (!ticking) {
             ticking = true;
-            requestAnimationFrame(updateScroll);
+            requestAnimationFrame(updateHeroParallax);
           }
         }, { passive: true });
-        updateScroll();
+        updateHeroParallax();
       }
 
       // Center-band focus observer for Quantization proof rows
@@ -530,16 +418,14 @@ const hardwareRows = [
         }
       }
 
-      // Interactive supported-models cloud filter + chip spotlight
+      // Supported-models cloud filter
       var cloud = document.querySelector('[data-model-cloud]');
       if (cloud) {
         var mRail = cloud.querySelector('[data-model-rail]');
         var mInd = mRail ? mRail.querySelector('.dk-tab-indicator') : null;
         var mTabs = Array.from(cloud.querySelectorAll('[data-model-tab]'));
-        var mItems = Array.from(cloud.querySelectorAll('[data-model-cat]'));
-        var mChips = Array.from(cloud.querySelectorAll('[data-model-chip]'));
+        var mChips = Array.from(cloud.querySelectorAll('[data-model-cat]'));
         var mCount = cloud.querySelector('[data-model-count]');
-        var mSelected = cloud.querySelector('[data-model-selected]');
         var activeCat = 'all';
 
         function moveModelIndicator(tab) {
@@ -548,20 +434,8 @@ const hardwareRows = [
           mInd.style.setProperty('--ind-w', String(tab.offsetWidth));
         }
 
-        function clearSpotlight() {
-          mChips.forEach(function (c) {
-            c.classList.remove('is-spotlight');
-            c.setAttribute('aria-pressed', 'false');
-          });
-          if (mSelected) {
-            mSelected.hidden = true;
-            mSelected.textContent = '';
-          }
-        }
-
         function setCat(cat) {
           activeCat = cat;
-          clearSpotlight();
           var activeTab = null;
           mTabs.forEach(function (t) {
             var on = t.getAttribute('data-model-tab') === cat;
@@ -569,37 +443,21 @@ const hardwareRows = [
             if (on) activeTab = t;
           });
           var visible = 0;
-          mItems.forEach(function (item) {
-            var show = cat === 'all' || item.getAttribute('data-model-cat') === cat;
-            item.hidden = !show;
+          mChips.forEach(function (chip) {
+            var show = cat === 'all' || chip.getAttribute('data-model-cat') === cat;
+            chip.hidden = !show;
             if (show) {
               visible += 1;
-              var btn = item.querySelector('[data-model-chip]');
-              if (btn && !reduceMotion) {
-                btn.classList.remove('is-settled');
-                void btn.offsetWidth;
-                btn.classList.add('is-settled');
+              if (!reduceMotion) {
+                chip.classList.remove('is-settled');
+                void chip.offsetWidth;
+                chip.classList.add('is-settled');
               }
             }
           });
           if (mCount) mCount.textContent = visible + (visible === 1 ? ' model' : ' models');
           moveModelIndicator(activeTab);
         }
-
-        mChips.forEach(function (chip) {
-          chip.addEventListener('click', function () {
-            var wasActive = chip.getAttribute('aria-pressed') === 'true';
-            clearSpotlight();
-            if (!wasActive) {
-              chip.classList.add('is-spotlight');
-              chip.setAttribute('aria-pressed', 'true');
-              if (mSelected) {
-                mSelected.textContent = chip.getAttribute('data-model-cat-label') || '';
-                mSelected.hidden = false;
-              }
-            }
-          });
-        });
 
         mTabs.forEach(function (tab, idx) {
           tab.addEventListener('click', function () {
@@ -627,41 +485,6 @@ const hardwareRows = [
 
         requestAnimationFrame(function () {
           moveModelIndicator(cloud.querySelector('[data-model-tab="' + activeCat + '"]'));
-        });
-      }
-
-      // Interactive hardware ledger rows + install/code jump actions
-      var ledger = document.querySelector('[data-hw-ledger]');
-      if (ledger) {
-        var rows = Array.from(ledger.querySelectorAll('[data-hw-row]'));
-        function selectRow(row) {
-          rows.forEach(function (r) {
-            r.classList.toggle('is-selected', r === row);
-          });
-        }
-        rows.forEach(function (row) {
-          row.addEventListener('click', function (e) {
-            selectRow(row);
-            if (e.target && e.target.closest && e.target.closest('[data-hw-action]')) return;
-          });
-        });
-        ledger.querySelectorAll('[data-hw-action]').forEach(function (btn) {
-          btn.addEventListener('click', function () {
-            var row = btn.closest('[data-hw-row]');
-            if (row) selectRow(row);
-            var kind = btn.getAttribute('data-hw-action');
-            var val = btn.getAttribute('data-hw-value');
-            var behavior = reduceMotion ? 'auto' : 'smooth';
-            if (kind === 'install' && val) {
-              window.dispatchEvent(new CustomEvent('dubu:select-install', { detail: { os: val } }));
-              var targetInstall = document.getElementById('install');
-              if (targetInstall) targetInstall.scrollIntoView({ behavior: behavior, block: 'start' });
-            } else if (kind === 'code' && val) {
-              window.dispatchEvent(new CustomEvent('dubu:select-code', { detail: { mode: val } }));
-              var targetCode = document.getElementById('code');
-              if (targetCode) targetCode.scrollIntoView({ behavior: behavior, block: 'start' });
-            }
-          });
         });
       }
     })();

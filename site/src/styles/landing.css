@@ -106,64 +106,6 @@ body.theme-dubu [tabindex='0']:focus-visible {
 }
 
 /* ==========================================================================
-   Scroll Progress Spine (single scroll-linked primitive)
-   ========================================================================== */
-
-.dk-spine {
-  position: fixed;
-  inset-block: 0;
-  inset-inline-start: 0.75rem;
-  inline-size: 2px;
-  background: var(--dk-line);
-  pointer-events: none;
-  z-index: 30;
-  display: none;
-}
-
-.dk-spine::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: var(--dk-accent);
-  transform-origin: top center;
-  transform: scaleY(0);
-}
-
-@supports (animation-timeline: scroll()) {
-  @media (prefers-reduced-motion: no-preference) and (min-width: 64rem) {
-    .dk-spine {
-      display: block;
-    }
-
-    .dk-spine::after {
-      animation: dk-spine-grow linear both;
-      animation-timeline: scroll(root);
-    }
-
-    @keyframes dk-spine-grow {
-      from {
-        transform: scaleY(0);
-      }
-      to {
-        transform: scaleY(1);
-      }
-    }
-  }
-}
-
-@supports not (animation-timeline: scroll()) {
-  @media (prefers-reduced-motion: no-preference) and (min-width: 64rem) {
-    .dk-spine {
-      display: block;
-    }
-
-    .dk-spine::after {
-      transform: scaleY(var(--doc-scroll, 0));
-    }
-  }
-}
-
-/* ==========================================================================
    Per-section reveal-once choreography (visible by default without JS)
    ========================================================================== */
 
@@ -640,12 +582,6 @@ html.dk-js [data-reveal='cascade'].is-visible .dk-ledger-row {
 }
 
 .dk-logo-stage {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  cursor: pointer;
-  border-radius: 6px;
   position: relative;
   display: block;
   inline-size: clamp(8.5rem, 15.5vw, 13.5rem);
@@ -677,18 +613,6 @@ html.dk-js [data-reveal='cascade'].is-visible .dk-ledger-row {
   translate: 0 calc(var(--hero-p, 0) * -22px);
   animation: dk-tier-top 4.0s var(--dk-ease-io) infinite;
   animation-delay: -1.8s;
-}
-
-.dk-logo-stage.is-exploded .dk-logo-layer--bottom {
-  translate: 0 12px;
-}
-
-.dk-logo-stage.is-exploded .dk-logo-layer--mid {
-  translate: 0 -2px;
-}
-
-.dk-logo-stage.is-exploded .dk-logo-layer--top {
-  translate: 0 -18px;
 }
 
 .dk-lg-bot-top { fill: var(--dk-lg-bot-top); }
@@ -1333,7 +1257,7 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
 
 .dk-cloud-card {
   border: 1px solid var(--dk-line);
-  border-radius: 6px;
+  border-radius: 4px;
   background: var(--dk-surface);
   padding: clamp(1.25rem, 2.4vw, 1.85rem);
   display: flex;
@@ -1350,20 +1274,6 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   gap: 0.75rem 1.5rem;
 }
 
-.dk-cloud-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-.dk-cloud-selected {
-  font-family: var(--font-sans);
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: var(--dk-accent);
-  white-space: nowrap;
-}
-
 .dk-cloud-count {
   font-family: var(--font-mono);
   font-size: 0.78rem;
@@ -1378,7 +1288,7 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   padding: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 0.5rem 0.55rem;
+  gap: 0.45rem 0.5rem;
 }
 
 .dk-cloud-grid li[hidden] {
@@ -1386,39 +1296,22 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
 }
 
 .dk-cloud-chip {
-  appearance: none;
-  cursor: pointer;
   font-family: var(--font-sans);
-  font-size: 0.86rem;
+  font-size: 0.82rem;
   font-weight: 500;
   line-height: 1.3;
   color: var(--dk-ink);
   background: var(--dk-band);
   border: 1px solid var(--dk-line);
-  border-radius: 999px;
-  padding: 0.36rem 0.85rem;
+  border-radius: 2px;
+  padding: 0.28rem 0.68rem;
   white-space: nowrap;
-  transition:
-    border-color var(--dk-dur-micro) var(--dk-ease-out),
-    background-color var(--dk-dur-micro) var(--dk-ease-out),
-    color var(--dk-dur-micro) var(--dk-ease-out),
-    transform var(--dk-dur-micro) var(--dk-ease-out);
-}
-
-.dk-cloud-chip:active {
-  transform: translateY(1px);
 }
 
 .dk-cloud-chip.is-featured {
   background: var(--dk-accent-soft);
   border-color: var(--dk-accent-border);
   font-weight: 600;
-}
-
-.dk-cloud-chip.is-spotlight {
-  background: var(--dk-accent);
-  border-color: var(--dk-accent);
-  color: var(--dk-accent-ink);
 }
 
 .dk-cloud-chip.is-settled {
@@ -1433,12 +1326,6 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   to {
     opacity: 1;
     transform: scale(1);
-  }
-}
-
-@media (hover: hover) {
-  .dk-cloud-chip:hover {
-    border-color: var(--dk-accent);
   }
 }
 
@@ -1583,6 +1470,10 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   margin-block-start: 0;
 }
 
+.dk-q-bars .dk-bar-track {
+  background: var(--dk-surface);
+}
+
 .dk-q-chips {
   display: flex;
   flex-wrap: wrap;
@@ -1594,7 +1485,7 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
   color: var(--dk-ink);
-  background: var(--dk-band);
+  background: var(--dk-surface);
   border: 1px solid var(--dk-line);
   border-radius: 2px;
   padding: 0.2rem 0.52rem;
@@ -1745,14 +1636,14 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
 .dk-ledger-head,
 .dk-ledger-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 1.2fr) 12.25rem;
-  gap: 0.5rem 1.25rem;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.9fr) minmax(0, 1.3fr);
+  gap: 0.5rem 1.5rem;
   align-items: center;
-  padding-inline: 0.95rem 0.75rem;
+  padding-inline: 0;
 }
 
 .dk-ledger-head {
-  padding-block: 0.65rem;
+  padding-block: 0.7rem;
   border-block-end: 1px solid var(--dk-line-strong);
   font-family: var(--font-sans);
   font-size: 0.78rem;
@@ -1761,41 +1652,12 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
 }
 
 .dk-ledger-row {
-  position: relative;
   padding-block: 0.9rem;
   border-block-end: 1px solid var(--dk-line);
-  cursor: pointer;
-  transition: background-color var(--dk-dur-micro) var(--dk-ease-out);
 }
 
 .dk-ledger-row:last-child {
   border-block-end: 0;
-}
-
-.dk-ledger-row::before {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 0;
-  inline-size: 3px;
-  background: var(--dk-accent);
-  transform-origin: center;
-  transform: scaleY(0);
-  transition: transform var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-ledger-row.is-selected {
-  background-color: var(--dk-surface);
-}
-
-.dk-ledger-row.is-selected::before {
-  transform: scaleY(1);
-}
-
-@media (hover: hover) {
-  .dk-ledger-row:hover {
-    background-color: var(--dk-surface-hover);
-  }
 }
 
 .dk-ledger-name {
@@ -1822,77 +1684,21 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   font-family: var(--font-mono);
   font-size: 0.72rem;
   color: var(--dk-ink);
-  background: var(--dk-paper);
+  background: var(--dk-surface);
   border: 1px solid var(--dk-line);
   border-radius: 2px;
   padding: 0.16rem 0.48rem;
   white-space: nowrap;
 }
 
-.dk-ledger-action {
-  appearance: none;
-  inline-size: 100%;
-  text-align: center;
-  border: 1px solid var(--dk-line-strong);
-  border-radius: 3px;
-  background: transparent;
-  color: var(--dk-ink);
-  font-family: var(--font-sans);
-  font-size: 0.78rem;
-  font-weight: 500;
-  padding: 0.36rem 0.65rem;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    color var(--dk-dur-micro) var(--dk-ease-out),
-    border-color var(--dk-dur-micro) var(--dk-ease-out),
-    background-color var(--dk-dur-micro) var(--dk-ease-out),
-    transform var(--dk-dur-micro) var(--dk-ease-out);
-}
-
-.dk-ledger-action:active {
-  transform: translateY(1px);
-}
-
-.dk-ledger-row.is-selected .dk-ledger-action {
-  border-color: var(--dk-accent);
-  color: var(--dk-accent);
-}
-
-@media (hover: hover) {
-  .dk-ledger-action:hover {
-    border-color: var(--dk-accent);
-    background: var(--dk-accent-soft);
-    color: var(--dk-accent);
-  }
-}
-
-@media (max-width: 860px) {
+@media (max-width: 760px) {
   .dk-ledger-head {
     display: none;
   }
   .dk-ledger-row {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0.4rem;
+    gap: 0.35rem;
   }
-  .dk-ledger-backends {
-    justify-content: flex-start;
-  }
-  .dk-ledger-action {
-    inline-size: auto;
-    justify-self: start;
-    margin-block-start: 0.25rem;
-  }
-}
-
-/* ==========================================================================
-   Install bar highlight pulse on hardware jump
-   ========================================================================== */
-
-.dk-hero-install.is-ping {
-  border-radius: 4px;
-  outline: 2px solid var(--dk-accent);
-  outline-offset: 4px;
 }
 
 /* ==========================================================================
@@ -1970,7 +1776,6 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
     transition: none;
   }
 
-  .dk-spine,
   .dk-bench-progress {
     display: none !important;
   }
@@ -2002,7 +1807,6 @@ html.dk-js .dk-q-row:not(.is-in-focus) .dk-bar-fill {
   .dk-tab-panel,
   .dk-meter-row::before,
   .dk-q-row::before,
-  .dk-ledger-row::before,
   .dk-nav-links a::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
