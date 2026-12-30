@@ -1,6 +1,7 @@
 /* Hallmark · shape: Split Studio · theme: dubu-brand (OKLCH Washed Magenta) · redesign: full · motion: brisk · fingerprint: Sticky-left|Asymmetric-split|Paper-change+Hairline|Typographic+Outlined|Interactive-SVG|Scroll-spine+Reveal-once */
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · removed status dot, glued arrows, middle-dot meta strings, and width-animated bars; added sticky benchmark diptych, sliding transform tab rails, and interactive cross-linked hardware/tier telemetry */
 /* Hallmark · answered F3 · display headings carry text-wrap: balance and overflow-wrap: break-word */
+/* Hallmark · waive 18 · subtle vertical float on the hero brand mark only · requested by site owner with prefers-reduced-motion fallback */
 
 html,
 body.theme-dubu {
@@ -457,88 +458,108 @@ html.dk-js [data-reveal].is-visible {
    ========================================================================== */
 
 .dk-hero {
-  padding-block: clamp(2rem, 4.2vw, 3.5rem);
+  padding-block: clamp(2.25rem, 4.5vw, 3.75rem);
 }
 
-.dk-hero-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-  gap: clamp(1.75rem, 4vw, 3.25rem);
-  align-items: center;
-}
-
-.dk-hero-copy {
+.dk-hero-inner {
+  max-inline-size: 50rem;
   min-inline-size: 0;
+}
+
+.dk-hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: clamp(1rem, 3vw, 2.5rem);
+  margin-block-end: 1.35rem;
 }
 
 .dk-hero-title {
   font-family: var(--font-display);
-  font-size: clamp(2.5rem, 5vw, 4.1rem);
+  font-size: clamp(2.4rem, 5vw, 4.1rem);
   font-weight: 700;
   line-height: 0.98;
   letter-spacing: -0.042em;
-  margin: 0 0 1.25rem;
+  margin: 0;
   color: var(--dk-ink);
   overflow-wrap: break-word;
   min-inline-size: 0;
   text-wrap: balance;
 }
 
+.dk-hero-logo-wrap {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.dk-hero-logo {
+  display: block;
+  inline-size: clamp(5.25rem, 12vw, 9rem);
+  block-size: auto;
+  animation: dk-logo-float 4.2s var(--dk-ease-io) infinite;
+}
+
+.dk-hero-logo-shadow {
+  display: block;
+  block-size: 10px;
+  inline-size: 62%;
+  margin: 0.35rem auto 0;
+  border-radius: 999px;
+  background: var(--dk-line-strong);
+  filter: blur(6px);
+  animation: dk-logo-shadow 4.2s var(--dk-ease-io) infinite;
+}
+
+@keyframes dk-logo-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+@keyframes dk-logo-shadow {
+  0%,
+  100% {
+    transform: scaleX(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleX(0.84);
+    opacity: 0.3;
+  }
+}
+
+@media (max-width: 360px) {
+  .dk-hero-head {
+    flex-wrap: wrap;
+  }
+}
+
 .dk-hero-install {
-  margin-block-end: 1rem;
-  max-inline-size: 38rem;
+  margin-block-end: 1.1rem;
+  max-inline-size: 42rem;
 }
 
 .dk-points {
   list-style: none;
-  margin: 0 0 1rem;
+  margin: 0 0 1.1rem;
   padding: 0;
-  max-inline-size: 39rem;
+  max-inline-size: 42rem;
   border-block-start: 1px solid var(--dk-line);
 }
 
 .dk-points li {
-  position: relative;
   display: grid;
   grid-template-columns: 1.85rem minmax(0, 1fr);
   gap: 0.7rem;
   align-items: start;
-  padding: 0.62rem 0.65rem;
+  padding-block: 0.62rem;
   border-block-end: 1px solid var(--dk-line);
-  cursor: pointer;
-  border-radius: 2px;
-  transition: background-color var(--dk-dur-micro) var(--dk-ease-out);
-}
-
-.dk-points li::before {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 0;
-  inline-size: 2px;
-  background: var(--dk-accent);
-  transform-origin: center;
-  transform: scaleY(0);
-  transition: transform var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-points li.is-tier-active,
-.dk-points li:focus-visible {
-  background-color: var(--dk-accent-soft);
-}
-
-.dk-points li.is-tier-active::before,
-.dk-points li:focus-visible::before {
-  transform: scaleY(1);
-}
-
-@media (hover: hover) {
-  .dk-points li:hover {
-    background-color: var(--dk-accent-soft);
-  }
-  .dk-points li:hover::before {
-    transform: scaleY(1);
-  }
 }
 
 .dk-point-body {
@@ -586,176 +607,6 @@ html.dk-js [data-reveal].is-visible {
   flex-wrap: wrap;
   align-items: center;
   gap: 1rem 1.4rem;
-}
-
-@media (max-width: 900px) {
-  .dk-hero-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-/* ==========================================================================
-   Interactive Isometric Stack (TofuCubeHero)
-   ========================================================================== */
-
-.dk-unit {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.85rem;
-  min-inline-size: 0;
-}
-
-.dk-cube-svg {
-  display: block;
-  inline-size: 100%;
-  max-inline-size: 24rem;
-  block-size: auto;
-  overflow: visible;
-}
-
-.dk-bus-trace {
-  fill: none;
-  stroke: var(--dk-line-strong);
-  stroke-width: 1.2;
-  stroke-dasharray: 3 4;
-  transition:
-    stroke var(--dk-dur-short) var(--dk-ease-out),
-    opacity var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-bus-trace.is-active {
-  stroke: var(--dk-accent);
-  opacity: 0.9;
-}
-
-.dk-slab {
-  cursor: pointer;
-  outline: none;
-  transform: translateY(0);
-  transition:
-    transform var(--dk-dur-short) var(--dk-ease-out),
-    opacity var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-slab:not(.is-active) {
-  opacity: 0.76;
-}
-
-.dk-slab.is-active {
-  opacity: 1;
-  transform: translateY(-9px);
-}
-
-.dk-slab:focus-visible .dk-slab-edge {
-  stroke: var(--dk-focus);
-  stroke-width: 2;
-}
-
-.dk-face-top {
-  fill: var(--dk-surface);
-  transition: fill var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-face-left {
-  fill: var(--dk-band);
-}
-
-.dk-face-right {
-  fill: var(--dk-face-right);
-}
-
-.dk-slab.is-active .dk-face-top {
-  fill: var(--dk-accent-soft);
-}
-
-.dk-slab-edge {
-  fill: none;
-  stroke: var(--dk-line-strong);
-  stroke-width: 1.15;
-  transition: stroke var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-slab-label {
-  font-family: var(--font-sans);
-  font-size: 11px;
-  font-weight: 600;
-  fill: var(--dk-muted);
-  pointer-events: none;
-  transition: fill var(--dk-dur-short) var(--dk-ease-out);
-}
-
-.dk-slab.is-active .dk-slab-edge {
-  stroke: var(--dk-accent);
-  stroke-width: 1.6;
-}
-
-.dk-slab.is-active .dk-slab-label {
-  fill: var(--dk-accent);
-}
-
-.dk-tier-switch {
-  display: inline-flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.35rem;
-}
-
-.dk-tier-btn {
-  appearance: none;
-  border: 1px solid var(--dk-line-strong);
-  border-radius: 3px;
-  background: transparent;
-  color: var(--dk-muted);
-  font-family: var(--font-sans);
-  font-size: 0.8rem;
-  font-weight: 500;
-  padding: 0.32rem 0.7rem;
-  cursor: pointer;
-  transition:
-    color var(--dk-dur-micro) var(--dk-ease-out),
-    background-color var(--dk-dur-micro) var(--dk-ease-out),
-    border-color var(--dk-dur-micro) var(--dk-ease-out),
-    transform var(--dk-dur-micro) var(--dk-ease-out);
-}
-
-.dk-tier-btn:active {
-  transform: translateY(1px);
-}
-
-.dk-tier-btn[aria-pressed='true'] {
-  color: var(--dk-accent-ink);
-  background: var(--dk-accent);
-  border-color: var(--dk-accent);
-}
-
-@media (hover: hover) {
-  .dk-tier-btn[aria-pressed='false']:hover {
-    color: var(--dk-ink);
-    border-color: var(--dk-accent);
-  }
-}
-
-.dk-tier-chips {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.38rem;
-  min-block-size: 1.8rem;
-}
-
-.dk-tier-chips li {
-  font-family: var(--font-sans);
-  font-size: 0.78rem;
-  color: var(--dk-ink);
-  background: var(--dk-band);
-  border: 1px solid var(--dk-line);
-  border-radius: 2px;
-  padding: 0.2rem 0.55rem;
-  animation: dk-pane-in var(--dk-dur-micro) var(--dk-ease-out);
 }
 
 /* ==========================================================================
@@ -1579,13 +1430,16 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
     display: none;
   }
 
+  .dk-hero-logo,
+  .dk-hero-logo-shadow {
+    animation: none;
+    transform: none;
+  }
+
   html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill,
   .dk-bar-fill,
   .dk-tab-indicator,
-  .dk-slab,
   .dk-tab-panel,
-  .dk-tier-chips li,
-  .dk-points li::before,
   .dk-ledger-row::before,
   .dk-nav-links a::after {
     transition-duration: 0.01ms !important;
