@@ -614,6 +614,13 @@ pub fn try_linear_npu(
         let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
             return false;
         };
+        if !(x_is_pre_fwht && weight.expects_fwht_input())
+            && session
+                .try_gemm_gpu_buffers(dev, x, out, &w_kn, batch, rows, cols)
+                .is_some_and(|ok| ok)
+        {
+            return true;
+        }
         let Some(x_h) = read_x_for_npu(
             dev,
             x,

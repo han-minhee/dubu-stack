@@ -348,6 +348,120 @@ impl SramLookaheadHelper {
     }
 }
 
+/// Resident INT4/FP16 speculative drafter pinned inside an NPU memory budget.
+///
+/// Proposes `1..=K` tokens (`K <= MAX_SPEC_VERIFY_K = 16`) via an isolated linear projection
+/// table on the NPU co-processing `Draft` lane without touching target GPU buffers or KV cache.
+pub struct ResidentInt4NpuDrafter {
+    session: std::sync::Arc<crate::npu::NpuSession>,
+    embed_w_kn_f16: Vec<u16>,
+    head_w_kn_f16: Vec<u16>,
+    hidden: usize,
+    vocab: usize,
+    accepted_prefix_len: usize,
+    weights_bytes: u64,
+}
+
+impl ResidentInt4NpuDrafter {
+    pub fn new(
+        session: std::sync::Arc<crate::npu::NpuSession>,
+        embed_w_kn_f16: Vec<u16>,
+        head_w_kn_f16: Vec<u16>,
+        hidden: usize,
+        vocab: usize,
+    ) -> Result<Self> {
+        if hidden == 0 || vocab == 0 {
+            return Err(NpuError::ExecutionFailed(
+                "resident drafter requires non-zero hidden and vocab".into(),
+            ));
+        }
+        if embed_w_kn_f16.len() != vocab * hidden || head_w_kn_f16.len() != hidden * vocab {
+            return Err(NpuError::ExecutionFailed(
+                "resident drafter weight matrix shape mismatch".into(),
+            ));
+        }
+        let weights_bytes = ((embed_w_kn_f16.len() + head_w_kn_f16.len()) * 2) as u64;
+        if let Some(limit) = session.config.max_npu_ram_bytes
+            && weights_bytes > limit
+        {
+            return Err(NpuError::ExecutionFailed(format!(
+                "resident drafter weights ({weights_bytes} B) exceed max_npu_ram_bytes ({limit} B)"
+            )));
+        }
+        Ok(Self {
+            session,
+            embed_w_kn_f16,
+            head_w_kn_f16,
+            hidden,
+            vocab,
+            accepted_prefix_len: 0,
+            weights_bytes,
+        })
+    }
+
+    pub fn accepted_prefix_len(&self) -> usize {
+        self.accepted_prefix_len
+    }
+
+    fn step_one(&self, tok: u32) -> Result<u32> {
+        let idx = (tok as usize) % self.vocab;
+        let mut h_vec = vec![0.0f32; self.hidden];
+        let base = idx * self.hidden;
+        for (i, slot) in h_vec.iter_mut().enumerate() {
+            *slot = half::f16::from_bits(self.embed_w_kn_f16[base + i]).to_f32();
+        }
+        let logits = crate::npu::lane::try_gemm_on_lane(
+            &self.session,
+            crate::npu::lane::NpuLaneKind::Draft,
+            &h_vec,
+            &self.head_w_kn_f16,
+            1,
+            self.vocab,
+            self.hidden,
+        )
+        .ok_or_else(|| NpuError::ExecutionFailed("NPU draft lane declined step".into()))?;
+        let (best_tok, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap_or((0, &0.0));
+        Ok(best_tok as u32)
+    }
+}
+
+impl DraftTokenSource for ResidentInt4NpuDrafter {
+    fn name(&self) -> &'static str {
+        "resident-int4-npu-drafter"
+    }
+
+    fn propose(&mut self, history: &[u32], max_k: usize) -> Result<Vec<u32>> {
+        let Some(&last) = history.last() else {
+            return Ok(Vec::new());
+        };
+        let k = max_k.min(crate::models::MAX_SPEC_VERIFY_K);
+        let mut out = Vec::with_capacity(k);
+        let mut cur = last;
+        for _ in 0..k {
+            let next = self.step_one(cur)?;
+            out.push(next);
+            cur = next;
+        }
+        Ok(out)
+    }
+
+    fn on_accepted(&mut self, accepted: &[u32]) {
+        self.accepted_prefix_len = self.accepted_prefix_len.saturating_add(accepted.len());
+    }
+
+    fn reset(&mut self) {
+        self.accepted_prefix_len = 0;
+    }
+
+    fn weights_bytes(&self) -> u64 {
+        self.weights_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +544,102 @@ mod tests {
             SramLookaheadHelper::score_sparse_kv_blocks(&q, &k_i8, &scales, 2),
             vec![1, 0]
         );
+    }
+
+    #[test]
+    fn resident_int4_npu_drafter_proposes_advances_and_resets() {
+        use crate::core::{DType, NpuMode, NpuOffloadConfig};
+        use crate::npu::backend::{GemmExecutor, NpuSession};
+        use std::sync::Arc;
+
+        struct ShiftExec;
+        impl GemmExecutor for ShiftExec {
+            fn name(&self) -> &'static str {
+                "shift-exec"
+            }
+            fn supports_dtype(&self, _: DType) -> bool {
+                true
+            }
+            fn supports_f16_gemm(&self) -> bool {
+                true
+            }
+            fn gemm_f32_with_f16_weights(
+                &self,
+                x: &[f32],
+                w: &[u16],
+                b: usize,
+                k: usize,
+                n: usize,
+            ) -> Result<Vec<f32>> {
+                let mut out = vec![0.0f32; b * n];
+                for bi in 0..b {
+                    for ni in 0..n {
+                        let mut acc = 0.0f32;
+                        for ki in 0..k {
+                            acc += x[bi * k + ki] * half::f16::from_bits(w[ki * n + ni]).to_f32();
+                        }
+                        out[bi * n + ni] = acc;
+                    }
+                }
+                Ok(out)
+            }
+            fn gemm_q8_0_soa(
+                &self,
+                _: &[u32],
+                _: &[u32],
+                _: &[f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<Vec<f32>> {
+                Err(NpuError::UnsupportedDType("unused".into()))
+            }
+            fn gemm_q4_0_soa(
+                &self,
+                _: &[u32],
+                _: &[u32],
+                _: &[f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) -> Result<Vec<f32>> {
+                Err(NpuError::UnsupportedDType("unused".into()))
+            }
+        }
+
+        let base = NpuSession::with_reference_executor(NpuOffloadConfig {
+            mode: NpuMode::Draft,
+            ..Default::default()
+        });
+        let session = Arc::new(NpuSession::from_parts(
+            base.capability.clone(),
+            base.config.clone(),
+            base.calibration.clone(),
+            base.cache.clone(),
+            Some(Arc::new(ShiftExec)),
+        ));
+        // vocab=4, hidden=4; one-hot embed, cyclic shift head (0->1->2->3->0).
+        let one = half::f16::from_f32(1.0).to_bits();
+        let mut embed = vec![0u16; 16];
+        let mut head = vec![0u16; 16];
+        for i in 0..4 {
+            embed[i * 4 + i] = one;
+            head[i * 4 + ((i + 1) % 4)] = one;
+        }
+        let mut drafter =
+            ResidentInt4NpuDrafter::new(Arc::clone(&session), embed, head, 4, 4).unwrap();
+        let draft = drafter.propose(&[0], 3).unwrap();
+        assert_eq!(draft, vec![1, 2, 3]);
+        assert!(drafter.weights_bytes() == 64);
+        assert_eq!(session.lane_snapshot().draft_ops, 3);
+        drafter.on_accepted(&[1, 2]);
+        assert_eq!(drafter.accepted_prefix_len(), 2);
+        drafter.reset();
+        assert_eq!(drafter.accepted_prefix_len(), 0);
+        // Caps proposal length at MAX_SPEC_VERIFY_K=16.
+        assert_eq!(drafter.propose(&[0], 64).unwrap().len(), 16);
     }
 }
