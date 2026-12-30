@@ -1511,25 +1511,6 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   color: var(--dk-muted);
 }
 
-.dk-q-kv-inline {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: 0.82rem;
-  line-height: 1.5;
-  color: var(--dk-muted);
-}
-
-.dk-q-kv-inline strong {
-  color: var(--dk-ink);
-  font-weight: 600;
-}
-
-.dk-q-kv-inline code {
-  font-family: var(--font-mono);
-  font-size: 0.76rem;
-  color: var(--dk-ink);
-}
-
 .dk-q-note {
   margin: 0;
   font-family: var(--font-sans);
