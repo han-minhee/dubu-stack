@@ -9,10 +9,10 @@ const servingStats = [
 ];
 
 const fleetStats = [
-  { value: 19.66, decimals: 2, prefix: '', suffix: ' TF/s', label: 'AMD XDNA 2' },
-  { value: 149.8, decimals: 1, prefix: '', suffix: ' GB/s', label: 'Apple CPU MoE' },
-  { value: 1.67, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B' },
-  { value: 23.8, decimals: 1, prefix: '+', suffix: '%', label: 'Multi-node Cluster' },
+  { value: 93.0, decimals: 1, prefix: '', suffix: '%', label: 'Theoretical peak BW' },
+  { value: 3.79, decimals: 2, prefix: '', suffix: '×', label: 'Decode (CUDA graphs)' },
+  { value: 8.40, decimals: 2, prefix: '', suffix: '×', label: 'Prefill (Q6K DP4A)' },
+  { value: 2.45, decimals: 2, prefix: '', suffix: '×', label: 'NPU vs GPU prefill' },
 ];
 
 const servingGroups = [
@@ -38,18 +38,26 @@ const servingGroups = [
   },
 ];
 
-const npuMeters = [
-  { host: 'AMD Strix Halo & Gorgon Halo', peak: '19.66 TF/s', combo: '7.52 GPU||NPU', pct: 100 },
-  { host: 'Apple Silicon', peak: '4.17 TF/s', combo: '149.8 GB/s CPU MoE', pct: 55.4 },
-  { host: 'Snapdragon X Series', peak: '3.08 TF/s', combo: '2.64 GPU||NPU', pct: 35.1 },
-  { host: 'Intel GPU', peak: '1.41 TF/s', combo: 'GPU||NPU', pct: 18.8 },
+const peakMeters = [
+  { host: 'AMD Strix Halo & Gorgon Halo', val: '93.0% theoretical peak', pct: 93.0 },
+  { host: 'Muse Glimmer 1.5 (.dubu)', val: '92.0% peak BW', pct: 92.0 },
+  { host: 'Apple Silicon', val: '90.1% theoretical peak', pct: 90.1 },
+];
+
+const hwRatioRows = [
+  { host: 'AMD Strix Halo & Gorgon Halo', decode: '1.67× decode', prefill: '3.07× TTFT (1.51× GPU||NPU)' },
+  { host: 'Apple Silicon', decode: '2.10× CPU MoE', prefill: '2.36× GPU||ANE' },
+  { host: 'NVIDIA', decode: '3.79× graphs', prefill: '8.40× DP4A' },
+  { host: 'Snapdragon X Series', decode: '−24.2% TTFT', prefill: '2.45× NPU vs GPU' },
+  { host: 'Intel GPU', decode: '−22.6% TTFT', prefill: '1.32× GPU||NPU' },
 ];
 
 const dubuRows = [
-  { name: 'Gemma 4 31B (.dubu)', primary: '+19.3%', secondary: '−20.8% RAM' },
-  { name: 'Qwen4 35B A3B (.dubu)', primary: '1,102 pp', secondary: '−47.9% RAM' },
-  { name: 'NemoChonk 95B (.dubu)', primary: '1.67×', secondary: '−28.7% RAM' },
-  { name: 'Multi-node Cluster', primary: '10.60 tok/s', secondary: '+23.8%' },
+  { name: 'Gemma 4 31B (.dubu)', col1: '1.19× decode', col2: '1.13× prefill', col3: '−20.8% RAM' },
+  { name: 'NemoChonk 95B (.dubu)', col1: '1.67× decode', col2: '1.12× prefill', col3: '−28.7% RAM' },
+  { name: 'Qwen4 35B A3B (.dubu)', col1: '−74.4% launches', col2: '−47.9% RAM', col3: 'B=64 scaling' },
+  { name: 'Multi-node Cluster', col1: '1.24× TP2 decode', col2: '−72.2% launches', col3: 'Auto TP/PP' },
+  { name: 'MAGI-2 Diffusion', col1: '7.23× DiT', col2: '8.31× TurboVAED', col3: '−75% VRAM' },
 ];
 ---
 
@@ -137,17 +145,16 @@ const dubuRows = [
           <div class="dk-bench-stack">
             <article class="dk-card">
               <div class="dk-card-head">
-                <h3 class="dk-card-title">On-die NPUs</h3>
-                <span class="dk-card-sub">Peak and combined throughput</span>
+                <h3 class="dk-card-title">Theoretical peak &amp; hardware ratios</h3>
+                <span class="dk-card-sub">Measured bandwidth utilization, decode, and prefill speedups</span>
               </div>
               <div class="dk-meter-list">
-                {npuMeters.map((n, ni) => (
+                {peakMeters.map((n, ni) => (
                   <div class="dk-npu-row dk-meter-row">
                     <div class="dk-meter-meta">
                       <strong class="dk-npu-host">{n.host}</strong>
                       <div class="dk-npu-vals">
-                        <code>{n.peak}</code>
-                        <span>{n.combo}</span>
+                        <code>{n.val}</code>
                       </div>
                     </div>
                     <span class="dk-bar-track">
@@ -159,19 +166,34 @@ const dubuRows = [
                   </div>
                 ))}
               </div>
+              <div class="dk-ratio-list" role="list">
+                <div class="dk-ratio-head" aria-hidden="true">
+                  <span>Hardware</span>
+                  <span>Decode</span>
+                  <span>Prefill</span>
+                </div>
+                {hwRatioRows.map((row) => (
+                  <div class="dk-ratio-row" role="listitem">
+                    <span class="dk-ratio-host">{row.host}</span>
+                    <code>{row.decode}</code>
+                    <code>{row.prefill}</code>
+                  </div>
+                ))}
+              </div>
             </article>
 
             <article class="dk-card">
               <div class="dk-card-head">
-                <h3 class="dk-card-title">.dubu &amp; Cluster</h3>
-                <span class="dk-card-sub">Delta against baseline</span>
+                <h3 class="dk-card-title">.dubu, Cluster &amp; Media</h3>
+                <span class="dk-card-sub">Decode, prefill, and memory gains vs baseline</span>
               </div>
               <ul class="dk-compact-list">
                 {dubuRows.map((r) => (
                   <li>
-                    <span>{r.name}</span>
-                    <code>{r.primary}</code>
-                    <span class="dk-compact-delta">{r.secondary}</span>
+                    <span class="dk-compact-name">{r.name}</span>
+                    <code>{r.col1}</code>
+                    <code>{r.col2}</code>
+                    <span class="dk-compact-delta">{r.col3}</span>
                   </li>
                 ))}
               </ul>
