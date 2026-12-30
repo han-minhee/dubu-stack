@@ -619,6 +619,8 @@ mod openvino_npu {
         tensor_create_from_host_ptr: OvTensorCreateFromHostPtrFn,
         tensor_data: OvTensorDataFn,
         tensor_free: OvTensorFreeFn,
+        #[allow(dead_code)]
+        has_remote_context_usm: bool,
     }
 
     // SAFETY: OpenVINO C API function pointers are process-global immutable entrypoints.
@@ -678,6 +680,8 @@ mod openvino_npu {
                     tensor_create_from_host_ptr: req(&lib, c"ov_tensor_create_from_host_ptr")?,
                     tensor_data: req(&lib, c"ov_tensor_data")?,
                     tensor_free: req(&lib, c"ov_tensor_free")?,
+                    has_remote_context_usm: lib.symbol(c"ov_core_create_context").is_some()
+                        && lib.symbol(c"ov_remote_context_create_tensor").is_some(),
                     _lib: lib,
                 })
             }
