@@ -51,6 +51,7 @@ Optimized primarily for UMA devices (AMD Strix Halo & Gorgon Halo, Apple Silicon
   - `Qwen4 35B A3B`: **`67.4` greedy / `61.8` Gumbel / `57.8` top-k/p tok/s** (`58.19 tok/s` `B=1` peak), **`25.3%`** cold-burst recurrent prefix reuse.
 - **Multi-node Cluster (`2× Strix Halo`, `usb4-rdma`):** `ling-3-3-flash` TP2 **`10.60 tok/s` (`+23.8%`)**, launches **`−72.2%`** (`100,248 → 27,867`), `usb4-rdma` bandwidth `1.61 GB/s`.
 - **Native media & diffusion:**
+  - **DiT attention vs PyTorch SDPA (`gfx1151`):** `Krea 2` **`14.32` vs `7.89 TF/s` (`1.81×`)**, `FLUX.3` **`11.73` vs `7.83 TF/s` (`1.50×`)**.
   - **`MAGI-2`:** **`7.23×` DiT** (`W8A8` / `FP8`, up to `22.5 TF/s`) and **`8.31×` TurboVAED** (`−75%` VRAM, `100%` audio-overlapped streaming AV).
   - **`W8A8` DiTs:** **`−3%` to `−8%` faster than BF16 at `−50%` VRAM** (`wan2.2-ti2v-5b` `1.97×` faster with `EasyCache`).
 
@@ -58,17 +59,19 @@ Optimized primarily for UMA devices (AMD Strix Halo & Gorgon Halo, Apple Silicon
 
 | Hardware | On-die NPU | Runtime | Measured |
 | --- | --- | --- | --- |
-| **Apple Silicon** | Apple M4 ANE | `CoreML` MIL + `IOSurface` | **`4.17 TF/s`** `Metal \|\| ANE` (`32/32` exact) |
-| **AMD Strix Halo & Gorgon Halo** | AMD XDNA 2 | `bfp16ebs8` over XRT + `PinnedHipStage` | **`19.66 TF/s`** pre-packed · **`8.27 TF/s`** zero-copy · **`7.52 TF/s`** `GPU \|\| NPU` (`1.51×`) |
-| **Snapdragon X Series** | Qualcomm Hexagon V81 | QNN HTP Dual-HMX (zero DDR spill) | **`3.08 TF/s`** (`2.45×` GPU) · **`2.64 TF/s`** `GPU \|\| NPU` |
-| **Intel GPU** | Intel NPU 5000 | Dynamic OpenVINO C runtime | **`1.41 TF/s`** `GPU \|\| NPU` (`24/24` exact) |
+| **Apple Silicon** | Apple M4 ANE | `CoreML` MIL + `IOSurface` | **`4.17 TF/s`** concurrent (`32/32` exact) |
+| **AMD Strix Halo & Gorgon Halo** | AMD XDNA 2 | `bfp16ebs8` over XRT + `PinnedHipStage` | **`19.66 TF/s`** pre-packed · **`8.27 TF/s`** zero-copy · **`7.52 TF/s`** concurrent |
+| **Snapdragon X Series** | Qualcomm Hexagon V81 | QNN HTP Dual-HMX (zero DDR spill) | **`3.08 TF/s`** Dual-HMX · **`2.64 TF/s`** concurrent |
+| **Intel GPU** | Intel NPU 5000 | Dynamic OpenVINO C runtime | **`1.41 TF/s`** concurrent (`24/24` exact) |
 
-### Same-GGUF comparison (`gemma-4-31B-it`, `dubu` vs `llama.cpp`)
+### Cross-platform same-GGUF comparison (`dubu` vs `llama.cpp`)
 
-| Model (same GGUF) | Engine | `pp512` (tok/s) | Decode `tg64` (tok/s) | RSS / GTT (GiB) |
-| --- | --- | ---: | ---: | ---: |
-| `gemma-4-31B-it-Q8_0.gguf` | `dubu` / `llama.cpp` | **265.38** / 199.4 (`+33.1%`) | **6.38** / 6.47 (`−1.4%`) | `0.54 / 34.0` vs `2.3 / 31.7` |
-| `gemma-4-31B-it-Q4_K_M.gguf` | `dubu` / `llama.cpp` | **279.35** / 212.5 (`+31.5%`) | **10.39** / 10.61 (`−2.1%`) | `0.51 / 20.7` vs `1.6 / 18.6` |
+| Hardware | Model (same GGUF) | `pp512` (tok/s, `dubu` / `llama.cpp`) | Decode (tok/s, `dubu` / `llama.cpp`) | Notes |
+| --- | --- | ---: | ---: | --- |
+| AMD Strix Halo | `gemma-4-31B-it-Q8_0.gguf` | **265.38** / 199.4 (`+33.1%`) | **6.38** / 6.47 (`−1.4%`) | `0.54 / 34.0` vs `2.3 / 31.7 GiB` RSS / GTT |
+| AMD Strix Halo | `gemma-4-31B-it-Q4_K_M.gguf` | **279.35** / 212.5 (`+31.5%`) | **10.39** / 10.61 (`−2.1%`) | `0.51 / 20.7` vs `1.6 / 18.6 GiB` RSS / GTT |
+| Intel Panther Lake | `gemma-4-31B-it-Q4_K_M.gguf` | — | **3.15 avg / 3.40 peak** / 2.88 (`+9.4%..+18.1%`) | Vulkan `tg32` |
+| Apple M4 | `Qwen3-4B-Q4_K_M.gguf` | 348.92 / 367.82 (`0.95×`) | **36.19** / 36.19 (`1.00×`) | Metal `tg64` decode parity |
 
 ## Execution Recipes
 
