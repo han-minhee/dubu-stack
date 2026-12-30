@@ -14,8 +14,11 @@ const formats = [
 const defF = formats[4];
 ---
 
-<article class="dk-card dk-quant-card" data-quant-keycaps>
-  <h3 class="dk-card-title">Row-Quad (.dubu)</h3>
+<article class="dk-card dk-quant-card" data-quant-keycaps data-reveal style="--reveal-i: 1">
+  <div class="dk-card-head">
+    <h3 class="dk-card-title">Row-Quad (.dubu)</h3>
+    <span class="dk-card-sub">Select bit-plane layout</span>
+  </div>
 
   <div class="dk-keycap-grid" role="group" aria-label="Row-Quad format">
     {formats.map((f) => (
@@ -25,21 +28,53 @@ const defF = formats[4];
         data-q-key={f.id}
         aria-pressed={f.id === 'DQ4' ? 'true' : 'false'}
       >
-        <span class="dk-key-dot" aria-hidden="true"></span>
-        <span>{f.id}</span>
+        {f.id}
       </button>
     ))}
   </div>
 
-  <div class="dk-plane-strip" role="img" aria-label="Bit-plane layout">
-    <div class="dk-plane is-scale" data-q-scale style={`flex-grow: ${defF.scalePct};`}>UE5M3</div>
-    <div class="dk-plane is-base" data-q-base style={`flex-grow: ${defF.basePct};`}>base</div>
-    <div class="dk-plane is-refine" data-q-refine style={`flex-grow: ${defF.refinePct}; display: ${defF.refinePct > 0 ? 'flex' : 'none'};`}>refine</div>
+  <div class="dk-plane-meters" role="img" aria-label="Bit-plane allocation percentages">
+    <div class="dk-plane-row">
+      <span class="dk-plane-label">UE5M3 scale</span>
+      <span class="dk-plane-track">
+        <i class="dk-plane-fill is-scale" data-q-scale style={`--plane-scale: ${(defF.scalePct / 100).toFixed(2)}`}></i>
+      </span>
+      <code class="dk-plane-pct" data-q-scale-pct>{defF.scalePct}%</code>
+    </div>
+    <div class="dk-plane-row">
+      <span class="dk-plane-label">Base plane</span>
+      <span class="dk-plane-track">
+        <i class="dk-plane-fill is-base" data-q-base style={`--plane-scale: ${(defF.basePct / 100).toFixed(2)}`}></i>
+      </span>
+      <code class="dk-plane-pct" data-q-base-pct>{defF.basePct}%</code>
+    </div>
+    <div class="dk-plane-row">
+      <span class="dk-plane-label">Refine plane</span>
+      <span class="dk-plane-track">
+        <i class="dk-plane-fill is-refine" data-q-refine style={`--plane-scale: ${(defF.refinePct / 100).toFixed(2)}`}></i>
+      </span>
+      <code class="dk-plane-pct" data-q-refine-pct>{defF.refinePct}%</code>
+    </div>
   </div>
 
-  <p class="dk-quant-readout" aria-live="polite" data-q-readout>
-    {defF.id} · {defF.bpw} bpw · {defF.planes} · {defF.est35b} (35B)
-  </p>
+  <dl class="dk-quant-spec" aria-live="polite">
+    <div>
+      <dt>Format</dt>
+      <dd data-q-id>{defF.id}</dd>
+    </div>
+    <div>
+      <dt>Bits per weight</dt>
+      <dd data-q-bpw>{defF.bpw}</dd>
+    </div>
+    <div>
+      <dt>Planes</dt>
+      <dd data-q-planes>{defF.planes}</dd>
+    </div>
+    <div>
+      <dt>35B footprint</dt>
+      <dd data-q-est>{defF.est35b}</dd>
+    </div>
+  </dl>
 </article>
 
 <script is:inline define:vars={{ formats }}>
@@ -49,7 +84,16 @@ const defF = formats[4];
     var byId = {};
     formats.forEach(function (f) { byId[f.id] = f; });
     var keys = Array.from(root.querySelectorAll('[data-q-key]'));
-    var readout = root.querySelector('[data-q-readout]');
+    var idEl = root.querySelector('[data-q-id]');
+    var bpwEl = root.querySelector('[data-q-bpw]');
+    var planesEl = root.querySelector('[data-q-planes]');
+    var estEl = root.querySelector('[data-q-est]');
+    var sc = root.querySelector('[data-q-scale]');
+    var bs = root.querySelector('[data-q-base]');
+    var rf = root.querySelector('[data-q-refine]');
+    var scPct = root.querySelector('[data-q-scale-pct]');
+    var bsPct = root.querySelector('[data-q-base-pct]');
+    var rfPct = root.querySelector('[data-q-refine-pct]');
 
     function select(id) {
       var f = byId[id];
@@ -57,18 +101,16 @@ const defF = formats[4];
       keys.forEach(function (k) {
         k.setAttribute('aria-pressed', k.getAttribute('data-q-key') === id ? 'true' : 'false');
       });
-      if (readout) {
-        readout.textContent = f.id + ' · ' + f.bpw + ' bpw · ' + f.planes + ' · ' + f.est35b + ' (35B)';
-      }
-      var sc = root.querySelector('[data-q-scale]');
-      var bs = root.querySelector('[data-q-base]');
-      var rf = root.querySelector('[data-q-refine]');
-      if (sc) sc.style.flexGrow = String(f.scalePct);
-      if (bs) bs.style.flexGrow = String(f.basePct);
-      if (rf) {
-        rf.style.flexGrow = String(f.refinePct);
-        rf.style.display = f.refinePct > 0 ? 'flex' : 'none';
-      }
+      if (idEl) idEl.textContent = f.id;
+      if (bpwEl) bpwEl.textContent = f.bpw;
+      if (planesEl) planesEl.textContent = f.planes;
+      if (estEl) estEl.textContent = f.est35b;
+      if (sc) sc.style.setProperty('--plane-scale', (f.scalePct / 100).toFixed(2));
+      if (bs) bs.style.setProperty('--plane-scale', (f.basePct / 100).toFixed(2));
+      if (rf) rf.style.setProperty('--plane-scale', (f.refinePct / 100).toFixed(2));
+      if (scPct) scPct.textContent = f.scalePct + '%';
+      if (bsPct) bsPct.textContent = f.basePct + '%';
+      if (rfPct) rfPct.textContent = f.refinePct + '%';
     }
 
     keys.forEach(function (key, idx) {

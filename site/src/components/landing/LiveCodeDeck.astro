@@ -8,9 +8,9 @@ const modes = [
 ];
 ---
 
-<article class="dk-card dk-code-card" data-live-code data-custom-copy>
-  <div class="dk-card-head">
-    <div class="dk-tab-strip" role="tablist" aria-label="Snippet mode">
+<article class="dk-card dk-code-card" data-live-code data-custom-copy data-reveal style="--reveal-i: 0">
+  <div class="dk-code-card-head">
+    <div class="dk-tab-strip" role="tablist" aria-label="Snippet mode" data-code-rail>
       {modes.map((m, i) => (
         <button
           type="button"
@@ -22,6 +22,7 @@ const modes = [
           {m.label}
         </button>
       ))}
+      <span class="dk-tab-indicator" aria-hidden="true"></span>
     </div>
     <button type="button" class="dk-copy-sm" data-deck-copy aria-label="Copy snippet">
       <span data-copy-label>Copy</span>
@@ -29,7 +30,7 @@ const modes = [
   </div>
 
   <div class="dk-code-body">
-    <div data-deck-pane="cli">
+    <div class="dk-tab-panel" data-deck-pane="cli">
       <pre data-no-auto-copy><code><span class="tk-kw">dubu</span> pull qwen4-35b-a3b
 <span class="tk-kw">dubu</span> serve qwen4-35b-a3b --port <span class="tk-num">13828</span>
 
@@ -38,14 +39,14 @@ curl http://127.0.0.1:13828/v1/chat/completions \
   -d <span class="tk-str">'&#123;"model":"qwen4-35b-a3b","messages":[...]&#125;'</span></code></pre>
     </div>
 
-    <div data-deck-pane="autotune" hidden>
+    <div class="dk-tab-panel" data-deck-pane="autotune" hidden>
       <pre data-no-auto-copy><code><span class="tk-kw">dubu</span> doctor --fix deps
 <span class="tk-kw">dubu</span> bench hardware autotune --save-calibration
 <span class="tk-kw">dubu</span> bench hardware npu --save-calibration
 <span class="tk-kw">dubu</span> config recipes</code></pre>
     </div>
 
-    <div data-deck-pane="sdk" hidden>
+    <div class="dk-tab-panel" data-deck-pane="sdk" hidden>
       <pre data-no-auto-copy><code><span class="tk-kw">import</span> OpenAI <span class="tk-kw">from</span> <span class="tk-str">'openai'</span>;
 
 <span class="tk-kw">const</span> client = <span class="tk-kw">new</span> OpenAI(&#123;
@@ -58,7 +59,7 @@ curl http://127.0.0.1:13828/v1/chat/completions \
 &#125;);</code></pre>
     </div>
 
-    <div data-deck-pane="rust" hidden>
+    <div class="dk-tab-panel" data-deck-pane="rust" hidden>
       <pre data-no-auto-copy><code><span class="tk-kw">let</span> model = dubu::Model::load(path)?;
 <span class="tk-kw">let</span> params = dubu::GenerateParams &#123;
     max_tokens: <span class="tk-num">64</span>,
@@ -68,7 +69,7 @@ curl http://127.0.0.1:13828/v1/chat/completions \
 <span class="tk-kw">let</span> app = dubu_server::router(&amp;model, <span class="tk-str">"local"</span>);</code></pre>
     </div>
 
-    <div data-deck-pane="cluster" hidden>
+    <div class="dk-tab-panel" data-deck-pane="cluster" hidden>
       <pre data-no-auto-copy><code><span class="tk-kw">dubu</span> -s cluster.mode=auto \
      -s cluster.transport=auto \
      -s cluster.world_size=<span class="tk-num">2</span> \
@@ -83,19 +84,31 @@ curl http://127.0.0.1:13828/v1/chat/completions \
   (function () {
     var card = document.querySelector('[data-live-code]');
     if (!card) return;
+    var rail = card.querySelector('[data-code-rail]');
+    var indicator = rail ? rail.querySelector('.dk-tab-indicator') : null;
     var tabs = Array.from(card.querySelectorAll('[data-code-tab]'));
     var panes = Array.from(card.querySelectorAll('[data-deck-pane]'));
     var copyBtn = card.querySelector('[data-deck-copy]');
     var activeMode = 'cli';
 
+    function moveIndicator(tab) {
+      if (!indicator || !tab) return;
+      indicator.style.setProperty('--ind-x', tab.offsetLeft + 'px');
+      indicator.style.setProperty('--ind-w', String(tab.offsetWidth));
+    }
+
     function setMode(id) {
       activeMode = id;
+      var activeTab = null;
       tabs.forEach(function (t) {
-        t.setAttribute('aria-selected', t.getAttribute('data-code-tab') === id ? 'true' : 'false');
+        var on = t.getAttribute('data-code-tab') === id;
+        t.setAttribute('aria-selected', on ? 'true' : 'false');
+        if (on) activeTab = t;
       });
       panes.forEach(function (p) {
         p.hidden = p.getAttribute('data-deck-pane') !== id;
       });
+      moveIndicator(activeTab);
     }
 
     tabs.forEach(function (t, idx) {
@@ -120,5 +133,25 @@ curl http://127.0.0.1:13828/v1/chat/completions \
         }
       });
     }
+
+    window.addEventListener('dubu:select-code', function (e) {
+      var detail = e && e.detail;
+      if (!detail || !detail.mode) return;
+      setMode(detail.mode);
+    });
+
+    var ro = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(function () {
+          moveIndicator(card.querySelector('[data-code-tab="' + activeMode + '"]'));
+        })
+      : null;
+    if (ro && rail) ro.observe(rail);
+    window.addEventListener('resize', function () {
+      moveIndicator(card.querySelector('[data-code-tab="' + activeMode + '"]'));
+    });
+
+    requestAnimationFrame(function () {
+      moveIndicator(card.querySelector('[data-code-tab="' + activeMode + '"]'));
+    });
   })();
 </script>
