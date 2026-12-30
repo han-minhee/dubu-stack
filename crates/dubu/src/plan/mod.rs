@@ -7,6 +7,7 @@
 
 pub mod bounds;
 pub mod cost;
+pub mod hetero;
 pub mod solver;
 pub mod template;
 
@@ -17,9 +18,11 @@ pub use bounds::{
     roofline_step_lower_bound_sec, spurious_uma_copy_penalty_ms,
 };
 pub use cost::{
-    ContentionAllocation, ContentionDemand, ObjectiveWeights, TaskProfile, task_exec_time_sec,
-    waterfill_contention_group,
+    ContentionAllocation, ContentionDemand, ObjectiveWeights, RankedTierCandidate, TIER_REMOTE,
+    TIER_STORAGE, TIER_VOLATILE, TaskProfile, rank_domain_candidates, score_tier_candidate,
+    task_exec_time_sec, waterfill_contention_group,
 };
+pub use hetero::{HeteroEngineSpec, HeteroSplitPlan, solve_hetero_m_split};
 pub use solver::{
     InitialPlacementPlan, NpuThrottleDecision, ObjectPlacementDecision, PlacementPlanner, PlanError,
 };

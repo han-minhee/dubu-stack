@@ -133,6 +133,9 @@ impl ProviderRegistry {
             vendor: NpuVendor::AppleAne,
             name: "apple-ane",
         }));
+        for plugin in crate::npu::plugin::load_discovered_plugins() {
+            reg.register(plugin);
+        }
         reg
     }
 

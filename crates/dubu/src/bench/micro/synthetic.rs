@@ -71,7 +71,10 @@ pub fn run_hardware_bench(
                     gemm_tile_bk: Some(plan.tile_bk),
                     prefill_max_batch: Some(plan.max_safe_prefill_batch),
                 }),
-                rdma_link: existing.and_then(|c| c.rdma_link),
+                rdma_link: existing.as_ref().and_then(|c| c.rdma_link.clone()),
+                cpu: existing.as_ref().and_then(|c| c.cpu.clone()),
+                tiers: existing.as_ref().and_then(|c| c.tiers.clone()),
+                accelerators: existing.as_ref().and_then(|c| c.accelerators.clone()),
             };
             let path = cal.save_cached()?;
             println!(

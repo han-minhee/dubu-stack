@@ -171,6 +171,7 @@ impl LoraCliArgs {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum HardwareSuiteArg {
+    Autotune,
     Synthetic,
     Npu,
     QuantLab,
@@ -211,8 +212,8 @@ pub(crate) enum BenchAction {
         /// Deterministic simulation seed (for `sim` suite)
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        /// Persist measured NPU calibration JSON for future runs
-        #[arg(long, default_value_t = false)]
+        /// Persist measured hardware/NPU calibration JSON for future runs
+        #[arg(long, alias = "save", default_value_t = false)]
         save_calibration: bool,
     },
     /// Sweep LoRA execution modes (--lora) or synthesize a deterministic adapter (--synth)

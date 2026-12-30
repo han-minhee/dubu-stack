@@ -1,6 +1,6 @@
 # Comprehensive Hardware & Multi-Node Optimization Matrix
 
-`dubu-stack` derives kernel dispatch, memory budgets, engine concurrency, and collective placement analytically from capability-first `HardwareCapabilities` (`plane_dim`, `max_shared_memory_size`, `compute_units`, `mma_kind`, `l2_cache_bytes`, numeric `ArchGen` for forward generations such as `gfx13xx+`, `sm_130+`, `M6+`, `Xe4+`, `Adreno X3/X4+`), memory tier, and v2 `--save-calibration` measurements (`measured_tflops_*`, `TileHints`, `RdmaLinkCalibration`).
+`dubu-stack` derives kernel dispatch, memory budgets, engine concurrency, and collective placement analytically from capability-first `HardwareCapabilities` (`plane_dim`, `max_shared_memory_size`, `compute_units`, `mma_kind`, `l2_cache_bytes`, numeric `ArchGen` for forward generations such as `gfx13xx+`, `sm_130+`, `M6+`, `Xe4+`, `Adreno X3/X4+`), memory tier, and v3 `--save-calibration` measurements (`cpu`, `tiers`, `accelerators`, `measured_tflops_*`, `TileHints`, `RdmaLinkCalibration`). Extensible N-tier execution supports grouped 4-token multi-ISA CPU MoE (`AVX-512F`, `AVX2+FMA+F16C`, `ARM64 NEON+DotProd`) and custom hardware accelerators loaded via `DUBU_ACCEL_ABI_V1`.
 
 ## 1. Single-Node Hardware Coverage Matrix
 
@@ -29,10 +29,10 @@ All four UMA NPU vendors run through `ProviderRegistry` with zero mandatory comp
 
 | Hardware | On-Die NPU | Backend / Runtime | Zero-Copy Path | Live Verified Result |
 | --- | --- | --- | --- | --- |
-| **Apple Silicon** (`M4`, 24 GiB UMA) | Apple M4 ANE (`38 TOPS`) | `AppleCoreMl` (MILSpec v7 + `MLComputePlan`) | `IOSurface` (64 B) | **`3.81 TF/s`** · **`2.36×` vs GPU** (`Metal \|\| ANE`, `32/32` exact) |
-| **AMD Strix Halo & Gorgon Halo** (`gfx1151`) | AMD XDNA 2 (`58 TOPS`) | `AmdXrt` (`bfp16ebs8` over `dlopen` XRT bridge) | `dma-buf` / SVA | **`19.66 TF/s`** · **`1.48×` `HIP \|\| XDNA 2`** |
-| **Snapdragon X Series** (`X2 Elite`, Windows Arm64) | Qualcomm Hexagon V81 (`80 TOPS`) | `QualcommQnnHtp` (zero-spill VTCM Dual-HMX) | FastRPC shared mem | **`3.08 TF/s`** (`2.45×` GPU) · **`17.6×` `GPU \|\| NPU`** |
-| **Intel GPU** (`Core Ultra 7 356H`, Panther Lake) | Intel NPU 5000 (`50 TOPS`) | `IntelOpenVino` (`WinDll`/`dlopen` `openvino_c`) | Level Zero USM / `dma-buf` | **`1.23 TF/s`** · **`1.32×` `GPU \|\| NPU`** (`24/24` exact) |
+| **Apple Silicon** (`M4`, 24 GiB UMA) | Apple M4 ANE (`38 TOPS`) | `AppleCoreMl` (MILSpec v7 + `MLComputePlan`) | `IOSurface` (64 B) | **`4.17 TF/s`** · **`2.36×` vs GPU** (`Metal \|\| ANE`, `32/32` exact) |
+| **AMD Strix Halo & Gorgon Halo** (`gfx1151`) | AMD XDNA 2 (`58 TOPS`) | `AmdXrt` (`bfp16ebs8` over `dlopen` XRT bridge) | `dma-buf` / `PinnedHipStage` | **`19.66 TF/s`** pre-packed · **`8.27 TF/s`** zero-copy · **`7.52 TF/s`** `GPU \|\| NPU` (`1.51×`) |
+| **Snapdragon X Series** (`X2 Elite`, Windows Arm64) | Qualcomm Hexagon V81 (`80 TOPS`) | `QualcommQnnHtp` (zero-spill VTCM Dual-HMX) | FastRPC shared mem | **`3.08 TF/s`** (`2.45×` GPU) · **`2.64 TF/s`** `GPU \|\| NPU` |
+| **Intel GPU** (`Core Ultra 7 356H`, Panther Lake) | Intel NPU 5000 (`50 TOPS`) | `IntelOpenVino` (`WinDll`/`dlopen` `openvino_c`) | Level Zero USM / `dma-buf` | **`1.41 TF/s`** `GPU \|\| NPU` (`24/24` exact) |
 
 ## 2. Multi-Node Cluster Support (`2`, `4`, and `8` Nodes)
 
@@ -46,17 +46,18 @@ Distributed TP and PP execution supports multi-node clusters (`world_size >= 2`)
 - **Catalog & Shard Scale**:
   - `dubu serve --catalog` permits `world_size >= 2` for both Pipeline Parallel (`PP`) and Tensor Parallel (`TP`).
 
-## 3. Persisted First-Run Calibration (Schema v2) for Unseen Devices
+## 3. Persisted First-Run Calibration (Schema v3) for Unseen Devices
 
-Run `dubu bench hardware synthetic --save-calibration` (and `rdma` / `npu` where applicable) once on any new device or driver release:
+Run `dubu bench hardware autotune --save-calibration` (and `synthetic` / `rdma` / `npu` where applicable) once on any new device or driver release:
 
 ```sh
+dubu bench hardware autotune --save-calibration
 dubu bench hardware synthetic --save-calibration
 dubu bench hardware npu --save-calibration
 dubu bench hardware rdma --save-calibration
 ```
 
-This writes backward-compatible schema v2 calibration (`STREAM` bandwidth, `measured_tflops_fp16`, `measured_tflops_int8`, `TileHints`, and `RdmaLinkCalibration`) to the user hardware cache directory (`%LOCALAPPDATA%\dubu\hw\<fingerprint>.json` on Windows; `$XDG_CACHE_HOME/dubu/hw/<fingerprint>.json` or `~/.cache/dubu/hw/<fingerprint>.json` on Linux/macOS). Subsequent `dubu` invocations load it automatically into `HardwareCapabilities` and heterogeneous cluster placement unless `DUBU_NO_HW_CACHE=1` is set.
+This writes backward-compatible schema v3 calibration (`cpu` SIMD bandwidth, `tiers`, `accelerators`, zero-vendor-hardcoding `synthesize_unknown_plan_hints`, `STREAM` bandwidth, `measured_tflops_fp16`, `measured_tflops_int8`, `TileHints`, and `RdmaLinkCalibration`) to the user hardware cache directory (`%LOCALAPPDATA%\dubu\hw\<fingerprint>.json` on Windows; `$XDG_CACHE_HOME/dubu/hw/<fingerprint>.json` or `~/.cache/dubu/hw/<fingerprint>.json` on Linux/macOS). Custom accelerators load automatically via `DUBU_ACCEL_ABI_V1` (`DUBU_ACCEL_PLUGINS` or `~/.local/share/dubu/plugins`). Subsequent `dubu` invocations load calibration automatically into `HardwareCapabilities` and heterogeneous cluster placement unless `DUBU_NO_HW_CACHE=1` is set.
 
 ## 4. Heterogeneous Multi-Node Computing
 

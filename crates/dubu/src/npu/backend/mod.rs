@@ -721,6 +721,89 @@ impl NpuSession {
         }
     }
 
+    /// Returns `true` when hot-path weight lookup must stay strictly non-blocking (never stall
+    /// TTFT on lazy CPU FP16 dequantization). Enabled by default for `NpuMode::Auto` unless
+    /// overridden via `DUBU_NPU_SYNC_DEQUANT=1`.
+    pub fn should_use_nonblocking_weight_cache(&self) -> bool {
+        if std::env::var_os("DUBU_NPU_SYNC_DEQUANT").is_some_and(|v| v == "1") {
+            return false;
+        }
+        self.config.mode == NpuMode::Auto
+    }
+
+    /// Solve an optimal token-dimension (`M`-split) `(m_gpu, m_npu)` partition for overlapping a
+    /// prefill GEMM across GPU and NPU using the analytical roofline model.
+    ///
+    /// Enforces a strict no-regression gate: returns `Some((m_gpu, m_npu))` only when
+    /// `max(T_gpu(m_gpu), T_npu(m_npu) + handoff_us) * 1.04 <= T_gpu(batch)`.
+    pub fn plan_hetero_m_split(
+        &self,
+        batch: usize,
+        rows: usize,
+        cols: usize,
+        zero_copy: bool,
+    ) -> Option<(usize, usize)> {
+        const MIN_SPEEDUP_RATIO: f64 = 1.04;
+        if batch < 2
+            || rows == 0
+            || cols == 0
+            || self.is_decode_contention_throttled()
+            || !self.capability.available
+            || !self.config.mode.allows_prefill()
+            || !self.config.parallel_split
+            || self.is_circuit_open()
+        {
+            return None;
+        }
+        if !self.calibration.gpu_prefill_gflops.is_finite()
+            || !self.calibration.npu_prefill_gflops.is_finite()
+            || self.calibration.gpu_prefill_gflops <= 0.0
+            || self.calibration.npu_prefill_gflops <= 0.0
+        {
+            return None;
+        }
+        let gpu_gflops = self.calibration.gpu_prefill_gflops.max(1.0);
+        let npu_gflops = self.calibration.npu_prefill_gflops.max(1.0);
+        let copy_bytes = ((batch as f64) * (cols as f64) + (batch as f64) * (rows as f64)) * 4.0;
+        let handoff_us = if zero_copy {
+            25.0
+        } else {
+            self.calibration.handoff_overhead_us.max(0.0) + copy_bytes / (25.0 * 1.0e3)
+        };
+        let flop_per_tok = 2.0 * (rows as f64) * (cols as f64);
+        let t_per_tok_gpu = flop_per_tok / (gpu_gflops * 1.0e3);
+        let t_per_tok_npu = flop_per_tok / (npu_gflops * 1.0e3);
+        let t_gpu_only = t_per_tok_gpu * (batch as f64);
+        let m_npu_star = (t_gpu_only - handoff_us) / (t_per_tok_gpu + t_per_tok_npu);
+        if !m_npu_star.is_finite() || m_npu_star <= 0.0 {
+            return None;
+        }
+
+        let align = if batch >= 32 { 16usize } else { 1usize };
+        let lo = ((m_npu_star / align as f64).floor() as usize).saturating_mul(align);
+        let hi = ((m_npu_star / align as f64).ceil() as usize).saturating_mul(align);
+        let max_aligned = ((batch - 1) / align).saturating_mul(align);
+
+        let mut best: Option<(f64, usize, usize)> = None;
+        for cand_npu in [lo, hi, max_aligned] {
+            if cand_npu == 0 || cand_npu >= batch {
+                continue;
+            }
+            let cand_gpu = batch - cand_npu;
+            let t_split = (t_per_tok_gpu * (cand_gpu as f64))
+                .max(t_per_tok_npu * (cand_npu as f64) + handoff_us);
+            if best.is_none_or(|(best_t, _, _)| t_split < best_t) {
+                best = Some((t_split, cand_gpu, cand_npu));
+            }
+        }
+        let (t_split, m_gpu, m_npu) = best?;
+        if t_split.is_finite() && t_split * MIN_SPEEDUP_RATIO <= t_gpu_only {
+            Some((m_gpu, m_npu))
+        } else {
+            None
+        }
+    }
+
     /// Compute token-dimension (`M`-split) `(m_gpu, m_npu)` partition for overlapping a single
     /// prefill GEMM across GPU and NPU weighted by calibrated throughput and handoff overhead.
     /// Returns `None` when splitting is disabled or predicted not to beat GPU-only execution.
@@ -1306,6 +1389,12 @@ impl NpuSession {
         if let Ok(mut slot) = self.budget_ledger.lock() {
             *slot = Some((ledger, domain));
         }
+    }
+
+    /// Pure non-blocking cache lookup for already-pinned transposed FP16 weights keyed by
+    /// [`ObjectId`]. Returns `None` immediately on miss or lock contention without blocking.
+    pub fn get_cached_f16_object_if_ready(&self, obj_id: ObjectId) -> Option<Arc<Vec<u16>>> {
+        self.weight_cache.try_lock().ok()?.get(obj_id.0)
     }
 
     /// Look up or build and pin transposed FP16 weights keyed by logical [`ObjectId`].

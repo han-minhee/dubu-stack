@@ -968,6 +968,107 @@ impl Engine {
             &cfg.load_options.ssd_offload,
         )?;
         npu.attach_budget_ledger(Arc::clone(&topology.ledger), topology.gpu_domain);
+        if npu.config.mode != NpuMode::Off
+            && npu.supports_f16_gemm()
+            && std::env::var_os("DUBU_NPU_PREWARM").is_none_or(|v| v != "0")
+        {
+            if std::env::var_os("DUBU_NPU_PREWARM").is_some_and(|v| v == "1") {
+                let t_pw = std::time::Instant::now();
+                let mut refs: Vec<&crate::models::WeightMatrix> = Vec::new();
+                for layer in &model.weights.layers {
+                    refs.push(&layer.q_proj);
+                    refs.push(&layer.k_proj);
+                    refs.push(&layer.v_proj);
+                    refs.push(&layer.o_proj);
+                    if let crate::models::FfnWeights::Dense { gate, up, down } = &layer.ffn {
+                        refs.push(gate);
+                        refs.push(up);
+                        refs.push(down);
+                    }
+                }
+                match &model.weights.variant {
+                    crate::models::ModelWeightsVariant::Gemma4(g) => {
+                        for layer in &g.layers {
+                            if let Some(m) = &layer.wqkv {
+                                refs.push(m);
+                            }
+                            if let Some(m) = &layer.wq {
+                                refs.push(m);
+                            }
+                            if let Some(m) = &layer.wk {
+                                refs.push(m);
+                            }
+                            if let Some(m) = &layer.wv {
+                                refs.push(m);
+                            }
+                            refs.push(&layer.wo);
+                            if let Some((gate, up, down)) = &layer.ffn_dense_mlp {
+                                refs.push(gate);
+                                refs.push(up);
+                                refs.push(down);
+                            }
+                        }
+                    }
+                    crate::models::ModelWeightsVariant::Qwen4(q) => {
+                        for layer in &q.layers {
+                            match &layer.attn {
+                                crate::models::arch::qwen4::Qwen4AttnWeights::Qsa {
+                                    wq,
+                                    wk,
+                                    wv,
+                                    wo,
+                                    ..
+                                } => {
+                                    refs.push(wq);
+                                    refs.push(wk);
+                                    refs.push(wv);
+                                    refs.push(wo);
+                                }
+                                crate::models::arch::qwen4::Qwen4AttnWeights::Linear {
+                                    qkv_gate,
+                                    wqkv,
+                                    wqkv_gate,
+                                    ssm_out,
+                                    ..
+                                } => {
+                                    if let Some(m) = qkv_gate {
+                                        refs.push(m);
+                                    }
+                                    if let Some(m) = wqkv {
+                                        refs.push(m);
+                                    }
+                                    if let Some(m) = wqkv_gate {
+                                        refs.push(m);
+                                    }
+                                    refs.push(ssm_out);
+                                }
+                            }
+                            if let Some(sh) = &layer.ffn.shared {
+                                refs.push(&sh.gate);
+                                refs.push(&sh.up);
+                                refs.push(&sh.down);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let total = refs.len();
+                let warmed =
+                    crate::models::npu_bridge::prewarm_layer_weights_bounded(&dev, &npu, &refs);
+                tracing::info!(
+                    warmed,
+                    total,
+                    used_bytes = npu.weight_cache_used_bytes(),
+                    elapsed_ms = t_pw.elapsed().as_millis() as u64,
+                    "bounded synchronous NPU FP16 weight pre-warm complete"
+                );
+            } else {
+                tracing::debug!(
+                    mode = ?npu.config.mode,
+                    "skipping background NPU weight pre-warm (WeightMatrix is not Clone and Device::read_* mutates global hal_progress/staging_pool); set DUBU_NPU_PREWARM=1 for bounded sync pre-warm"
+                );
+            }
+        }
         Ok(Self {
             dev,
             model,
