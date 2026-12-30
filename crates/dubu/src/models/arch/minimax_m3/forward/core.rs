@@ -790,7 +790,28 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                         &scratch.partial_scratch,
                         batch,
                     );
-                } else {
+                } else if !(batch > 1
+                    && npu_prefill.is_some_and(|n| {
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            &layer.wo,
+                            &scratch.mm_attn_out_rot,
+                            o_dst,
+                            &scratch.partial_scratch,
+                            batch,
+                            true,
+                        ) || crate::models::npu_bridge::try_linear_npu(
+                            dev,
+                            n,
+                            &layer.wo,
+                            &scratch.mm_attn_out_rot,
+                            o_dst,
+                            batch,
+                            true,
+                        )
+                    }))
+                {
                     layer.wo.linear_pre_fwht(
                         dev,
                         &scratch.mm_attn_out_rot,
@@ -806,13 +827,37 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                     &scratch.attn_out,
                     batch * local_nh * hd,
                 );
-                layer.wo.linear(
-                    dev,
-                    &scratch.attn_out,
-                    o_dst,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if !(batch > 1
+                    && !draft_only
+                    && npu_prefill.is_some_and(|n| {
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            &layer.wo,
+                            &scratch.attn_out,
+                            o_dst,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) || crate::models::npu_bridge::try_linear_npu(
+                            dev,
+                            n,
+                            &layer.wo,
+                            &scratch.attn_out,
+                            o_dst,
+                            batch,
+                            false,
+                        )
+                    }))
+                {
+                    layer.wo.linear(
+                        dev,
+                        &scratch.attn_out,
+                        o_dst,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
             }
             if profile.is_some() {
                 let _ = dev.sync();
@@ -1418,7 +1463,16 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                     );
                 }
                 if npu_prefill.is_some_and(|n| {
-                    crate::models::npu_bridge::try_linear_npu(
+                    crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                        dev,
+                        Some(n),
+                        down,
+                        &scratch.gate,
+                        ffn_dst,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ) || crate::models::npu_bridge::try_linear_npu(
                         dev,
                         n,
                         down,
@@ -1605,7 +1659,16 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                             );
                         }
                         if npu_prefill.is_some_and(|n| {
-                            crate::models::npu_bridge::try_linear_npu(
+                            crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                                dev,
+                                Some(n),
+                                sd,
+                                &scratch.gate,
+                                &scratch.mm_shared_out,
+                                &scratch.partial_scratch,
+                                batch,
+                                false,
+                            ) || crate::models::npu_bridge::try_linear_npu(
                                 dev,
                                 n,
                                 sd,
@@ -2144,8 +2207,18 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                         },
                     )?;
                 } else {
-                    crate::models::arch::gpu_forward_ffn(
-                        dev, cfg, f, &ffn_in, None, &ffn_out, batch, scratch,
+                    crate::models::arch::gpu_forward_ffn_with_npu(
+                        dev,
+                        cfg,
+                        f,
+                        &ffn_in,
+                        None,
+                        &ffn_out,
+                        batch,
+                        scratch,
+                        false,
+                        None,
+                        npu_prefill,
                     )?;
                 }
                 if profile.is_some() {

@@ -351,23 +351,44 @@ pub(super) fn gpu_forward_hy4_mla(
         ensure_hy4_idx_kv_buffers(dev, seq, kv_layer, needed_tokens, idx_dim, kpool);
         {
             let ik_raw = seq.indexer_k_raw.get(&kv_layer).unwrap();
-            for t in 0..batch {
-                let dst_off = (pos_start + t) * 2 * idx_dim;
-                copy_slice(
-                    dev,
-                    &scratch.hy4_idx_iv,
-                    ik_raw,
-                    t * idx_dim,
-                    dst_off,
-                    idx_dim,
-                );
+            if batch == 1 {
+                let dst_off = pos_start * 2 * idx_dim;
+                copy_slice(dev, &scratch.hy4_idx_iv, ik_raw, 0, dst_off, idx_dim);
                 copy_slice(
                     dev,
                     &scratch.hy4_idx_ig,
                     ik_raw,
-                    t * idx_dim,
+                    0,
                     dst_off + idx_dim,
                     idx_dim,
+                );
+            } else {
+                // Interleave `[iv | ig]` across the full prefill batch in 3 launches instead of `2*batch`.
+                crate::models::arch::scatter_strided_cols(
+                    dev,
+                    &scratch.hy4_idx_iv,
+                    &scratch.hy4_idx_k,
+                    batch,
+                    2 * idx_dim,
+                    0,
+                    idx_dim,
+                );
+                crate::models::arch::scatter_strided_cols(
+                    dev,
+                    &scratch.hy4_idx_ig,
+                    &scratch.hy4_idx_k,
+                    batch,
+                    2 * idx_dim,
+                    idx_dim,
+                    idx_dim,
+                );
+                copy_slice(
+                    dev,
+                    &scratch.hy4_idx_k,
+                    ik_raw,
+                    0,
+                    pos_start * 2 * idx_dim,
+                    batch * 2 * idx_dim,
                 );
             }
         }

@@ -992,7 +992,7 @@ pub fn ensure_memlock_limit() -> MemlockAdjustResult {
             if v == libc::RLIM_INFINITY {
                 u64::MAX
             } else {
-                v as u64
+                v
             }
         };
         let cur = to_bytes(rl.rlim_cur);
@@ -1282,16 +1282,17 @@ fn command_exists(name: &str) -> bool {
     };
     std::env::split_paths(&path_var).any(|dir| {
         let candidate = dir.join(name);
-        if candidate.is_file() {
-            return true;
-        }
         #[cfg(target_os = "windows")]
         {
-            if dir.join(format!("{name}.exe")).is_file() {
+            if candidate.is_file() || dir.join(format!("{name}.exe")).is_file() {
                 return true;
             }
+            false
         }
-        false
+        #[cfg(not(target_os = "windows"))]
+        {
+            candidate.is_file()
+        }
     })
 }
 
@@ -1456,12 +1457,12 @@ fn collect_host_checks() -> Vec<DepCheck> {
             let soft = if rl.rlim_cur == libc::RLIM_INFINITY {
                 u64::MAX
             } else {
-                rl.rlim_cur as u64
+                rl.rlim_cur
             };
             let hard = if rl.rlim_max == libc::RLIM_INFINITY {
                 u64::MAX
             } else {
-                rl.rlim_max as u64
+                rl.rlim_max
             };
             let fmt_lim = |v: u64| {
                 if v == u64::MAX {

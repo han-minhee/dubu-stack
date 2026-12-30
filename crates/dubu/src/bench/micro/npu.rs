@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::core::{DType, DubuConfig, NpuCalibration, NpuCapability, NpuMode};
+use crate::core::{DType, DubuConfig, EnergyMeter, NpuCalibration, NpuCapability, NpuMode};
 use crate::kernels::Device;
 use crate::models::WeightMatrix;
 use crate::npu::{ArtifactCache, NpuSession, probe_npu};
@@ -135,12 +135,13 @@ pub fn run_npu_bench(
         println!("  NPU note         : {reason}");
     }
     println!(
-        "  NPU session      : executor={} f16_gemm={} backend={} cal_gpu={:.1} GFLOP/s cal_npu={:.1} GFLOP/s",
+        "  NPU session      : executor={} f16_gemm={} backend={} cal_gpu={:.1} GFLOP/s cal_npu={:.1} GFLOP/s profile={}",
         session.has_gemm_executor(),
         session.supports_f16_gemm(),
         stats.backend,
-        session.calibration.gpu_prefill_gflops,
-        session.calibration.npu_prefill_gflops,
+        session.calibration_snapshot().gpu_prefill_gflops,
+        session.calibration_snapshot().npu_prefill_gflops,
+        session.effective_power_profile().as_str(),
     );
     probe_amd_xdna_live();
 
@@ -186,13 +187,24 @@ pub fn run_npu_bench(
 
     // 2. GEMM sweep: GPU-only vs NPU-only vs Concurrent GPU||NPU across prefill sizes.
     println!(
-        "\n{:<16} | {:>11} | {:>11} | {:>14} | {:>8} | {:>10}",
-        "Shape (MxNxK)", "GPU (TF/s)", "NPU (TF/s)", "GPU||NPU(TF/s)", "Speedup", "Contention"
+        "\n{:<16} | {:>11} | {:>11} | {:>14} | {:>8} | {:>10} | {:>18}",
+        "Shape (MxNxK)",
+        "GPU (TF/s)",
+        "NPU (TF/s)",
+        "GPU||NPU(TF/s)",
+        "Speedup",
+        "Contention",
+        "Power (G/N/C W)"
     );
-    println!("{}", "-".repeat(82));
+    println!("{}", "-".repeat(104));
 
-    let mut cal_gpu_128_gflops = session.calibration.gpu_prefill_gflops;
-    let mut cal_npu_128_gflops = session.calibration.npu_prefill_gflops;
+    let init_cal = session.calibration_snapshot();
+    let mut cal_gpu_128_gflops = init_cal.gpu_prefill_gflops;
+    let mut cal_npu_128_gflops = init_cal.npu_prefill_gflops;
+    let mut cal_gpu_watts = init_cal.gpu_avg_watts;
+    let mut cal_npu_watts = init_cal.npu_avg_watts;
+    let mut cal_conc_watts = init_cal.concurrent_avg_watts;
+    let mut cal_eta = init_cal.concurrent_contention_eta;
     let mut rec_min_batch: Option<usize> = None;
 
     for &(n, k) in &[(4096usize, 4096usize), (5376usize, 5376usize)] {
@@ -218,15 +230,20 @@ pub fn run_npu_bench(
             // Warmup GPU
             w_gpu_a.linear(dev, &x_gpu, &out_gpu_a, &partial, m);
             dev.sync()?;
+            let g_meter = EnergyMeter::start();
             let t_g0 = Instant::now();
             for _ in 0..n_iters {
                 w_gpu_a.linear(dev, &x_gpu, &out_gpu_a, &partial, m);
                 dev.sync()?;
             }
             let gpu_s = t_g0.elapsed().as_secs_f64() / n_iters as f64;
+            let g_energy = g_meter.finish();
+            let gpu_w = g_energy.avg_watts;
             let gpu_tflops = (flops / gpu_s.max(1e-9)) / 1e12;
 
-            let (npu_tflops, conc_tflops, speedup, contention) = if session.supports_f16_gemm() {
+            let (npu_tflops, conc_tflops, speedup, contention, npu_w, conc_w) = if session
+                .supports_f16_gemm()
+            {
                 // Warmup NPU (compiles/reloads QNN context cache and ramps HTP burst clocks).
                 let mut warm = None;
                 for _ in 0..3 {
@@ -236,12 +253,14 @@ pub fn run_npu_bench(
                     }
                 }
                 if warm.is_some() {
+                    let n_meter = EnergyMeter::start();
                     let t_n0 = Instant::now();
                     for _ in 0..n_iters {
                         let _ =
                             session.try_gemm_f32_with_f16_weights(DType::F16, &x_h, &w_kn, m, n, k);
                     }
                     let npu_s = t_n0.elapsed().as_secs_f64() / n_iters as f64;
+                    let n_energy = n_meter.finish();
                     let n_tf = (flops / npu_s.max(1e-9)) / 1e12;
 
                     // Concurrent GPU (Branch A) || NPU (Branch B): 2 * flops total work.
@@ -249,6 +268,7 @@ pub fn run_npu_bench(
                     w_gpu_b.linear(dev, &x_gpu, &out_gpu_b, &partial, m);
                     dev.sync()?;
 
+                    let c_meter = EnergyMeter::start();
                     let t_c0 = Instant::now();
                     for _ in 0..n_iters {
                         std::thread::scope(|s| {
@@ -268,6 +288,7 @@ pub fn run_npu_bench(
                         });
                     }
                     let conc_s = t_c0.elapsed().as_secs_f64() / n_iters as f64;
+                    let c_energy = c_meter.finish();
                     let c_tf = ((2.0 * flops) / conc_s.max(1e-9)) / 1e12;
                     let spd = n_tf / gpu_tflops.max(1e-6);
                     let sum_isolated = gpu_tflops + n_tf;
@@ -282,26 +303,52 @@ pub fn run_npu_bench(
                         if m == 128 {
                             cal_gpu_128_gflops = gpu_tflops * 1000.0;
                             cal_npu_128_gflops = n_tf * 1000.0;
+                            if g_energy.elapsed_s >= 0.25
+                                && let Some(w) = gpu_w
+                            {
+                                cal_gpu_watts = w;
+                            }
+                            if n_energy.elapsed_s >= 0.25
+                                && let Some(w) = n_energy.avg_watts
+                            {
+                                cal_npu_watts = w;
+                            }
+                            if c_energy.elapsed_s >= 0.25
+                                && let Some(w) = c_energy.avg_watts
+                            {
+                                cal_conc_watts = w;
+                            }
+                            cal_eta = cont.clamp(0.35, 1.0);
                         }
                     }
-                    (n_tf, c_tf, spd, cont)
+                    (
+                        n_tf,
+                        c_tf,
+                        spd,
+                        cont,
+                        n_energy.avg_watts,
+                        c_energy.avg_watts,
+                    )
                 } else {
-                    (0.0, gpu_tflops, 0.0, 1.0)
+                    (0.0, gpu_tflops, 0.0, 1.0, None, None)
                 }
             } else {
-                (0.0, gpu_tflops, 0.0, 1.0)
+                (0.0, gpu_tflops, 0.0, 1.0, None, None)
             };
 
+            let fmt_w = |w: Option<f64>| w.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}"));
             let label = format!("{m}x{n}x{k}");
             if npu_tflops > 0.0 {
+                let p_str = format!("{}/{}/{}", fmt_w(gpu_w), fmt_w(npu_w), fmt_w(conc_w));
                 println!(
-                    "{label:<16} | {:>11.3} | {:>11.3} | {:>14.3} | {:>7.2}x | {:>9.2}x",
-                    gpu_tflops, npu_tflops, conc_tflops, speedup, contention,
+                    "{label:<16} | {:>11.3} | {:>11.3} | {:>14.3} | {:>7.2}x | {:>9.2}x | {:>18}",
+                    gpu_tflops, npu_tflops, conc_tflops, speedup, contention, p_str,
                 );
             } else {
+                let p_str = format!("{}/-/-", fmt_w(gpu_w));
                 println!(
-                    "{label:<16} | {:>11.3} | {:>11} | {:>14} | {:>8} | {:>10}",
-                    gpu_tflops, "n/a", "n/a", "n/a", "n/a",
+                    "{label:<16} | {:>11.3} | {:>11} | {:>14} | {:>8} | {:>10} | {:>18}",
+                    gpu_tflops, "n/a", "n/a", "n/a", "n/a", p_str,
                 );
             }
         }
@@ -391,6 +438,13 @@ pub fn run_npu_bench(
                         "GPU||ZeroCopy-NPU : [{zm}x{zn}x{zk}] {conc_tf:.3} TF/s ({:.2} ms/pair)",
                         conc_s * 1000.0,
                     );
+                    if zc_tf * 1000.0 > cal_npu_128_gflops {
+                        cal_npu_128_gflops = zc_tf * 1000.0;
+                        let zc_denom = (cal_gpu_128_gflops / 1000.0) + zc_tf;
+                        if zc_denom > 1e-6 {
+                            cal_eta = (conc_tf / zc_denom).clamp(0.35, 1.0);
+                        }
+                    }
                 }
             } else {
                 println!(
@@ -411,15 +465,23 @@ pub fn run_npu_bench(
             hardware_fingerprint: probed.fingerprint.clone(),
             gpu_prefill_gflops: cal_gpu_128_gflops,
             npu_prefill_gflops: cal_npu_128_gflops,
-            handoff_overhead_us: session.calibration.handoff_overhead_us,
+            handoff_overhead_us: init_cal.handoff_overhead_us,
             recommended_prefill_min_batch: rec_min_batch.unwrap_or(stack.npu.prefill_min_batch),
+            gpu_avg_watts: cal_gpu_watts,
+            npu_avg_watts: cal_npu_watts,
+            concurrent_avg_watts: cal_conc_watts,
+            package_tdp_watts: init_cal.package_tdp_watts,
+            concurrent_contention_eta: cal_eta,
         };
         cal.save_to_file(&cal_path)?;
         println!(
-            "\nSaved NPU calibration to {} (gpu={:.1} GFLOP/s, npu={:.1} GFLOP/s, min_batch={})",
+            "\nSaved NPU calibration to {} (gpu={:.1} GFLOP/s/{:.1}W, npu={:.1} GFLOP/s/{:.1}W, eta={:.2}, min_batch={})",
             cal_path.display(),
             cal.gpu_prefill_gflops,
+            cal.gpu_avg_watts,
             cal.npu_prefill_gflops,
+            cal.npu_avg_watts,
+            cal.concurrent_contention_eta,
             cal.recommended_prefill_min_batch,
         );
     }

@@ -1675,6 +1675,7 @@ mod tests {
             npu_prefill_gflops: 2800.0,
             handoff_overhead_us: 150.0,
             recommended_prefill_min_batch: 32,
+            ..NpuCalibration::default()
         };
         let cache = ArtifactCache::new(tmp.path());
         let session = NpuSession::from_parts(cap, cfg, cal, cache, Some(Arc::new(exec)));

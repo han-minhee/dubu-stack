@@ -734,11 +734,7 @@ impl ExecutionRecipe {
                 if matches!(gpu.arch_gen, Some(ArchGen::AmdGfx(g)) if g >= 1152)
                     || contains_any(&lower, &["gorgon", "gfx1152", "gfx1153"])
                 {
-                    if backend == "rocm-hip" && arch_name.eq_ignore_ascii_case("MuseGlimmer") {
-                        Some("strix-halo-muse")
-                    } else {
-                        Some("gorgon-halo-uma")
-                    }
+                    Some("gorgon-halo-uma")
                 } else if matches!(gpu.arch_gen, Some(ArchGen::AmdGfx(1151)))
                     || contains_any(
                         &lower,
@@ -820,6 +816,9 @@ impl ExecutionRecipe {
                             } else {
                                 1024
                             });
+                            if arch_name.eq_ignore_ascii_case("MuseGlimmer") {
+                                r.rq_wmma = RqWmmaPolicy::Fp16Only;
+                            }
                         }
                         "amd-ryzen-igpu" if system_ram_bytes <= 24 * GIB => {
                             r.max_batch_override = Some(128);

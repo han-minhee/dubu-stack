@@ -1308,7 +1308,11 @@ pub(super) fn gpu_forward_ernie55_core(
         );
         copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, batch * hc_dim);
 
-        if batch > 1 && l % 4 == 3 {
+        if batch > 1
+            && let Some(stride) = dev.profile.periodic_batch_sync_stride()
+            && stride > 0
+            && (l + 1).is_multiple_of(stride)
+        {
             let _ = dev.sync();
         }
 

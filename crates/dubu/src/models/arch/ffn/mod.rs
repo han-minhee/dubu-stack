@@ -3,6 +3,7 @@ mod loader;
 mod moe_blocksum;
 pub mod moe_cpu_simd;
 mod moe_packed;
+pub mod moe_spec;
 
 pub use dense::PackedMoeProf;
 pub use dense::apply_ffn_activation_gpu;
@@ -16,3 +17,4 @@ pub(crate) use moe_blocksum::packed_moe_supports_b1_blocksum;
 pub(crate) use moe_blocksum::try_moe_forward_b1_blocksum;
 pub(crate) use moe_blocksum::try_moe_forward_b1_blocksum_prof;
 pub(crate) use moe_packed::gpu_forward_packed_moe_exec;
+pub use moe_spec::apply_moe_spec_expert_budget;

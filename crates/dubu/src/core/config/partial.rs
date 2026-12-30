@@ -9,7 +9,7 @@ use super::schema::{
 };
 use crate::core::dtype::{CoreError, Result};
 use crate::core::memory::{MemoryTierPolicy, SpillTierConfig};
-use crate::core::npu::{NpuMode, NpuVendor};
+use crate::core::npu::{NpuMode, NpuPowerProfile, NpuVendor};
 use crate::core::ssd::SsdOffloadMode;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,6 +97,9 @@ pub struct PartialNpuConfig {
     pub max_cache_mb: Option<u64>,
     pub wait_compile: Option<bool>,
     pub max_ram_mb: Option<u64>,
+    pub power_profile: Option<NpuPowerProfile>,
+    pub power_budget_watts: Option<f64>,
+    pub prewarm_budget_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -516,6 +519,27 @@ impl DubuConfig {
                 n.wait_compile,
                 prov,
                 "npu.wait_compile",
+                src
+            );
+            apply_opt!(
+                self.npu.power_profile,
+                n.power_profile,
+                prov,
+                "npu.power_profile",
+                src
+            );
+            apply_some!(
+                self.npu.power_budget_watts,
+                n.power_budget_watts,
+                prov,
+                "npu.power_budget_watts",
+                src
+            );
+            apply_opt!(
+                self.npu.prewarm_budget_ms,
+                n.prewarm_budget_ms,
+                prov,
+                "npu.prewarm_budget_ms",
                 src
             );
             if let Some(mb) = n.max_ram_mb {

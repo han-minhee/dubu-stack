@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use super::schema::{ConfigKeyDoc, ConfigProvenance, ConfigSource, DraftStrategyKind, DubuConfig};
 use crate::core::dtype::{CoreError, Result};
 use crate::core::memory::MemoryTierPolicy;
-use crate::core::npu::{NpuMode, NpuVendor};
+use crate::core::npu::{NpuMode, NpuPowerProfile, NpuVendor};
 use crate::core::ssd::SsdOffloadMode;
 
 const MIB: u64 = 1024 * 1024;
@@ -254,6 +254,24 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "DUBU_NPU__MAX_CONCURRENT_JOBS",
         "usize",
         "Concurrent NPU compile/dispatch jobs (1..=8)"
+    ),
+    (
+        "npu.power_profile",
+        "DUBU_NPU__POWER_PROFILE",
+        "enum",
+        "NPU power-performance Pareto profile (max-perf, balanced, max-efficiency, eco)"
+    ),
+    (
+        "npu.power_budget_watts",
+        "DUBU_NPU__POWER_BUDGET_WATTS",
+        "f64|none",
+        "Optional package/accelerator power cap in Watts"
+    ),
+    (
+        "npu.prewarm_budget_ms",
+        "DUBU_NPU__PREWARM_BUDGET_MS",
+        "u64",
+        "Bounded load-time NPU FP16 weight prewarm budget in ms (0 = off)"
     ),
     (
         "npu.max_cache_mb",
@@ -669,6 +687,15 @@ impl DubuConfig {
             }
             "npu.cache_dir" => self.npu.cache_dir = opt_path(val),
             "npu.wait_compile" => self.npu.wait_compile = parse_bool(key, val)?,
+            "npu.power_profile" => self.npu.power_profile = NpuPowerProfile::parse(val)?,
+            "npu.power_budget_watts" => {
+                self.npu.power_budget_watts = if val.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(parse_num(key, val)?)
+                };
+            }
+            "npu.prewarm_budget_ms" => self.npu.prewarm_budget_ms = parse_num(key, val)?,
             "server.host" => self.server.host = val.to_owned(),
             "server.port" => self.server.port = parse_num(key, val)?,
             "server.max_concurrent_requests" => {

@@ -276,7 +276,16 @@ pub(crate) fn gpu_forward_gemma4_core(
         };
         if let Some(wqkv) = &layer.wqkv {
             if !(npu_prefill.is_some_and(|n| {
-                crate::models::npu_bridge::try_linear_npu(
+                crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                    dev,
+                    Some(n),
+                    wqkv,
+                    &scratch.normed,
+                    &scratch.gate,
+                    &scratch.partial_scratch,
+                    cur_batch,
+                    false,
+                ) || crate::models::npu_bridge::try_linear_npu(
                     dev,
                     n,
                     wqkv,
@@ -601,7 +610,16 @@ pub(crate) fn gpu_forward_gemma4_core(
                     wv.cols(),
                 ))
             {
-                let q_ok = crate::models::npu_bridge::try_linear_npu(
+                let q_ok = crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                    dev,
+                    Some(n),
+                    wq,
+                    &scratch.normed,
+                    &scratch.q,
+                    &scratch.partial_scratch,
+                    cur_batch,
+                    false,
+                ) || crate::models::npu_bridge::try_linear_npu(
                     dev,
                     n,
                     wq,
@@ -1031,7 +1049,16 @@ pub(crate) fn gpu_forward_gemma4_core(
             let wo_did_fp16 = false;
             if !wo_did_fp16
                 && !(npu_prefill.is_some_and(|n| {
-                    crate::models::npu_bridge::try_linear_npu(
+                    crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                        dev,
+                        Some(n),
+                        &layer.wo,
+                        &scratch.attn_out,
+                        &scratch.x,
+                        &scratch.partial_scratch,
+                        cur_batch,
+                        is_q4h && batched_decode.is_none(),
+                    ) || crate::models::npu_bridge::try_linear_npu(
                         dev,
                         n,
                         &layer.wo,
@@ -1608,7 +1635,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                 } else {
                     dev.empty_f32(cur_batch * h)
                 };
-                crate::models::arch::gpu_forward_ffn(
+                crate::models::arch::gpu_forward_ffn_with_npu(
                     dev,
                     cfg,
                     moe,
@@ -1617,6 +1644,9 @@ pub(crate) fn gpu_forward_gemma4_core(
                     &moe_out,
                     cur_batch,
                     scratch,
+                    false,
+                    None,
+                    npu_prefill,
                 )?;
                 let moe_norm = if can_graph_gemma4_moe {
                     scratch.q4_dn_k.clone()
@@ -1679,6 +1709,39 @@ pub(crate) fn gpu_forward_gemma4_core(
                 let mut dd_done_fused = false;
                 #[allow(clippy::if_same_then_else)]
                 if npu_prefill.is_some_and(|n| {
+                    let force_fused =
+                        std::env::var_os("DUBU_NPU_FUSED_FFN").is_some_and(|v| v == "1");
+                    let want_fused = force_fused
+                        || (!n.should_parallel_split_gemm(
+                            crate::core::DType::F16,
+                            cur_batch,
+                            dg.rows(),
+                            dg.cols(),
+                        ) && n.should_offload_prefill_gemm(
+                            crate::core::DType::F16,
+                            cur_batch,
+                            dg.rows(),
+                            dg.cols(),
+                        ));
+                    want_fused
+                        && dg.expects_fwht_input() == du.expects_fwht_input()
+                        && !down_has_lora
+                        && lora.is_none()
+                        && crate::models::npu_bridge::try_ffn_npu_fused(
+                            dev,
+                            n,
+                            cfg,
+                            dg,
+                            du,
+                            dd,
+                            &scratch.normed,
+                            &scratch.x,
+                            cur_batch,
+                            false,
+                        )
+                }) {
+                    dd_done_fused = true;
+                } else if npu_prefill.is_some_and(|n| {
                     n.should_parallel_split_gemm(
                         crate::core::DType::F16,
                         cur_batch,
@@ -2674,7 +2737,16 @@ pub(crate) fn gpu_forward_gemma4_core(
                 }
                 if !dd_done_fused
                     && !npu_prefill.is_some_and(|n| {
-                        crate::models::npu_bridge::try_linear_npu(
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            dd,
+                            &scratch.gate,
+                            &scratch.x,
+                            &scratch.partial_scratch,
+                            cur_batch,
+                            false,
+                        ) || crate::models::npu_bridge::try_linear_npu(
                             dev,
                             n,
                             dd,

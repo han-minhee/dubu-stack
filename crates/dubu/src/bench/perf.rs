@@ -60,6 +60,12 @@ pub struct PerfSuiteResult {
     pub headline_prefill_tok_s: f64,
     pub headline_goodput_req_s: f64,
     pub headline_peak_bw_pct: Option<f64>,
+    #[serde(default)]
+    pub headline_avg_power_watts: Option<f64>,
+    #[serde(default)]
+    pub headline_energy_j_per_tok: Option<f64>,
+    #[serde(default)]
+    pub headline_tok_per_s_per_watt: Option<f64>,
 }
 
 /// Run Tier-1 performance sweep across prompt lengths and concurrency levels.
@@ -232,6 +238,9 @@ pub async fn run_perf_suite(target: &Target<'_>, cfg: &PerfConfig) -> Result<Per
         headline_prefill_tok_s,
         headline_goodput_req_s,
         headline_peak_bw_pct,
+        headline_avg_power_watts: None,
+        headline_energy_j_per_tok: None,
+        headline_tok_per_s_per_watt: None,
     })
 }
 

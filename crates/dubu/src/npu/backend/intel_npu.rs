@@ -1472,14 +1472,22 @@ mod openvino_npu {
 
             let mut compiled: *mut c_void = core::ptr::null_mut();
             let rc_compile = if let Some(compile_props) = self.fns.compile_model_props {
+                let (perf_hint, npu_turbo) = match crate::npu::backend::active_npu_power_profile() {
+                    crate::core::NpuPowerProfile::Eco
+                    | crate::core::NpuPowerProfile::MaxEfficiency => {
+                        (c"CUMULATIVE_THROUGHPUT".as_ptr(), c"NO".as_ptr())
+                    }
+                    crate::core::NpuPowerProfile::Balanced => (c"LATENCY".as_ptr(), c"NO".as_ptr()),
+                    crate::core::NpuPowerProfile::MaxPerf => (c"LATENCY".as_ptr(), c"YES".as_ptr()),
+                };
                 let props = [
                     OvProperty {
                         key: c"PERFORMANCE_HINT".as_ptr(),
-                        value: c"LATENCY".as_ptr(),
+                        value: perf_hint,
                     },
                     OvProperty {
                         key: c"NPU_TURBO".as_ptr(),
-                        value: c"YES".as_ptr(),
+                        value: npu_turbo,
                     },
                 ];
                 let rc1 = unsafe {

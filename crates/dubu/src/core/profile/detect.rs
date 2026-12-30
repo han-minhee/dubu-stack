@@ -1711,6 +1711,26 @@ impl DeviceProfile {
                 id
             };
 
+            let gpu_watts = match self.family {
+                TargetFamily::AmdRdnaUma if self.estimated_bandwidth_gbs >= 250.0 => 65.0,
+                TargetFamily::AmdRdnaUma => 35.0,
+                TargetFamily::AppleSilicon if self.estimated_bandwidth_gbs >= 750.0 => 90.0,
+                TargetFamily::AppleSilicon if self.estimated_bandwidth_gbs >= 400.0 => 45.0,
+                TargetFamily::AppleSilicon => 22.0,
+                TargetFamily::QualcommAdreno => 25.0,
+                TargetFamily::IntelGpu => 28.0,
+                _ => 45.0,
+            };
+            let tdp_cg_id = graph
+                .contention_groups
+                .iter()
+                .find(|g| g.kind == ContentionKind::PackageTdp)
+                .map(|g| g.id);
+            let mut gpu_cgs = InlineContentionGroups::from([mem_cg_id]);
+            if let Some(t) = tdp_cg_id {
+                let _ = gpu_cgs.push(t);
+            }
+
             let gpu_id = if let Some(node) = graph
                 .compute_nodes
                 .iter_mut()
@@ -1719,7 +1739,8 @@ impl DeviceProfile {
                 node.name = self.name.clone();
                 node.effective_tflops_fp16 = tflops;
                 node.effective_tops_int8 = tops_int8;
-                node.contention_groups = InlineContentionGroups::from([mem_cg_id]);
+                node.max_power_watts = Some(gpu_watts);
+                node.contention_groups = gpu_cgs;
                 node.id
             } else {
                 let id = ComputeNodeId(graph.compute_nodes.len() as u32);
@@ -1730,8 +1751,8 @@ impl DeviceProfile {
                     effective_tflops_fp16: tflops,
                     effective_tops_int8: tops_int8,
                     dispatch_overhead_us: 250.0,
-                    max_power_watts: None,
-                    contention_groups: InlineContentionGroups::from([mem_cg_id]),
+                    max_power_watts: Some(gpu_watts),
+                    contention_groups: gpu_cgs,
                     provenance: ProvenanceTag::OsDiscovery {
                         source: "device_profile".to_owned(),
                     },

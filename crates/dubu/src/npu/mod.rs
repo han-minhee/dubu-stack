@@ -14,7 +14,10 @@ pub mod subgraph;
 #[cfg(target_os = "windows")]
 mod win_dll;
 
-pub use backend::{DraftTokenSource, GemmExecutor, NpuSession};
+pub use backend::{
+    DraftTokenSource, GemmExecutor, NpuSession, ZeroCopyGemmStatus, active_npu_power_profile,
+    set_active_npu_power_profile,
+};
 pub use cache::{ArtifactCache, ArtifactKey, BackgroundCompiler, CompiledArtifact};
 pub use deps::{
     AUTO_DEP_FAILURE_COOLDOWN_SECS, AutoDepAttempt, AutoDepsOutcome, AutoDepsState, DepCheck,

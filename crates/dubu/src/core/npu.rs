@@ -61,6 +61,44 @@ impl NpuMode {
     }
 }
 
+/// Power-performance Pareto operating point for NPU + GPU scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NpuPowerProfile {
+    /// Minimize latency/makespan; respects optional `power_budget_watts`.
+    MaxPerf,
+    /// Minimize Energy-Delay Product (`T * E`) on the Pareto frontier (default).
+    #[default]
+    Balanced,
+    /// Minimize energy per token (`J/tok`) within `1.35x` of fastest makespan.
+    MaxEfficiency,
+    /// Strict power-capped efficiency favoring NPU-only execution.
+    Eco,
+}
+
+impl NpuPowerProfile {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "max-perf" | "maxperf" | "perf" | "performance" => Ok(Self::MaxPerf),
+            "balanced" | "auto" | "edp" | "" => Ok(Self::Balanced),
+            "max-efficiency" | "maxefficiency" | "efficiency" | "eff" => Ok(Self::MaxEfficiency),
+            "eco" | "power-saver" | "battery" | "low-power" => Ok(Self::Eco),
+            other => Err(CoreError::CacheError(format!(
+                "unsupported npu power-profile '{other}' (expected max-perf, balanced, max-efficiency, or eco)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxPerf => "max-perf",
+            Self::Balanced => "balanced",
+            Self::MaxEfficiency => "max-efficiency",
+            Self::Eco => "eco",
+        }
+    }
+}
+
 /// Silicon vendor of the detected on-die NPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -178,6 +216,15 @@ pub struct NpuOffloadConfig {
     pub wait_compile: bool,
     /// Optional hard RAM ceiling for NPU weights and scratch buffers.
     pub max_npu_ram_bytes: Option<u64>,
+    /// Power-performance Pareto operating point (`max-perf`, `balanced`, `max-efficiency`, `eco`).
+    #[serde(default)]
+    pub power_profile: NpuPowerProfile,
+    /// Optional explicit package/accelerator power cap in Watts.
+    #[serde(default)]
+    pub power_budget_watts: Option<f64>,
+    /// Bounded load-time weight prewarm budget in milliseconds (`0` disables auto prewarm).
+    #[serde(default)]
+    pub prewarm_budget_ms: u64,
 }
 
 impl Default for NpuOffloadConfig {
@@ -201,6 +248,9 @@ impl Default for NpuOffloadConfig {
             max_cache_bytes: 2 * GIB,
             wait_compile: false,
             max_npu_ram_bytes: None,
+            power_profile: NpuPowerProfile::Balanced,
+            power_budget_watts: None,
+            prewarm_budget_ms: 0,
         }
     }
 }
@@ -280,6 +330,9 @@ impl NpuOffloadConfig {
             max_cache_bytes,
             wait_compile: false,
             max_npu_ram_bytes: default_npu_ram,
+            power_profile: NpuPowerProfile::Balanced,
+            power_budget_watts: None,
+            prewarm_budget_ms: 0,
         }
     }
 
@@ -358,6 +411,25 @@ pub struct NpuCalibration {
     pub npu_prefill_gflops: f64,
     pub handoff_overhead_us: f64,
     pub recommended_prefill_min_batch: usize,
+    /// Estimated/measured GPU active power during prefill (Watts; `0.0` = unknown).
+    #[serde(default)]
+    pub gpu_avg_watts: f64,
+    /// Estimated/measured NPU active power during prefill (Watts; `0.0` = unknown).
+    #[serde(default)]
+    pub npu_avg_watts: f64,
+    /// Estimated/measured combined power when GPU and NPU run concurrently (Watts).
+    #[serde(default)]
+    pub concurrent_avg_watts: f64,
+    /// Shared SoC package TDP/PPT envelope for UMA platforms (Watts; `0.0` = unbounded).
+    #[serde(default)]
+    pub package_tdp_watts: f64,
+    /// Empirical concurrent memory/power contention factor `(0, 1]` (`1.0` = no contention).
+    #[serde(default = "default_eta")]
+    pub concurrent_contention_eta: f64,
+}
+
+fn default_eta() -> f64 {
+    1.0
 }
 
 impl Default for NpuCalibration {
@@ -368,6 +440,11 @@ impl Default for NpuCalibration {
             npu_prefill_gflops: 0.0,
             handoff_overhead_us: 250.0,
             recommended_prefill_min_batch: 64,
+            gpu_avg_watts: 45.0,
+            npu_avg_watts: 10.0,
+            concurrent_avg_watts: 50.0,
+            package_tdp_watts: 0.0,
+            concurrent_contention_eta: 1.0,
         }
     }
 }
@@ -444,12 +521,39 @@ impl NpuCalibration {
             NpuZeroCopyKind::LevelZeroUsm => 200.0,
             NpuZeroCopyKind::None => 350.0,
         };
+        let (gpu_avg_watts, npu_avg_watts, package_tdp_watts): (f64, f64, f64) = match gpu.family {
+            TargetFamily::AmdRdnaUma if gpu.estimated_bandwidth_gbs >= 250.0 => (65.0, 12.0, 95.0),
+            TargetFamily::AmdRdnaUma => (35.0, 10.0, 45.0),
+            TargetFamily::AppleSilicon if gpu.estimated_bandwidth_gbs >= 750.0 => {
+                (90.0, 6.0, 110.0)
+            }
+            TargetFamily::AppleSilicon if gpu.estimated_bandwidth_gbs >= 400.0 => (45.0, 5.0, 55.0),
+            TargetFamily::AppleSilicon => (22.0, 4.5, 28.0),
+            TargetFamily::QualcommAdreno => (25.0, 8.0, 35.0),
+            TargetFamily::IntelGpu if gpu.unified_memory => (28.0, 9.0, 40.0),
+            TargetFamily::IntelGpu => (150.0, 9.0, 0.0),
+            TargetFamily::NvidiaGpu if gpu.unified_memory => (45.0, 0.0, 65.0),
+            TargetFamily::NvidiaGpu => (200.0, 0.0, 0.0),
+            TargetFamily::AmdDiscrete => (220.0, 0.0, 0.0),
+            TargetFamily::ArmMali => (12.0, 4.0, 18.0),
+            _ => (45.0, 10.0, 0.0),
+        };
+        let concurrent_avg_watts = if package_tdp_watts > 0.0 {
+            (gpu_avg_watts + npu_avg_watts).min(package_tdp_watts)
+        } else {
+            gpu_avg_watts + npu_avg_watts
+        };
         Self {
             hardware_fingerprint: npu.fingerprint.clone(),
             gpu_prefill_gflops,
             npu_prefill_gflops,
             handoff_overhead_us,
             recommended_prefill_min_batch: prefill_min_batch.max(16),
+            gpu_avg_watts,
+            npu_avg_watts,
+            concurrent_avg_watts,
+            package_tdp_watts,
+            concurrent_contention_eta: 0.90,
         }
     }
 
@@ -557,6 +661,12 @@ pub struct NpuRuntimeStats {
     pub exec_us: u64,
     #[serde(default)]
     pub unpack_us: u64,
+    #[serde(default)]
+    pub avg_power_watts: f64,
+    #[serde(default)]
+    pub energy_mj_total: f64,
+    #[serde(default)]
+    pub power_profile: NpuPowerProfile,
 }
 
 #[cfg(test)]
@@ -588,6 +698,7 @@ mod tests {
             npu_prefill_gflops: 8000.0,
             handoff_overhead_us: 300.0,
             recommended_prefill_min_batch: 64,
+            ..NpuCalibration::default()
         };
         // Below minimum batch -> never offload.
         assert!(!cal.should_offload_prefill(32, 4096, 4096));

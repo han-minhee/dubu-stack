@@ -6,19 +6,55 @@ pub mod reference;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::core::{
-    DType, DeviceProfile, NpuBackendKind, NpuCalibration, NpuCapability, NpuMode, NpuOffloadConfig,
-    NpuRuntimeStats,
+    DType, DeviceProfile, EnergyMeter, NpuBackendKind, NpuCalibration, NpuCapability, NpuMode,
+    NpuOffloadConfig, NpuPowerProfile, NpuRuntimeStats, sample_power_telemetry,
 };
 use crate::hal::{CompiledSubgraph, HalError, SubgraphRegistry};
 use crate::ledger::{AllocationKind, BudgetLedger, PhysicalAllocId, ReservationOp, ReservationTxn};
 use crate::objects::ObjectId;
-use crate::plan::{NpuThrottleDecision, PlacementPlanner};
-use crate::topo::AllocDomainId;
+use crate::plan::{
+    HeteroEngineSpec, NpuThrottleDecision, PlacementPlanner, PowerParetoObjective,
+    solve_hetero_m_split_pareto,
+};
+use crate::topo::{AllocDomainId, ComputeKind, ComputeNodeId, ContentionGroupId};
+
+/// Outcome of a zero-copy GPU-buffer NPU execution attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroCopyGemmStatus {
+    /// Executed directly on GPU buffers without host activation round-trips.
+    Executed,
+    /// Declined due to numerical safety guards (e.g. `bfp16ebs8` outlier rejection); caller
+    /// must NOT waste a GPU->CPU readback retrying the same tensor on host NPU path.
+    NumericalDecline,
+    /// Zero-copy path unavailable for this shape/buffer/backend; host fallback is allowed.
+    Unavailable,
+}
+
+static ACTIVE_POWER_PROFILE: AtomicU8 = AtomicU8::new(1); // Balanced
+
+pub fn set_active_npu_power_profile(profile: NpuPowerProfile) {
+    let v = match profile {
+        NpuPowerProfile::MaxPerf => 0,
+        NpuPowerProfile::Balanced => 1,
+        NpuPowerProfile::MaxEfficiency => 2,
+        NpuPowerProfile::Eco => 3,
+    };
+    ACTIVE_POWER_PROFILE.store(v, Ordering::Release);
+}
+
+pub fn active_npu_power_profile() -> NpuPowerProfile {
+    match ACTIVE_POWER_PROFILE.load(Ordering::Acquire) {
+        0 => NpuPowerProfile::MaxPerf,
+        2 => NpuPowerProfile::MaxEfficiency,
+        3 => NpuPowerProfile::Eco,
+        _ => NpuPowerProfile::Balanced,
+    }
+}
 
 use crate::npu::cache::ArtifactCache;
 use crate::npu::error::Result;
@@ -53,6 +89,25 @@ pub trait GemmExecutor: Send + Sync {
         _rows: usize,
     ) -> Option<bool> {
         None
+    }
+
+    /// Extended zero-copy GPU-buffer path distinguishing numerical guard declines from backend
+    /// unavailability so callers can avoid wasted GPU->CPU readbacks.
+    #[allow(clippy::too_many_arguments)]
+    fn try_gemm_gpu_buffers_ex(
+        &self,
+        dev: &crate::kernels::Device,
+        x: &crate::kernels::GpuBuffer,
+        out: &crate::kernels::GpuBuffer,
+        w_kn_f16: &[u16],
+        batch: usize,
+        cols: usize,
+        rows: usize,
+    ) -> ZeroCopyGemmStatus {
+        match self.try_gemm_gpu_buffers(dev, x, out, w_kn_f16, batch, cols, rows) {
+            Some(true) => ZeroCopyGemmStatus::Executed,
+            Some(false) | None => ZeroCopyGemmStatus::Unavailable,
+        }
     }
 
     /// Optional cumulative zero-copy profiling counters `(ops, pack_us, exec_us, unpack_us)`.
@@ -265,7 +320,7 @@ impl HostFp16WeightCache {
 pub struct NpuSession {
     pub capability: NpuCapability,
     pub config: NpuOffloadConfig,
-    pub calibration: NpuCalibration,
+    calibration_live: RwLock<NpuCalibration>,
     pub cache: ArtifactCache,
     gemm_executor: Option<Arc<dyn GemmExecutor>>,
     weight_cache: Mutex<HostFp16WeightCache>,
@@ -324,6 +379,12 @@ impl NpuSession {
     /// Initialize an NPU session calibrated against the active host `DeviceProfile`.
     /// Never fails; degrades smoothly to GPU-only when `mode == NpuMode::Off` or unavailable.
     pub fn init_for_device(gpu: &DeviceProfile, config: NpuOffloadConfig) -> Self {
+        let effective_profile = if config.mode == NpuMode::Eco {
+            NpuPowerProfile::Eco
+        } else {
+            config.power_profile
+        };
+        set_active_npu_power_profile(effective_profile);
         let (capability, exec) = if config.mode == NpuMode::Off {
             (
                 NpuCapability::unavailable("disabled by --npu-mode off"),
@@ -374,6 +435,7 @@ impl NpuSession {
             npu_prefill_gflops: 4000.0,
             handoff_overhead_us: 10.0,
             recommended_prefill_min_batch: config.effective_prefill_min_batch(),
+            ..NpuCalibration::default()
         };
         Self::from_parts(
             cap,
@@ -395,7 +457,7 @@ impl NpuSession {
         Self {
             capability,
             config,
-            calibration,
+            calibration_live: RwLock::new(calibration),
             cache,
             gemm_executor,
             weight_cache: Mutex::new(HostFp16WeightCache::new(max_ram)),
@@ -432,6 +494,42 @@ impl NpuSession {
             exec_us: AtomicU64::new(0),
             unpack_us: AtomicU64::new(0),
             lane_telemetry: crate::npu::lane::NpuLaneTelemetry::default(),
+        }
+    }
+
+    /// Thread-safe snapshot of the active [`NpuCalibration`] (reflects live warmup updates).
+    pub fn calibration_snapshot(&self) -> NpuCalibration {
+        self.calibration_live
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replace the active [`NpuCalibration`] in-session.
+    pub fn set_calibration(&self, cal: NpuCalibration) {
+        if let Ok(mut g) = self.calibration_live.write() {
+            *g = cal;
+        }
+    }
+
+    /// Mutate the active [`NpuCalibration`] in-session.
+    pub fn mutate_calibration(&self, f: impl FnOnce(&mut NpuCalibration)) {
+        if let Ok(mut g) = self.calibration_live.write() {
+            f(&mut g);
+        }
+    }
+
+    /// Effective Pareto power profile factoring in `NpuMode::Eco` and live battery/thermal state.
+    pub fn effective_power_profile(&self) -> NpuPowerProfile {
+        if self.config.mode == NpuMode::Eco {
+            return NpuPowerProfile::Eco;
+        }
+        let snap = sample_power_telemetry();
+        if snap.should_favor_efficiency() && self.config.power_profile == NpuPowerProfile::Balanced
+        {
+            NpuPowerProfile::Eco
+        } else {
+            self.config.power_profile
         }
     }
 
@@ -491,6 +589,7 @@ impl NpuSession {
             return;
         };
         let t_n0 = Instant::now();
+        let npu_meter = EnergyMeter::start();
         let mut npu_iters = 0u32;
         for _ in 0..2 {
             if t_total.elapsed().as_millis() > 900 {
@@ -500,6 +599,7 @@ impl NpuSession {
                 npu_iters += 1;
             }
         }
+        let npu_energy = npu_meter.finish();
         if npu_iters == 0 {
             return;
         }
@@ -534,25 +634,34 @@ impl NpuSession {
             }
         }
         let t_g0 = Instant::now();
+        let gpu_meter = EnergyMeter::start();
         w_gpu.linear(dev, &x_gpu, &out_gpu, &partial, m);
         if dev.sync().is_err() {
             return;
         }
+        let gpu_energy = gpu_meter.finish();
         let gpu_s = t_g0.elapsed().as_secs_f64();
         let gpu_gflops = (flops / gpu_s.max(1e-9)) / 1e9;
         self.set_measured_gflops(npu_gflops);
 
+        let prev = self.calibration_snapshot();
         let cal = NpuCalibration {
             hardware_fingerprint: self.capability.fingerprint.clone(),
             gpu_prefill_gflops: gpu_gflops,
             npu_prefill_gflops: npu_gflops,
-            handoff_overhead_us: self.calibration.handoff_overhead_us,
+            handoff_overhead_us: prev.handoff_overhead_us,
             recommended_prefill_min_batch: if npu_gflops >= gpu_gflops * 0.45 {
                 64
             } else {
                 128
             },
+            gpu_avg_watts: gpu_energy.avg_watts.unwrap_or(prev.gpu_avg_watts),
+            npu_avg_watts: npu_energy.avg_watts.unwrap_or(prev.npu_avg_watts),
+            concurrent_avg_watts: prev.concurrent_avg_watts,
+            package_tdp_watts: prev.package_tdp_watts,
+            concurrent_contention_eta: prev.concurrent_contention_eta,
         };
+        self.set_calibration(cal.clone());
         let _ = cal.save_to_file(&cal_path);
     }
 
@@ -656,12 +765,13 @@ impl NpuSession {
                 {
                     return false;
                 }
-                self.calibration.should_offload_prefill_with_margin(
-                    batch,
-                    rows,
-                    cols,
-                    self.config.effective_min_speedup_ratio(),
-                )
+                self.calibration_snapshot()
+                    .should_offload_prefill_with_margin(
+                        batch,
+                        rows,
+                        cols,
+                        self.config.effective_min_speedup_ratio(),
+                    )
             }
             NpuMode::Off | NpuMode::Draft => false,
         }
@@ -706,16 +816,17 @@ impl NpuSession {
             return false;
         }
         match self.config.mode {
-            NpuMode::Eco | NpuMode::Prefill => true,
+            NpuMode::Eco => false, // Eco avoids concurrent GPU+NPU package power spikes.
+            NpuMode::Prefill => true,
             NpuMode::Auto | NpuMode::Hybrid => {
+                let cal = self.calibration_snapshot();
                 let mac_work = (batch as u64)
                     .saturating_mul(rows as u64)
                     .saturating_mul(cols as u64);
-                batch >= self.calibration.recommended_prefill_min_batch.max(1)
+                batch >= cal.recommended_prefill_min_batch.max(1)
                     && mac_work >= 128 * 2048 * 2048
-                    && self.calibration.npu_prefill_gflops > 0.0
-                    && self.calibration.npu_prefill_gflops
-                        >= 0.45 * self.calibration.gpu_prefill_gflops
+                    && cal.npu_prefill_gflops > 0.0
+                    && cal.npu_prefill_gflops >= 0.45 * cal.gpu_prefill_gflops
             }
             NpuMode::Off | NpuMode::Draft => false,
         }
@@ -732,10 +843,8 @@ impl NpuSession {
     }
 
     /// Solve an optimal token-dimension (`M`-split) `(m_gpu, m_npu)` partition for overlapping a
-    /// prefill GEMM across GPU and NPU using the analytical roofline model.
-    ///
-    /// Enforces a strict no-regression gate: returns `Some((m_gpu, m_npu))` only when
-    /// `max(T_gpu(m_gpu), T_npu(m_npu) + handoff_us) * 1.04 <= T_gpu(batch)`.
+    /// prefill GEMM across GPU and NPU using the power-performance Pareto solver with shared
+    /// `PackageTdp` DVFS coupling and live battery/thermal awareness.
     pub fn plan_hetero_m_split(
         &self,
         batch: usize,
@@ -755,50 +864,82 @@ impl NpuSession {
         {
             return None;
         }
-        if !self.calibration.gpu_prefill_gflops.is_finite()
-            || !self.calibration.npu_prefill_gflops.is_finite()
-            || self.calibration.gpu_prefill_gflops <= 0.0
-            || self.calibration.npu_prefill_gflops <= 0.0
+        let cal = self.calibration_snapshot();
+        if !cal.gpu_prefill_gflops.is_finite()
+            || !cal.npu_prefill_gflops.is_finite()
+            || cal.gpu_prefill_gflops <= 0.0
+            || cal.npu_prefill_gflops <= 0.0
         {
             return None;
         }
-        let gpu_gflops = self.calibration.gpu_prefill_gflops.max(1.0);
-        let npu_gflops = self.calibration.npu_prefill_gflops.max(1.0);
-        let copy_bytes = ((batch as f64) * (cols as f64) + (batch as f64) * (rows as f64)) * 4.0;
+        let gpu_tflops = cal.gpu_prefill_gflops.max(1.0) / 1000.0;
+        let npu_tflops = cal.npu_prefill_gflops.max(1.0) / 1000.0;
         let handoff_us = if zero_copy {
             25.0
         } else {
-            self.calibration.handoff_overhead_us.max(0.0) + copy_bytes / (25.0 * 1.0e3)
+            cal.handoff_overhead_us.max(0.0)
         };
-        let flop_per_tok = 2.0 * (rows as f64) * (cols as f64);
-        let t_per_tok_gpu = flop_per_tok / (gpu_gflops * 1.0e3);
-        let t_per_tok_npu = flop_per_tok / (npu_gflops * 1.0e3);
-        let t_gpu_only = t_per_tok_gpu * (batch as f64);
-        let m_npu_star = (t_gpu_only - handoff_us) / (t_per_tok_gpu + t_per_tok_npu);
-        if !m_npu_star.is_finite() || m_npu_star <= 0.0 {
-            return None;
-        }
+        let handoff_us_per_mb = if zero_copy { 0.0 } else { 40.0 };
+        let align_m = if batch >= 32 { 16usize } else { 1usize };
+        let tdp_grp = (cal.package_tdp_watts > 0.0).then_some(ContentionGroupId(0));
 
-        let align = if batch >= 32 { 16usize } else { 1usize };
-        let lo = ((m_npu_star / align as f64).floor() as usize).saturating_mul(align);
-        let hi = ((m_npu_star / align as f64).ceil() as usize).saturating_mul(align);
-        let max_aligned = ((batch - 1) / align).saturating_mul(align);
-
-        let mut best: Option<(f64, usize, usize)> = None;
-        for cand_npu in [lo, hi, max_aligned] {
-            if cand_npu == 0 || cand_npu >= batch {
-                continue;
-            }
-            let cand_gpu = batch - cand_npu;
-            let t_split = (t_per_tok_gpu * (cand_gpu as f64))
-                .max(t_per_tok_npu * (cand_npu as f64) + handoff_us);
-            if best.is_none_or(|(best_t, _, _)| t_split < best_t) {
-                best = Some((t_split, cand_gpu, cand_npu));
-            }
-        }
-        let (t_split, m_gpu, m_npu) = best?;
-        if t_split.is_finite() && t_split * MIN_SPEEDUP_RATIO <= t_gpu_only {
-            Some((m_gpu, m_npu))
+        let engines = [
+            HeteroEngineSpec {
+                node_id: ComputeNodeId(0),
+                name: "gpu".to_owned(),
+                kind: ComputeKind::IntegratedGpu,
+                eff_tflops: gpu_tflops,
+                eff_bw_bytes_per_sec: 1.0e15, // prefill compute-bound override matching legacy test model
+                dispatch_overhead_us: 0.0,
+                handoff_us_per_mb: 0.0,
+                min_chunk_m: 1,
+                align_m: 1,
+                max_chunk_m: 0,
+                contention_group: tdp_grp,
+                active_power_watts: cal.gpu_avg_watts.max(0.0),
+                idle_power_watts: 0.0,
+                package_tdp_group: tdp_grp,
+            },
+            HeteroEngineSpec {
+                node_id: ComputeNodeId(1),
+                name: "npu".to_owned(),
+                kind: ComputeKind::Npu,
+                eff_tflops: npu_tflops,
+                eff_bw_bytes_per_sec: 1.0e15,
+                dispatch_overhead_us: handoff_us,
+                handoff_us_per_mb,
+                min_chunk_m: align_m,
+                align_m,
+                max_chunk_m: 0,
+                contention_group: tdp_grp,
+                active_power_watts: cal.npu_avg_watts.max(0.0),
+                idle_power_watts: 0.0,
+                package_tdp_group: tdp_grp,
+            },
+        ];
+        let eta = cal.concurrent_contention_eta.clamp(0.35, 1.0);
+        let eff_profile = self.effective_power_profile();
+        let objective = PowerParetoObjective {
+            profile: eff_profile,
+            power_budget_watts: self.config.power_budget_watts,
+            package_tdp_watts: (cal.package_tdp_watts > 0.0).then_some(cal.package_tdp_watts),
+            alpha_energy: if eff_profile == NpuPowerProfile::Balanced {
+                1.0
+            } else {
+                0.0
+            },
+        };
+        let plan = solve_hetero_m_split_pareto(
+            &engines,
+            batch,
+            rows,
+            cols,
+            &[1.0, eta],
+            MIN_SPEEDUP_RATIO,
+            objective,
+        );
+        if plan.should_split && plan.counts[0] > 0 && plan.counts[1] > 0 {
+            Some((plan.counts[0], plan.counts[1]))
         } else {
             None
         }
@@ -820,8 +961,9 @@ impl NpuSession {
         {
             return None;
         }
-        let g_gf = self.calibration.gpu_prefill_gflops.max(1.0);
-        let n_gf = self.calibration.npu_prefill_gflops;
+        let cal = self.calibration_snapshot();
+        let g_gf = cal.gpu_prefill_gflops.max(1.0);
+        let n_gf = cal.npu_prefill_gflops;
         if !n_gf.is_finite() || n_gf <= 0.0 {
             return None;
         }
@@ -842,7 +984,7 @@ impl NpuSession {
         let t_gpu_only_us = (flop_per_tok * (batch as f64)) / (g_gf * 1.0e3);
         let t_gpu_slice_us = (flop_per_tok * (m_gpu as f64)) / (g_gf * 1.0e3);
         let t_npu_slice_us =
-            self.calibration.handoff_overhead_us + (flop_per_tok * (m_npu as f64)) / (n_gf * 1.0e3);
+            cal.handoff_overhead_us + (flop_per_tok * (m_npu as f64)) / (n_gf * 1.0e3);
         let t_split_us = t_gpu_slice_us.max(t_npu_slice_us);
         if self.config.mode == NpuMode::Prefill
             || t_split_us * self.config.effective_min_speedup_ratio() < t_gpu_only_us
@@ -983,10 +1125,10 @@ impl NpuSession {
         }
     }
 
-    /// Attempt zero-copy GPU-buffer GEMM execution (no host activation round-trip) when the
-    /// active backend implements it (e.g., AMD XDNA 2 HIP `dma-buf` / `hipHostRegister`).
+    /// Attempt zero-copy GPU-buffer GEMM execution distinguishing numerical guard declines
+    /// from backend unavailability (prevents wasted GPU->CPU readback after outlier guard trips).
     #[allow(clippy::too_many_arguments)]
-    pub fn try_gemm_gpu_buffers(
+    pub fn try_gemm_gpu_buffers_ex(
         &self,
         dev: &crate::kernels::Device,
         x: &crate::kernels::GpuBuffer,
@@ -995,16 +1137,20 @@ impl NpuSession {
         batch: usize,
         rows: usize,
         cols: usize,
-    ) -> Option<bool> {
+    ) -> ZeroCopyGemmStatus {
         if !self.should_offload_prefill_gemm(DType::F16, batch, rows, cols) {
-            return None;
+            return ZeroCopyGemmStatus::Unavailable;
         }
-        let _guard = self.try_acquire_job()?;
-        let exec = self.gemm_executor.as_ref()?;
+        let Some(_guard) = self.try_acquire_job() else {
+            return ZeroCopyGemmStatus::Unavailable;
+        };
+        let Some(exec) = self.gemm_executor.as_ref() else {
+            return ZeroCopyGemmStatus::Unavailable;
+        };
         let t0 = Instant::now();
         let before = exec.zero_copy_profile();
-        let ran = exec.try_gemm_gpu_buffers(dev, x, out, w_kn_f16, batch, cols, rows)?;
-        if ran {
+        let status = exec.try_gemm_gpu_buffers_ex(dev, x, out, w_kn_f16, batch, cols, rows);
+        if status == ZeroCopyGemmStatus::Executed {
             let us = t0.elapsed().as_micros() as u64;
             let after = exec.zero_copy_profile();
             let d_pack = after.1.saturating_sub(before.1);
@@ -1024,8 +1170,30 @@ impl NpuSession {
                 self.measured_gflops_bits
                     .store(gf.to_bits(), Ordering::Relaxed);
             }
+        } else if status == ZeroCopyGemmStatus::NumericalDecline {
+            self.record_numerical_decline("zero-copy bfp16ebs8 GPU outlier guard triggered");
         }
-        Some(ran)
+        status
+    }
+
+    /// Attempt zero-copy GPU-buffer GEMM execution (no host activation round-trip) when the
+    /// active backend implements it (e.g., AMD XDNA 2 HIP `dma-buf` / `hipHostRegister`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gemm_gpu_buffers(
+        &self,
+        dev: &crate::kernels::Device,
+        x: &crate::kernels::GpuBuffer,
+        out: &crate::kernels::GpuBuffer,
+        w_kn_f16: &[u16],
+        batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Option<bool> {
+        match self.try_gemm_gpu_buffers_ex(dev, x, out, w_kn_f16, batch, rows, cols) {
+            ZeroCopyGemmStatus::Executed => Some(true),
+            ZeroCopyGemmStatus::NumericalDecline => Some(false),
+            ZeroCopyGemmStatus::Unavailable => None,
+        }
     }
 
     /// Execute an `f32 x f16` GEMM (`out[batch, rows] = x[batch, cols] * W_kn[cols, rows]`)
@@ -1640,6 +1808,10 @@ impl NpuSession {
             handoff_us: self.handoff_us.load(Ordering::Relaxed),
             exec_us: self.exec_us.load(Ordering::Relaxed),
             unpack_us: self.unpack_us.load(Ordering::Relaxed),
+            avg_power_watts: self.calibration_snapshot().npu_avg_watts,
+            energy_mj_total: (self.exec_us.load(Ordering::Relaxed) as f64 * 1e-3)
+                * self.calibration_snapshot().npu_avg_watts,
+            power_profile: self.config.power_profile,
         }
     }
 }
@@ -1664,6 +1836,7 @@ mod tests {
             npu_prefill_gflops: 5678.0,
             handoff_overhead_us: 12.0,
             recommended_prefill_min_batch: 64,
+            ..NpuCalibration::default()
         };
         pre.save_to_file(&cal_path).expect("save pre-cached cal");
         assert!(session.should_skip_warmup_calibration());
@@ -1684,14 +1857,18 @@ mod tests {
             prefill_min_batch: 16,
             ..Default::default()
         });
-        session.calibration.gpu_prefill_gflops = 4000.0;
-        session.calibration.npu_prefill_gflops = 4000.0;
-        session.calibration.handoff_overhead_us = 0.0;
+        session.mutate_calibration(|c| {
+            c.gpu_prefill_gflops = 4000.0;
+            c.npu_prefill_gflops = 4000.0;
+            c.handoff_overhead_us = 0.0;
+        });
         let split = session.compute_m_split(DType::Q8_0, 256, 4096, 4096);
         assert_eq!(split, Some((128, 128)));
 
-        session.calibration.gpu_prefill_gflops = 9000.0;
-        session.calibration.npu_prefill_gflops = 3000.0;
+        session.mutate_calibration(|c| {
+            c.gpu_prefill_gflops = 9000.0;
+            c.npu_prefill_gflops = 3000.0;
+        });
         let (mg, mn) = session
             .compute_m_split(DType::Q8_0, 256, 4096, 4096)
             .expect("25/75 split");

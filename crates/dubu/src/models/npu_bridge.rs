@@ -503,21 +503,21 @@ fn get_cached_kn_f16(
 
 /// Synchronously pre-warm and pin transposed `[K, N]` FP16 weights for the given matrices inside
 /// `session`'s bounded `HostFp16WeightCache` (`max_npu_ram_bytes`).
-///
-/// Runs on the caller's thread instead of spawning a background thread because:
-/// - `WeightMatrix` is not `Clone` and embeds `GpuBuffer` (`CubeCL` `Handle`) values whose
-///   `read_u32`/`read_f32` calls invoke `client.read_one` and
-///   `hal_progress.mark_all_completed_up_to_submitted()` globally on `Device`;
-/// - `HostSpilledMatrix::materialize_staged` reuses shared `Device::staging_pool` slots;
-/// - `weight_cache_key` hashes the exact `&WeightMatrix` address in `model.weights` (stable for
-///   heap-allocated layer `Vec`s).
-///
-/// Stops immediately once `max_npu_ram_bytes` cannot fit the next matrix or if admission refuses.
-/// Returns the number of newly pinned or already-cached matrices.
 pub fn prewarm_layer_weights_bounded(
     dev: &Device,
     session: &NpuSession,
     weights: &[&WeightMatrix],
+) -> usize {
+    prewarm_layer_weights_bounded_timed(dev, session, weights, None)
+}
+
+/// Time-capped variant of [`prewarm_layer_weights_bounded`]. Stops immediately once `max_duration`
+/// elapses or `max_npu_ram_bytes` cannot fit the next matrix.
+pub fn prewarm_layer_weights_bounded_timed(
+    dev: &Device,
+    session: &NpuSession,
+    weights: &[&WeightMatrix],
+    max_duration: Option<std::time::Duration>,
 ) -> usize {
     if !session.supports_f16_gemm() || session.is_circuit_open() {
         return 0;
@@ -529,8 +529,12 @@ pub fn prewarm_layer_weights_bounded(
     if max_bytes == 0 {
         return 0;
     }
+    let t0 = Instant::now();
     let mut warmed = 0usize;
     for &weight in weights {
+        if max_duration.is_some_and(|limit| t0.elapsed() >= limit) {
+            break;
+        }
         let rows = weight.rows();
         let cols = weight.cols();
         if rows == 0 || cols == 0 {
@@ -548,14 +552,16 @@ pub fn prewarm_layer_weights_bounded(
             warmed += 1;
             continue;
         }
-        if session.weight_cache_used_bytes().saturating_add(expected_bytes) > max_bytes {
+        if session
+            .weight_cache_used_bytes()
+            .saturating_add(expected_bytes)
+            > max_bytes
+        {
             break;
         }
-        match session.get_or_pin_f16_object(
-            crate::objects::ObjectId(key),
-            expected_bytes,
-            || dequantize_weight_to_kn_f16(dev, weight),
-        ) {
+        match session.get_or_pin_f16_object(crate::objects::ObjectId(key), expected_bytes, || {
+            dequantize_weight_to_kn_f16(dev, weight)
+        }) {
             Ok(Some(_)) => {
                 warmed += 1;
             }
@@ -857,6 +863,64 @@ fn get_cached_quant_payload(
     Some(built)
 }
 
+struct NpuSliceScratch {
+    dev_id: usize,
+    x_gpu: GpuBuffer,
+    out_gpu: GpuBuffer,
+    x_npu: GpuBuffer,
+    out_npu: GpuBuffer,
+}
+
+fn acquire_m_split_scratch(
+    dev: &Device,
+    x_gpu_len: usize,
+    out_gpu_len: usize,
+    x_npu_len: usize,
+    out_npu_len: usize,
+) -> (GpuBuffer, GpuBuffer, GpuBuffer, GpuBuffer) {
+    static SCRATCH: OnceLock<Mutex<Option<NpuSliceScratch>>> = OnceLock::new();
+    let dev_id = dev as *const Device as usize;
+    let pool = SCRATCH.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = pool.lock() {
+        let reuse = guard.as_ref().is_some_and(|s| s.dev_id == dev_id);
+        if !reuse {
+            *guard = Some(NpuSliceScratch {
+                dev_id,
+                x_gpu: dev.empty_f32(x_gpu_len.next_power_of_two()),
+                out_gpu: dev.empty_f32(out_gpu_len.next_power_of_two()),
+                x_npu: dev.empty_f32(x_npu_len.max(1).next_power_of_two()),
+                out_npu: dev.empty_f32(out_npu_len.max(1).next_power_of_two()),
+            });
+        }
+        if let Some(s) = guard.as_mut() {
+            if s.x_gpu.len < x_gpu_len {
+                s.x_gpu = dev.empty_f32(x_gpu_len.next_power_of_two());
+            }
+            if s.out_gpu.len < out_gpu_len {
+                s.out_gpu = dev.empty_f32(out_gpu_len.next_power_of_two());
+            }
+            if s.x_npu.len < x_npu_len {
+                s.x_npu = dev.empty_f32(x_npu_len.max(1).next_power_of_two());
+            }
+            if s.out_npu.len < out_npu_len {
+                s.out_npu = dev.empty_f32(out_npu_len.max(1).next_power_of_two());
+            }
+            return (
+                s.x_gpu.slice_elems(0, x_gpu_len),
+                s.out_gpu.slice_elems(0, out_gpu_len),
+                s.x_npu.slice_elems(0, x_npu_len.max(1)),
+                s.out_npu.slice_elems(0, out_npu_len.max(1)),
+            );
+        }
+    }
+    (
+        dev.empty_f32(x_gpu_len),
+        dev.empty_f32(out_gpu_len),
+        dev.empty_f32(x_npu_len.max(1)),
+        dev.empty_f32(out_npu_len.max(1)),
+    )
+}
+
 /// Execute a single linear projection split along the token (`M`) dimension concurrently across
 /// GPU (`[0..m_gpu]`) and NPU (`[m_gpu..batch]`) when calibrated throughput predicts overlap speedup.
 /// Returns `true` when executed via `M`-split, or `false` so the caller falls through cleanly.
@@ -892,39 +956,42 @@ pub fn try_linear_m_split_gpu_npu(
     let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
         return false;
     };
-    let x_gpu_slice = dev.empty_f32(m_gpu * cols);
-    let out_gpu_slice = dev.empty_f32(m_gpu * rows);
+    let (x_gpu_slice, out_gpu_slice, x_npu_slice, out_npu_slice) =
+        acquire_m_split_scratch(dev, m_gpu * cols, m_gpu * rows, m_npu * cols, m_npu * rows);
     crate::models::arch::copy_slice(dev, x, &x_gpu_slice, 0, 0, m_gpu * cols);
 
     enum MSplitOutcome {
         ZeroCopy(u64),
         Host(Vec<f32>),
+        NumericalDecline,
         Failed,
     }
 
     let can_zero_copy = !(x_is_pre_fwht && weight.expects_fwht_input());
     if can_zero_copy {
-        let x_npu_slice = dev.empty_f32(m_npu * cols);
-        let out_npu_slice = dev.empty_f32(m_npu * rows);
         crate::models::arch::copy_slice(dev, x, &x_npu_slice, m_gpu * cols, 0, m_npu * cols);
         // Ensure slice copies are visible before NPU reads `x_npu_slice` on the scoped thread.
         let _ = dev.sync();
         let outcome = std::thread::scope(|s| {
             let h = s.spawn(|| {
                 let t_zc = Instant::now();
-                if session
-                    .try_gemm_gpu_buffers(
-                        dev,
-                        &x_npu_slice,
-                        &out_npu_slice,
-                        &w_kn,
-                        m_npu,
-                        rows,
-                        cols,
-                    )
-                    .is_some_and(|ran| ran)
-                {
-                    return MSplitOutcome::ZeroCopy(t_zc.elapsed().as_micros() as u64);
+                match session.try_gemm_gpu_buffers_ex(
+                    dev,
+                    &x_npu_slice,
+                    &out_npu_slice,
+                    &w_kn,
+                    m_npu,
+                    rows,
+                    cols,
+                ) {
+                    crate::npu::ZeroCopyGemmStatus::Executed => {
+                        return MSplitOutcome::ZeroCopy(t_zc.elapsed().as_micros() as u64);
+                    }
+                    crate::npu::ZeroCopyGemmStatus::NumericalDecline => {
+                        // Do NOT waste a GPU->CPU readback retrying a tensor rejected by guard.
+                        return MSplitOutcome::NumericalDecline;
+                    }
+                    crate::npu::ZeroCopyGemmStatus::Unavailable => {}
                 }
                 let t_rd = Instant::now();
                 let x_npu = read_x_for_npu(dev, &x_npu_slice, m_npu, cols, false, false);
@@ -973,6 +1040,30 @@ pub fn try_linear_m_split_gpu_npu(
                 crate::models::arch::copy_slice(dev, &tmp_npu, out, 0, m_gpu * rows, res_npu.len());
                 session.record_handoff_us(t_up.elapsed().as_micros() as u64);
                 session.record_concurrent_branch_op();
+                true
+            }
+            MSplitOutcome::NumericalDecline => {
+                // `m_gpu` slice already computed on GPU; finish `m_npu` directly on GPU.
+                if x_is_pre_fwht {
+                    weight.linear_pre_fwht(
+                        dev,
+                        &x_npu_slice,
+                        &out_npu_slice,
+                        partial_scratch,
+                        m_npu,
+                    );
+                } else {
+                    weight.linear(dev, &x_npu_slice, &out_npu_slice, partial_scratch, m_npu);
+                }
+                crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
+                crate::models::arch::copy_slice(
+                    dev,
+                    &out_npu_slice,
+                    out,
+                    0,
+                    m_gpu * rows,
+                    m_npu * rows,
+                );
                 true
             }
             MSplitOutcome::Failed => false,
@@ -1245,10 +1336,10 @@ pub fn linear_pair_gpu_npu(
             }
             return;
         }
+        let cal = session.calibration_snapshot();
         let gpu_competitive = session.config.parallel_split
             && session.should_parallel_split_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
-            && session.calibration.gpu_prefill_gflops
-                >= session.calibration.npu_prefill_gflops * 0.30;
+            && cal.gpu_prefill_gflops >= cal.npu_prefill_gflops * 0.30;
 
         if gpu_competitive {
             if let Some(wb_kn) = get_cached_kn_f16(dev, session, w_b) {
@@ -1263,19 +1354,24 @@ pub fn linear_pair_gpu_npu(
                     let outcome = std::thread::scope(|s| {
                         let handle = s.spawn(|| {
                             let t_zc = Instant::now();
-                            if session
-                                .try_gemm_gpu_buffers(
-                                    dev,
-                                    x,
-                                    out_b,
-                                    &wb_kn,
-                                    batch,
-                                    w_b.rows(),
-                                    w_b.cols(),
-                                )
-                                .is_some_and(|ran| ran)
-                            {
-                                return BranchOutcome::ZeroCopy(t_zc.elapsed().as_micros() as u64);
+                            match session.try_gemm_gpu_buffers_ex(
+                                dev,
+                                x,
+                                out_b,
+                                &wb_kn,
+                                batch,
+                                w_b.rows(),
+                                w_b.cols(),
+                            ) {
+                                crate::npu::ZeroCopyGemmStatus::Executed => {
+                                    return BranchOutcome::ZeroCopy(
+                                        t_zc.elapsed().as_micros() as u64
+                                    );
+                                }
+                                crate::npu::ZeroCopyGemmStatus::NumericalDecline => {
+                                    return BranchOutcome::Failed;
+                                }
+                                crate::npu::ZeroCopyGemmStatus::Unavailable => {}
                             }
                             let t_rd = Instant::now();
                             let x_h = read_x_for_npu(dev, x, batch, w_b.cols(), false, false);
@@ -1535,7 +1631,7 @@ pub fn try_ffn_npu_fused(
         inter as u32,
         &session.capability.arch_id,
         session.capability.estimated_tops.max(0.1),
-        215.0e9,
+        dev.profile.effective_bandwidth_gbs().max(1.0) * 1.0e9,
     );
     let (Some(wg), Some(wu), Some(wd)) = (
         get_cached_kn_f16(dev, session, gate),
@@ -1605,8 +1701,10 @@ mod tests {
     use crate::npu::subgraph::NpuFusedFfnSubgraph;
 
     fn test_ffn_cfg(hidden: usize, inter: usize, act: FfnActivation) -> ModelConfig {
-        let mut frontier = FrontierConfig::default();
-        frontier.ffn_activation = act;
+        let frontier = FrontierConfig {
+            ffn_activation: act,
+            ..FrontierConfig::default()
+        };
         ModelConfig {
             arch: ModelArch::Qwen4,
             n_layers: 1,
@@ -1859,16 +1957,18 @@ mod tests {
 
         let out_a = dev.empty_f32(batch * rows);
         let out_b = dev.empty_f32(batch * rows);
-        let mut session_conc = NpuSession::with_reference_executor(NpuOffloadConfig {
+        let session_conc = NpuSession::with_reference_executor(NpuOffloadConfig {
             mode: NpuMode::Prefill,
             prefill_min_batch: 16,
             parallel_split: true,
             min_speedup_ratio: 1.0,
             ..NpuOffloadConfig::default()
         });
-        session_conc.calibration.gpu_prefill_gflops = 2000.0;
-        session_conc.calibration.npu_prefill_gflops = 4000.0;
-        session_conc.calibration.handoff_overhead_us = 0.0;
+        session_conc.mutate_calibration(|c| {
+            c.gpu_prefill_gflops = 2000.0;
+            c.npu_prefill_gflops = 4000.0;
+            c.handoff_overhead_us = 0.0;
+        });
 
         linear_pair_gpu_npu(
             &dev,
@@ -1935,22 +2035,26 @@ mod tests {
         let ref_b = dev.empty_f32(batch * rows);
         let partial = dev.empty_f32(batch * cols.max(rows) * 4);
 
-        let mut session = NpuSession::with_reference_executor(NpuOffloadConfig {
+        let session = NpuSession::with_reference_executor(NpuOffloadConfig {
             mode: NpuMode::Auto,
             prefill_min_batch: 16,
             parallel_split: true,
             min_speedup_ratio: 1.0,
             ..NpuOffloadConfig::default()
         });
-        session.calibration.gpu_prefill_gflops = 1000.0;
-        session.calibration.npu_prefill_gflops = 4000.0;
-        session.calibration.handoff_overhead_us = 0.0;
-        session.calibration.recommended_prefill_min_batch = 16;
+        session.mutate_calibration(|c| {
+            c.gpu_prefill_gflops = 1000.0;
+            c.npu_prefill_gflops = 4000.0;
+            c.handoff_overhead_us = 0.0;
+            c.recommended_prefill_min_batch = 16;
+        });
 
         assert!(session.should_use_nonblocking_weight_cache());
 
         // Cold cache: non-blocking miss skips immediately without pinning or running NPU.
-        assert!(!try_linear_npu(&dev, &session, &wa, &x_buf, &out_a, batch, false));
+        assert!(!try_linear_npu(
+            &dev, &session, &wa, &x_buf, &out_a, batch, false
+        ));
         assert_eq!(session.weight_cache_used_bytes(), 0);
         assert_eq!(session.stats().gemm_ops_offloaded, 0);
 
@@ -1975,7 +2079,9 @@ mod tests {
         let warmed = prewarm_layer_weights_bounded(&dev, &session, &[&wa, &wb]);
         assert_eq!(warmed, 2);
         assert!(session.weight_cache_used_bytes() > 0);
-        assert!(try_linear_npu(&dev, &session, &wa, &x_buf, &out_a, batch, false));
+        assert!(try_linear_npu(
+            &dev, &session, &wa, &x_buf, &out_a, batch, false
+        ));
         assert!(session.stats().gemm_ops_offloaded >= 1);
 
         let before_ops = session.stats().gemm_ops_offloaded;
@@ -2012,26 +2118,32 @@ mod tests {
 
     #[test]
     fn plan_hetero_m_split_enforces_no_regression_floor() {
-        let mut session = NpuSession::with_reference_executor(NpuOffloadConfig {
+        let session = NpuSession::with_reference_executor(NpuOffloadConfig {
             mode: NpuMode::Auto,
             parallel_split: true,
             prefill_min_batch: 16,
             ..NpuOffloadConfig::default()
         });
-        session.calibration.gpu_prefill_gflops = 4000.0;
-        session.calibration.npu_prefill_gflops = 2000.0;
-        session.calibration.handoff_overhead_us = 350.0;
+        session.mutate_calibration(|c| {
+            c.gpu_prefill_gflops = 4000.0;
+            c.npu_prefill_gflops = 2000.0;
+            c.handoff_overhead_us = 350.0;
+            c.gpu_avg_watts = 0.0;
+            c.npu_avg_watts = 0.0;
+            c.package_tdp_watts = 0.0;
+            c.concurrent_contention_eta = 1.0;
+        });
 
         // Small prompts with host handoff overhead must never split/regress.
         assert_eq!(session.plan_hetero_m_split(55, 4096, 4096, false), None);
         assert_eq!(session.plan_hetero_m_split(76, 4096, 4096, false), None);
 
         // Marginal speedup below 1.04x must be rejected even with zero-copy overhead.
-        session.calibration.npu_prefill_gflops = 100.0;
+        session.mutate_calibration(|c| c.npu_prefill_gflops = 100.0);
         assert_eq!(session.plan_hetero_m_split(512, 4096, 4096, true), None);
 
         // Large compute-bound prompt with meaningful NPU throughput splits cleanly aligned to 16.
-        session.calibration.npu_prefill_gflops = 2000.0;
+        session.mutate_calibration(|c| c.npu_prefill_gflops = 2000.0);
         let (mg, mn) = session
             .plan_hetero_m_split(512, 4096, 4096, true)
             .expect("zero-copy large prompt should split");

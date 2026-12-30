@@ -435,14 +435,15 @@ mod tests {
             parallel_split: true,
             ..NpuOffloadConfig::default()
         };
-        let mut session = crate::npu::NpuSession::with_reference_executor(cfg);
-        session.calibration = crate::core::NpuCalibration {
+        let session = crate::npu::NpuSession::with_reference_executor(cfg);
+        session.set_calibration(crate::core::NpuCalibration {
             hardware_fingerprint: "test".into(),
             gpu_prefill_gflops: 1200.0,
             npu_prefill_gflops: 1100.0,
             handoff_overhead_us: 180.0,
             recommended_prefill_min_batch: 128,
-        };
+            ..crate::core::NpuCalibration::default()
+        });
 
         // Below calibrated min_batch (64 < 128) -> skipped in Hybrid even for large matrices.
         assert!(!session.should_parallel_split_gemm(DType::Q8_0, 64, 4096, 4096));

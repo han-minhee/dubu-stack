@@ -1050,9 +1050,15 @@ pub mod windows_ort_qnn {
                 c"enable_htp_shared_memory_allocator".as_ptr(),
                 c"enable_htp_spill_fill_buffer".as_ptr(),
             ];
+            let qnn_perf_mode = match crate::npu::backend::active_npu_power_profile() {
+                crate::core::NpuPowerProfile::Eco => c"power_saver".as_ptr(),
+                crate::core::NpuPowerProfile::MaxEfficiency => c"balanced".as_ptr(),
+                crate::core::NpuPowerProfile::Balanced => c"sustained_high_performance".as_ptr(),
+                crate::core::NpuPowerProfile::MaxPerf => c"burst".as_ptr(),
+            };
             let mut vals: Vec<*const c_char> = vec![
                 self.qnn_htp_dll_c.as_ptr(),
-                c"burst".as_ptr(),
+                qnn_perf_mode,
                 c"2".as_ptr(),
                 c"1".as_ptr(),
                 c"0".as_ptr(),
@@ -1091,7 +1097,7 @@ pub mod windows_ort_qnn {
                 ];
                 let vals_fb = [
                     self.qnn_htp_dll_c.as_ptr(),
-                    c"burst".as_ptr(),
+                    qnn_perf_mode,
                     c"2".as_ptr(),
                     c"1".as_ptr(),
                     c"8".as_ptr(),

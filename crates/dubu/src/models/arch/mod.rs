@@ -58,6 +58,7 @@ pub use ffn::PackedMoeProf;
 pub use ffn::apply_ffn_activation_gpu;
 pub use ffn::gpu_forward_ffn;
 pub use ffn::gpu_forward_ffn_ex;
+pub use ffn::gpu_forward_ffn_with_npu;
 pub use ffn::load_frontier_ffn_weights;
 pub use loaders::load_3d_matrix_slices;
 pub(crate) use loaders::load_gguf_matrix_sharded;

@@ -25,6 +25,7 @@ where
     F: FnMut(&mut SequenceKv, &mut ExecutionScratch) -> Result<T>,
     R: FnOnce(u8),
 {
+    seq.sync_gpu_graph_gen(scratch.byte_len());
     let cached: Option<GpuGraph> = seq.gpu_graphs.get(&gkey).cloned();
     if let Some(g) = cached {
         match unsafe { g.replay() } {

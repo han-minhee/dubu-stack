@@ -52,6 +52,7 @@ NPU defaults scale by vendor and RAM:
 - `DUBU_GPU_HEAP_CAP_GB`, `DUBU_HOST_SPILL_AFTER_GB`, `DUBU_UNSAFE_MAX_BATCH` -> memory and batch overrides (`DUBU_DEV_*` knobs live in `crates/dubu/src/kernels/tunables.rs`).
 - `dubu quantize --size <SIZE> --recipe dynamic-hq` (or `budget`) `[--block-ldlq] [--e2e-qp]` -> mixed-precision `.dubu` quantization (`qwen4-24gb` / `qwen4-dq4` keep active weights inside Flex Mode fast zones).
 - **Speculative decoding (`-s engine.speculative.strategy=self_draft|ngram|suffix -s engine.speculative.k=4 -s engine.speculative.expert_budget=<B>`):**
+  - `expert_budget`: enables training-free verification-time MoE-Spec global expert budgeting (aggregates routing weights across verify tokens, preserves each token's top-1 expert, remaps dropped slots to each token's best kept expert, and renormalizes surviving weights).
   - `DUBU_SPEC_MOE_GATE=0`: bypasses the default sparse-MoE gate (models with `>= 32` routed experts and `>= 4`/token disable draft-free n-gram/suffix verification unless `expert_budget` is set).
   - `DUBU_SPEC_ADAPTIVE_K=1` (`engine.speculative.adaptive_k=true`): enables acceptance-EMA adaptive draft horizon (off by default; `1..=8` for 4–5-bit weights, `1..=16` for `Q8_0`, capped at `draft_k <= 7` on `Gemma4`).
   - `DUBU_SPEC_SUFFIX_BATCHER=1` (`engine.speculative.suffix_batcher=true`): routes suffix-only speculation through the continuous batcher's shared suffix tree (off by default; active while a single slot decodes).
@@ -90,6 +91,9 @@ Profiles and `.dubu` names use size only: `20gb`, `28gb`, `42gb`, `56gb`, `84gb`
 - `DUBU_NPU__MAX_CONSECUTIVE_FALLBACKS` -> `npu.max_consecutive_fallbacks` (`0` disables breaker).
 - `DUBU_NPU__MAX_CACHE_MB` -> `npu.max_cache_mb` (MiB LRU cache for `.dubu::npu`).
 - `DUBU_NPU__MAX_CONCURRENT_JOBS` -> `npu.max_concurrent_jobs` (`1..=8`).
+- `DUBU_NPU__POWER_PROFILE` -> `npu.power_profile` (`max-perf`, `balanced` [default EDP knee], `max-efficiency`, `eco`).
+- `DUBU_NPU__POWER_BUDGET_WATTS` -> `npu.power_budget_watts` (optional package watt cap for Pareto M-split scheduling).
+- `DUBU_NPU__PREWARM_BUDGET_MS` -> `npu.prewarm_budget_ms` (default `0` non-blocking; `> 0` caps synchronous load-time NPU FP16 weight prewarm across all architectures).
 
 ### `[server]`
 - `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; default `16`, scaled `8/16/32/64/64` by RAM tier). Decoupled from `engine.max_batch`; excess bursts wait in a bounded queue (`DUBU_SERVER_QUEUE_WAIT_MS`, up to `30 s`) before returning `503` with `Retry-After: 1`.

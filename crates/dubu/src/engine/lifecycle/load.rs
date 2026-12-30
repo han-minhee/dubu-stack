@@ -162,13 +162,17 @@ fn extract_matrix_f16_bits(
             match h.layout {
                 HostMatrixLayout::F16Packed if bytes.len() == rows * cols * 2 => Some(
                     bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| u16::from_le_bytes([c[0], c[1]]))
                         .collect(),
                 ),
                 HostMatrixLayout::F32 if bytes.len() == rows * cols * 4 => Some(
                     bytes
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|c| {
                             half::f16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                                 .to_bits()
@@ -972,92 +976,28 @@ impl Engine {
             && npu.supports_f16_gemm()
             && std::env::var_os("DUBU_NPU_PREWARM").is_none_or(|v| v != "0")
         {
-            if std::env::var_os("DUBU_NPU_PREWARM").is_some_and(|v| v == "1") {
+            let force_prewarm = std::env::var_os("DUBU_NPU_PREWARM").is_some_and(|v| v == "1");
+            let budget_ms = npu.config.prewarm_budget_ms;
+            if force_prewarm || budget_ms > 0 {
                 let t_pw = std::time::Instant::now();
-                let mut refs: Vec<&crate::models::WeightMatrix> = Vec::new();
-                for layer in &model.weights.layers {
-                    refs.push(&layer.q_proj);
-                    refs.push(&layer.k_proj);
-                    refs.push(&layer.v_proj);
-                    refs.push(&layer.o_proj);
-                    if let crate::models::FfnWeights::Dense { gate, up, down } = &layer.ffn {
-                        refs.push(gate);
-                        refs.push(up);
-                        refs.push(down);
-                    }
-                }
-                match &model.weights.variant {
-                    crate::models::ModelWeightsVariant::Gemma4(g) => {
-                        for layer in &g.layers {
-                            if let Some(m) = &layer.wqkv {
-                                refs.push(m);
-                            }
-                            if let Some(m) = &layer.wq {
-                                refs.push(m);
-                            }
-                            if let Some(m) = &layer.wk {
-                                refs.push(m);
-                            }
-                            if let Some(m) = &layer.wv {
-                                refs.push(m);
-                            }
-                            refs.push(&layer.wo);
-                            if let Some((gate, up, down)) = &layer.ffn_dense_mlp {
-                                refs.push(gate);
-                                refs.push(up);
-                                refs.push(down);
-                            }
-                        }
-                    }
-                    crate::models::ModelWeightsVariant::Qwen4(q) => {
-                        for layer in &q.layers {
-                            match &layer.attn {
-                                crate::models::arch::qwen4::Qwen4AttnWeights::Qsa {
-                                    wq,
-                                    wk,
-                                    wv,
-                                    wo,
-                                    ..
-                                } => {
-                                    refs.push(wq);
-                                    refs.push(wk);
-                                    refs.push(wv);
-                                    refs.push(wo);
-                                }
-                                crate::models::arch::qwen4::Qwen4AttnWeights::Linear {
-                                    qkv_gate,
-                                    wqkv,
-                                    wqkv_gate,
-                                    ssm_out,
-                                    ..
-                                } => {
-                                    if let Some(m) = qkv_gate {
-                                        refs.push(m);
-                                    }
-                                    if let Some(m) = wqkv {
-                                        refs.push(m);
-                                    }
-                                    if let Some(m) = wqkv_gate {
-                                        refs.push(m);
-                                    }
-                                    refs.push(ssm_out);
-                                }
-                            }
-                            if let Some(sh) = &layer.ffn.shared {
-                                refs.push(&sh.gate);
-                                refs.push(&sh.up);
-                                refs.push(&sh.down);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                let refs = collect_npu_prewarm_weights(&model);
                 let total = refs.len();
-                let warmed =
-                    crate::models::npu_bridge::prewarm_layer_weights_bounded(&dev, &npu, &refs);
+                let max_duration = if force_prewarm {
+                    None
+                } else {
+                    Some(std::time::Duration::from_millis(budget_ms))
+                };
+                let warmed = crate::models::npu_bridge::prewarm_layer_weights_bounded_timed(
+                    &dev,
+                    &npu,
+                    &refs,
+                    max_duration,
+                );
                 tracing::info!(
                     warmed,
                     total,
+                    budget_ms,
+                    force_prewarm,
                     used_bytes = npu.weight_cache_used_bytes(),
                     elapsed_ms = t_pw.elapsed().as_millis() as u64,
                     "bounded synchronous NPU FP16 weight pre-warm complete"
@@ -1065,7 +1005,7 @@ impl Engine {
             } else {
                 tracing::debug!(
                     mode = ?npu.config.mode,
-                    "skipping background NPU weight pre-warm (WeightMatrix is not Clone and Device::read_* mutates global hal_progress/staging_pool); set DUBU_NPU_PREWARM=1 for bounded sync pre-warm"
+                    "skipping background NPU weight pre-warm (WeightMatrix is not Clone and Device::read_* mutates global hal_progress/staging_pool); set DUBU_NPU_PREWARM=1 or npu.prewarm_budget_ms > 0 for bounded sync pre-warm"
                 );
             }
         }
@@ -1089,4 +1029,353 @@ impl Engine {
             topology,
         })
     }
+}
+
+fn push_frontier_ffn_prewarm<'a>(
+    refs: &mut Vec<&'a crate::models::WeightMatrix>,
+    ffn: &'a crate::models::arch::FrontierFfnWeights,
+) {
+    match ffn {
+        crate::models::arch::FrontierFfnWeights::Dense { gate, up, down } => {
+            refs.push(gate);
+            refs.push(up);
+            refs.push(down);
+        }
+        crate::models::arch::FrontierFfnWeights::Moe {
+            shared_gate,
+            shared_up,
+            shared_down,
+            ..
+        }
+        | crate::models::arch::FrontierFfnWeights::PackedMoe {
+            shared_gate,
+            shared_up,
+            shared_down,
+            ..
+        } => {
+            if let Some(m) = shared_gate {
+                refs.push(m);
+            }
+            if let Some(m) = shared_up {
+                refs.push(m);
+            }
+            if let Some(m) = shared_down {
+                refs.push(m);
+            }
+        }
+        crate::models::arch::FrontierFfnWeights::InklingPacked { .. } => {}
+    }
+}
+
+fn collect_npu_prewarm_weights(model: &TransformerModel) -> Vec<&crate::models::WeightMatrix> {
+    let mut refs: Vec<&crate::models::WeightMatrix> = Vec::new();
+    for layer in &model.weights.layers {
+        refs.push(&layer.q_proj);
+        refs.push(&layer.k_proj);
+        refs.push(&layer.v_proj);
+        refs.push(&layer.o_proj);
+        if let crate::models::FfnWeights::Dense { gate, up, down } = &layer.ffn {
+            refs.push(gate);
+            refs.push(up);
+            refs.push(down);
+        }
+    }
+    match &model.weights.variant {
+        crate::models::ModelWeightsVariant::Standard => {}
+        crate::models::ModelWeightsVariant::Gemma4(g) => {
+            for layer in &g.layers {
+                if let Some(m) = &layer.wqkv {
+                    refs.push(m);
+                }
+                if let Some(m) = &layer.wq {
+                    refs.push(m);
+                }
+                if let Some(m) = &layer.wk {
+                    refs.push(m);
+                }
+                if let Some(m) = &layer.wv {
+                    refs.push(m);
+                }
+                refs.push(&layer.wo);
+                if let Some((gate, up, down)) = &layer.ffn_dense_mlp {
+                    refs.push(gate);
+                    refs.push(up);
+                    refs.push(down);
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::Qwen4(q) => {
+            for layer in &q.layers {
+                match &layer.attn {
+                    crate::models::arch::qwen4::Qwen4AttnWeights::Qsa {
+                        wq, wk, wv, wo, ..
+                    } => {
+                        refs.push(wq);
+                        refs.push(wk);
+                        refs.push(wv);
+                        refs.push(wo);
+                    }
+                    crate::models::arch::qwen4::Qwen4AttnWeights::Linear {
+                        qkv_gate,
+                        wqkv,
+                        wqkv_gate,
+                        ssm_out,
+                        ..
+                    } => {
+                        if let Some(m) = qkv_gate {
+                            refs.push(m);
+                        }
+                        if let Some(m) = wqkv {
+                            refs.push(m);
+                        }
+                        if let Some(m) = wqkv_gate {
+                            refs.push(m);
+                        }
+                        refs.push(ssm_out);
+                    }
+                }
+                if let Some(sh) = &layer.ffn.shared {
+                    refs.push(&sh.gate);
+                    refs.push(&sh.up);
+                    refs.push(&sh.down);
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::DeepSeekV41(ds) => {
+            for layer in &ds.layers {
+                refs.push(&layer.wq_a);
+                refs.push(&layer.wq_b);
+                refs.push(&layer.wkv);
+                for m in &layer.wo_a {
+                    refs.push(m);
+                }
+                refs.push(&layer.wo_b);
+                push_frontier_ffn_prewarm(&mut refs, &layer.ffn);
+            }
+        }
+        crate::models::ModelWeightsVariant::Ernie55(er) => {
+            for layer in &er.layers {
+                refs.push(&layer.wq_a);
+                refs.push(&layer.wq_b);
+                refs.push(&layer.wqkv_gate);
+                match &layer.attn {
+                    crate::models::arch::ernie55::Ernie55AttnWeights::Hca {
+                        wkv,
+                        wo_a,
+                        wo_b,
+                        ..
+                    } => {
+                        refs.push(wkv);
+                        for m in wo_a {
+                            refs.push(m);
+                        }
+                        refs.push(wo_b);
+                    }
+                    crate::models::arch::ernie55::Ernie55AttnWeights::Mla {
+                        wkv_a_mqa, wo, ..
+                    } => {
+                        refs.push(wkv_a_mqa);
+                        refs.push(wo);
+                    }
+                }
+                match &layer.ffn {
+                    crate::models::arch::ernie55::Ernie55FfnWeights::Dense { gate, up, down } => {
+                        refs.push(gate);
+                        refs.push(up);
+                        refs.push(down);
+                    }
+                    crate::models::arch::ernie55::Ernie55FfnWeights::LatentMoe {
+                        shexp_gate,
+                        shexp_up,
+                        shexp_down,
+                        ..
+                    } => {
+                        refs.push(shexp_gate);
+                        refs.push(shexp_up);
+                        refs.push(shexp_down);
+                    }
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::Hy4Flash(hy) => {
+            for layer in &hy.layers {
+                refs.push(&layer.mla.wq_a);
+                refs.push(&layer.mla.wq_b);
+                refs.push(&layer.mla.wkv_a_mqa);
+                refs.push(&layer.mla.wo);
+                match &layer.ffn {
+                    crate::models::arch::hy4_flash::Hy4FlashFfnWeights::Dense {
+                        gate,
+                        up,
+                        down,
+                    } => {
+                        refs.push(gate);
+                        refs.push(up);
+                        refs.push(down);
+                    }
+                    crate::models::arch::hy4_flash::Hy4FlashFfnWeights::LatentMoe {
+                        shexp_gate,
+                        shexp_up,
+                        shexp_down,
+                        ..
+                    } => {
+                        refs.push(shexp_gate);
+                        refs.push(shexp_up);
+                        refs.push(shexp_down);
+                    }
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::Inkling2(ink) => {
+            for layer in &ink.layers {
+                refs.push(&layer.wq);
+                refs.push(&layer.wk);
+                refs.push(&layer.wv);
+                refs.push(&layer.wo);
+                if let crate::models::arch::inkling2::Inkling2FfnWeights::Frontier(f) = &layer.ffn {
+                    push_frontier_ffn_prewarm(&mut refs, f);
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::Ling3(lg) => {
+            for layer in &lg.layers {
+                match &layer.attn {
+                    crate::models::arch::ling3::Ling3AttnWeights::Kda(k) => {
+                        refs.push(&k.wq);
+                        refs.push(&k.wk);
+                        refs.push(&k.wv);
+                        refs.push(&k.wo);
+                    }
+                    crate::models::arch::ling3::Ling3AttnWeights::Csa(c) => {
+                        refs.push(&c.wq_a);
+                        refs.push(&c.wq_b);
+                        refs.push(&c.wkv_a_mqa);
+                        refs.push(&c.wo);
+                    }
+                }
+                match &layer.ffn {
+                    crate::models::arch::ling3::Ling3FfnWeights::Dense { gate, up, down } => {
+                        refs.push(gate);
+                        refs.push(up);
+                        refs.push(down);
+                    }
+                    crate::models::arch::ling3::Ling3FfnWeights::Moe {
+                        shexp_gate,
+                        shexp_up,
+                        shexp_down,
+                        ..
+                    } => {
+                        if let Some(m) = shexp_gate {
+                            refs.push(m);
+                        }
+                        if let Some(m) = shexp_up {
+                            refs.push(m);
+                        }
+                        if let Some(m) = shexp_down {
+                            refs.push(m);
+                        }
+                    }
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::MiniMaxM3(mm) => {
+            for layer in &mm.layers {
+                refs.push(&layer.wq);
+                refs.push(&layer.wk);
+                refs.push(&layer.wv);
+                refs.push(&layer.wo);
+                match &layer.ffn {
+                    crate::models::arch::minimax_m3::MiniMaxM3FfnWeights::Dense {
+                        gate,
+                        up,
+                        down,
+                    } => {
+                        refs.push(gate);
+                        refs.push(up);
+                        refs.push(down);
+                    }
+                    crate::models::arch::minimax_m3::MiniMaxM3FfnWeights::PackedMoe {
+                        shared_gate,
+                        shared_up,
+                        shared_down,
+                        ..
+                    } => {
+                        if let Some(m) = shared_gate {
+                            refs.push(m);
+                        }
+                        if let Some(m) = shared_up {
+                            refs.push(m);
+                        }
+                        if let Some(m) = shared_down {
+                            refs.push(m);
+                        }
+                    }
+                    crate::models::arch::minimax_m3::MiniMaxM3FfnWeights::Legacy(f) => {
+                        push_frontier_ffn_prewarm(&mut refs, f);
+                    }
+                }
+            }
+        }
+        crate::models::ModelWeightsVariant::MuseGlimmer(mg) => {
+            for layer in &mg.layers {
+                refs.push(&layer.wq);
+                refs.push(&layer.wk);
+                refs.push(&layer.wv);
+                refs.push(&layer.wgate);
+                refs.push(&layer.wo);
+                refs.push(&layer.ffn_gate);
+                refs.push(&layer.ffn_up);
+                refs.push(&layer.ffn_down);
+            }
+        }
+        crate::models::ModelWeightsVariant::NemoChonk(nc) => {
+            for layer in &nc.layers {
+                match &layer.attn {
+                    crate::models::arch::nemochonk::NemoChonkAttnWeights::Gdp {
+                        wq,
+                        wk,
+                        wv,
+                        wg,
+                        wo,
+                        ..
+                    } => {
+                        refs.push(wq);
+                        refs.push(wk);
+                        refs.push(wv);
+                        refs.push(wg);
+                        refs.push(wo);
+                    }
+                    crate::models::arch::nemochonk::NemoChonkAttnWeights::Mqa {
+                        wq,
+                        wk,
+                        wv,
+                        wo,
+                        ..
+                    } => {
+                        refs.push(wq);
+                        refs.push(wk);
+                        refs.push(wv);
+                        refs.push(wo);
+                    }
+                }
+                if let Some(ffn) = &layer.ffn {
+                    match ffn {
+                        crate::models::arch::nemochonk::NemoChonkFfnWeights::Dense { up, down } => {
+                            refs.push(up);
+                            refs.push(down);
+                        }
+                        crate::models::arch::nemochonk::NemoChonkFfnWeights::LatentMoe {
+                            shexp_up,
+                            shexp_down,
+                            ..
+                        } => {
+                            refs.push(shexp_up);
+                            refs.push(shexp_down);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refs
 }

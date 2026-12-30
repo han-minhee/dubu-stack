@@ -105,18 +105,14 @@ impl TransformerModel {
                 );
             }
             attn_norm_ready = false;
-            if !try_fused_qk_proj(
-                &self.dev,
-                &layer.q_proj,
-                &layer.k_proj,
-                &scratch.normed,
-                &scratch.q,
-                &scratch.k,
-                batch,
-                h,
-            ) {
-                layer.q_proj.linear_q4k_dp4a_prefill(
+            let npu_prefill = self
+                .npu
+                .as_deref()
+                .filter(|n| batch > 1 && lora.is_none() && n.supports_f16_gemm());
+            if npu_prefill.is_some() {
+                layer.q_proj.linear_q4k_dp4a_prefill_maybe_npu(
                     &self.dev,
+                    npu_prefill,
                     &scratch.normed,
                     &scratch.q,
                     &scratch.partial_scratch,
@@ -126,29 +122,64 @@ impl TransformerModel {
                     batch,
                     Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnQ),
                 );
-                layer.k_proj.linear_q4k_dp4a_prefill(
+                crate::models::npu_bridge::linear_pair_gpu_npu(
                     &self.dev,
+                    npu_prefill,
+                    &layer.k_proj,
+                    &layer.v_proj,
                     &scratch.normed,
                     &scratch.k,
+                    &scratch.v,
+                    &scratch.partial_scratch,
+                    batch,
+                    false,
+                );
+            } else {
+                if !try_fused_qk_proj(
+                    &self.dev,
+                    &layer.q_proj,
+                    &layer.k_proj,
+                    &scratch.normed,
+                    &scratch.q,
+                    &scratch.k,
+                    batch,
+                    h,
+                ) {
+                    layer.q_proj.linear_q4k_dp4a_prefill(
+                        &self.dev,
+                        &scratch.normed,
+                        &scratch.q,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        batch,
+                        Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnQ),
+                    );
+                    layer.k_proj.linear_q4k_dp4a_prefill(
+                        &self.dev,
+                        &scratch.normed,
+                        &scratch.k,
+                        &scratch.partial_scratch,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        &scratch.x_q8_sums,
+                        batch,
+                        Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnK),
+                    );
+                }
+                layer.v_proj.linear_q4k_dp4a_prefill(
+                    &self.dev,
+                    &scratch.normed,
+                    &scratch.v,
                     &scratch.partial_scratch,
                     &scratch.x_q8_qs,
                     &scratch.x_q8_scales,
                     &scratch.x_q8_sums,
                     batch,
-                    Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnK),
+                    Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnV),
                 );
             }
-            layer.v_proj.linear_q4k_dp4a_prefill(
-                &self.dev,
-                &scratch.normed,
-                &scratch.v,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                batch,
-                Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnV),
-            );
             if let Some(qb) = &layer.q_bias {
                 add_bias_rows(&self.dev, &scratch.q, qb, batch, q_dim);
             }
@@ -314,8 +345,9 @@ impl TransformerModel {
             };
 
             let t_o = Instant::now();
-            layer.o_proj.linear_q4k_dp4a_prefill(
+            layer.o_proj.linear_q4k_dp4a_prefill_maybe_npu(
                 &self.dev,
+                npu_prefill,
                 &scratch.attn_out,
                 &scratch.x,
                 &scratch.partial_scratch,
@@ -399,7 +431,43 @@ impl TransformerModel {
                     let has_gu_lora = crate::models::lora::has_lora_target(lora, &g_key)
                         || crate::models::lora::has_lora_target(lora, &u_key);
                     let run_std_dense_ffn = |sc: &mut ExecutionScratch| -> Result<()> {
-                        if has_gu_lora
+                        if npu_prefill.is_some()
+                            && crate::models::npu_bridge::try_ffn_npu_fused(
+                                &self.dev,
+                                npu_prefill.unwrap(),
+                                &self.config,
+                                gate,
+                                up,
+                                down,
+                                &sc.normed,
+                                &sc.ffn_out,
+                                batch,
+                                false,
+                            )
+                        {
+                            return Ok(());
+                        }
+                        if npu_prefill.is_some() {
+                            crate::models::npu_bridge::linear_pair_gpu_npu(
+                                &self.dev,
+                                npu_prefill,
+                                gate,
+                                up,
+                                &sc.normed,
+                                &sc.gate,
+                                &sc.up,
+                                &sc.partial_scratch,
+                                batch,
+                                false,
+                            );
+                            activation::fused_swiglu(
+                                &self.dev,
+                                &sc.gate,
+                                &sc.up,
+                                &sc.gate,
+                                batch * gate.rows(),
+                            );
+                        } else if has_gu_lora
                             || !try_fused_dense_gate_up_swiglu(
                                 &self.dev, gate, up, &sc.normed, &sc.gate, batch, h,
                             )
@@ -459,8 +527,9 @@ impl TransformerModel {
                                 batch * gate.rows(),
                             );
                         }
-                        down.linear_q4k_dp4a_prefill(
+                        down.linear_q4k_dp4a_prefill_maybe_npu(
                             &self.dev,
+                            npu_prefill,
                             &sc.gate,
                             &sc.ffn_out,
                             &sc.partial_scratch,

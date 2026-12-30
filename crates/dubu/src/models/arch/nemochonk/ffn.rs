@@ -1232,6 +1232,7 @@ pub(super) fn gpu_forward_nemochonk_ffn(
     tp_dist: Option<&DistContext>,
     lora: Option<LoraRuntimeContext<'_>>,
     mut scoped: Option<&mut ScopedRunControl<'_>>,
+    npu_prefill: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let nc = &cfg.frontier.nemochonk;
     let h = cfg.hidden_size;
@@ -1255,6 +1256,21 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                     &scratch.x_q8_sums,
                     &act_buf,
                 ))
+                && !(batch > 1
+                    && npu_prefill.is_some_and(|n| {
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            up,
+                            cur_normed,
+                            &act_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) || crate::models::npu_bridge::try_linear_npu(
+                            dev, n, up, cur_normed, &act_buf, batch, false,
+                        )
+                    }))
             {
                 linear_blocksum(dev, scratch, up, cur_normed, &act_buf, batch);
             }
@@ -1285,7 +1301,25 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                 }
             } else {
                 activation::relu_sqr_tanh_clamp_inplace(dev, &act_buf, batch * inter_l, limit);
-                linear_blocksum(dev, scratch, down, &act_buf, out_buf, batch);
+                if !(batch > 1
+                    && !hook_down
+                    && npu_prefill.is_some_and(|n| {
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            down,
+                            &act_buf,
+                            out_buf,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) || crate::models::npu_bridge::try_linear_npu(
+                            dev, n, down, &act_buf, out_buf, batch, false,
+                        )
+                    }))
+                {
+                    linear_blocksum(dev, scratch, down, &act_buf, out_buf, batch);
+                }
             }
             if hook_down {
                 if has_lora_target(lora, &down_key) {
@@ -1391,7 +1425,25 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                 }
             } else {
                 activation::relu_sqr_tanh_clamp_inplace(dev, &sh_act, batch * sh_inter_l, limit);
-                linear_blocksum(dev, scratch, shexp_down, &sh_act, &sh_out, batch);
+                if !(batch > 1
+                    && !hook_sh_down
+                    && npu_prefill.is_some_and(|n| {
+                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                            dev,
+                            Some(n),
+                            shexp_down,
+                            &sh_act,
+                            &sh_out,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) || crate::models::npu_bridge::try_linear_npu(
+                            dev, n, shexp_down, &sh_act, &sh_out, batch, false,
+                        )
+                    }))
+                {
+                    linear_blocksum(dev, scratch, shexp_down, &sh_act, &sh_out, batch);
+                }
             }
             if hook_sh_down {
                 if has_lora_target(lora, &sh_down_key) {

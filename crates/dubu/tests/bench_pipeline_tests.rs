@@ -322,6 +322,9 @@ fn synthetic_run(
         headline_prefill_tok_s: 500.0,
         headline_goodput_req_s: 1.0,
         headline_peak_bw_pct: Some(50.0),
+        headline_avg_power_watts: None,
+        headline_energy_j_per_tok: None,
+        headline_tok_per_s_per_watt: None,
     });
     run.quant = Some(QuantFidelityResult {
         ref_logits_path: None,

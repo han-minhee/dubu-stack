@@ -211,8 +211,13 @@ pub fn default_plugin_dir() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             return Some(PathBuf::from(xdg).join("dubu").join("plugins"));
         }
-        std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(".local").join("share").join("dubu").join("plugins"))
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("dubu")
+                .join("plugins")
+        })
     }
 }
 
@@ -455,13 +460,12 @@ impl Provider for DynamicPluginProvider {
             supported_dtypes.push(DType::Q8_0);
         }
         let supports_raw_gemm = !supported_dtypes.is_empty();
-        let zero_copy = if self.plugin.info.supports_dmabuf != 0
-            && self.plugin.ops.gemm_dmabuf.is_some()
-        {
-            NpuZeroCopyKind::DmaBufSva
-        } else {
-            NpuZeroCopyKind::None
-        };
+        let zero_copy =
+            if self.plugin.info.supports_dmabuf != 0 && self.plugin.ops.gemm_dmabuf.is_some() {
+                NpuZeroCopyKind::DmaBufSva
+            } else {
+                NpuZeroCopyKind::None
+            };
         let tops = if self.plugin.info.estimated_tops.is_finite()
             && self.plugin.info.estimated_tops > 0.0
         {
@@ -622,10 +626,7 @@ impl GemmExecutor for DynamicPluginExecutor {
                 "plugin gemm_f32 buffer too small for [{batch}x{cols}]"
             )));
         }
-        let x_f16: Vec<u16> = x_f32[..x_len]
-            .iter()
-            .map(|&v| f32_to_f16_bits(v))
-            .collect();
+        let x_f16: Vec<u16> = x_f32[..x_len].iter().map(|&v| f32_to_f16_bits(v)).collect();
         let out_f16 = self.gemm_f16(&x_f16, w_kn_f16, batch, cols, rows)?;
         Ok(out_f16.into_iter().map(f16_bits_to_f32).collect())
     }

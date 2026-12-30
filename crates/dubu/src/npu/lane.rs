@@ -225,7 +225,7 @@ mod tests {
         let session = NpuSession::from_parts(
             base.capability.clone(),
             base.config.clone(),
-            base.calibration.clone(),
+            base.calibration_snapshot(),
             base.cache.clone(),
             Some(Arc::new(MockF16LaneExec)),
         );
