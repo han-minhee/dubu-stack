@@ -1148,10 +1148,16 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
 .dk-ratio-head,
 .dk-ratio-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.9fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.78fr) minmax(0, 1.45fr);
   gap: 0.35rem 1rem;
   align-items: baseline;
   padding-block: 0.56rem;
+}
+
+.dk-ratio-peer {
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  color: var(--dk-muted);
 }
 
 .dk-ratio-head {
@@ -1199,6 +1205,11 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   list-style: none;
   margin: 0;
   padding: 0;
+}
+
+.dk-compact-list--divided {
+  border-block-start: 1px solid var(--dk-line-strong);
+  padding-block-start: 0.35rem;
 }
 
 .dk-compact-list li {
@@ -1356,6 +1367,13 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   }
 }
 
+.dk-quant-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
 .dk-quant-proof {
   border-block: 1px solid var(--dk-line-strong);
   min-inline-size: 0;
@@ -1428,10 +1446,6 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   transform: scaleY(1);
 }
 
-html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
-  transform: scaleX(0);
-}
-
 .dk-q-row:last-child {
   border-block-end: 0;
 }
@@ -1458,66 +1472,60 @@ html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
   color: var(--dk-muted);
 }
 
-.dk-q-metrics {
+.dk-q-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem 1.25rem;
+  margin: 0;
+}
+
+.dk-q-cell {
   display: flex;
   flex-direction: column;
-  gap: 0.7rem;
+  gap: 0.16rem;
+  min-inline-size: 0;
 }
 
-.dk-q-metric {
-  display: flex;
-  flex-direction: column;
-  gap: 0.22rem;
-}
-
-.dk-q-metric .dk-meter-meta {
-  margin-block-end: 0.1rem;
-}
-
-.dk-q-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 0.2rem;
-}
-
-.dk-q-bars .dk-bar-line {
-  grid-template-columns: 4.8rem minmax(0, 1fr) 4.4rem;
-  margin-block-start: 0;
-}
-
-.dk-q-bars .dk-bar-track {
-  background: var(--dk-surface);
-}
-
-.dk-q-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
-
-.dk-q-chips code {
-  font-family: var(--font-mono);
-  font-size: 0.74rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--dk-ink);
-  background: var(--dk-surface);
-  border: 1px solid var(--dk-line);
-  border-radius: 2px;
-  padding: 0.2rem 0.52rem;
-  white-space: nowrap;
-}
-
-.dk-q-kv {
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-}
-
-.dk-q-kv-label {
+.dk-q-cell dt {
   font-family: var(--font-sans);
+  font-size: 0.74rem;
+  color: var(--dk-muted);
+}
+
+.dk-q-val {
+  margin: 0;
+  font-family: var(--font-mono);
   font-size: 0.82rem;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dk-ink);
+}
+
+.dk-q-delta {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--dk-accent);
+}
+
+.dk-q-kv-inline {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  line-height: 1.5;
   color: var(--dk-muted);
+}
+
+.dk-q-kv-inline strong {
+  color: var(--dk-ink);
+  font-weight: 600;
+}
+
+.dk-q-kv-inline code {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--dk-ink);
 }
 
 .dk-q-note {
@@ -1535,20 +1543,16 @@ html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
   }
 }
 
-@media (max-width: 480px) {
-  .dk-q-summary {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 600px) {
+  .dk-q-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.65rem;
   }
 }
 
-@media (max-width: 420px) {
-  .dk-q-bars .dk-bar-line {
-    grid-template-columns: 4.2rem minmax(0, 1fr) 4.0rem;
-    gap: 0.45rem;
-  }
-
-  .dk-q-chips code {
-    white-space: normal;
+@media (max-width: 480px) {
+  .dk-q-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1834,7 +1838,6 @@ html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
   }
 
   html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill,
-  html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill,
   .dk-bar-fill,
   .dk-tab-indicator,
   .dk-tab-panel,
@@ -1845,8 +1848,7 @@ html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
     animation-duration: 0.01ms !important;
   }
 
-  html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill,
-  html.dk-js .dk-quant-proof:not(.is-visible) .dk-bar-fill {
+  html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
     transform: scaleX(var(--bar-scale, 1));
   }
 }

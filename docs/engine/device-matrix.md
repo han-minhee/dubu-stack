@@ -29,10 +29,10 @@ All four UMA NPU vendors run through `ProviderRegistry` with zero mandatory comp
 
 | Hardware | On-Die NPU | Backend / Runtime | Zero-Copy Path | Live Verified Result |
 | --- | --- | --- | --- | --- |
-| **Apple Silicon** (`M4`, 24 GiB UMA) | Apple M4 ANE (`38 TOPS`) | `AppleCoreMl` (MILSpec v7 + `MLComputePlan`) | `IOSurface` (64 B) | **`4.17 TF/s`** · **`2.36×` vs GPU** (`Metal \|\| ANE`, `32/32` exact) |
-| **AMD Strix Halo & Gorgon Halo** (`gfx1151`) | AMD XDNA 2 (`58 TOPS`) | `AmdXrt` (`bfp16ebs8` over `dlopen` XRT bridge) | `dma-buf` / `PinnedHipStage` | **`19.66 TF/s`** pre-packed · **`8.27 TF/s`** zero-copy · **`7.52 TF/s`** `GPU \|\| NPU` (`1.51×`) |
-| **Snapdragon X Series** (`X2 Elite`, Windows Arm64) | Qualcomm Hexagon V81 (`80 TOPS`) | `QualcommQnnHtp` (zero-spill VTCM Dual-HMX) | FastRPC shared mem | **`3.08 TF/s`** (`2.45×` GPU) · **`2.64 TF/s`** `GPU \|\| NPU` |
-| **Intel GPU** (`Core Ultra 7 356H`, Panther Lake) | Intel NPU 5000 (`50 TOPS`) | `IntelOpenVino` (`WinDll`/`dlopen` `openvino_c`) | Level Zero USM / `dma-buf` | **`1.41 TF/s`** `GPU \|\| NPU` (`24/24` exact) |
+| **Apple Silicon** (`M4`, 24 GiB UMA) | Apple M4 ANE (`38 TOPS`) | `AppleCoreMl` (MILSpec v7 + `MLComputePlan`) | `IOSurface` (64 B) | **`4.17 TF/s`** concurrent (`32/32` exact) |
+| **AMD Strix Halo & Gorgon Halo** (`gfx1151`) | AMD XDNA 2 (`58 TOPS`) | `AmdXrt` (`bfp16ebs8` over `dlopen` XRT bridge) | `dma-buf` / `PinnedHipStage` | **`19.66 TF/s`** pre-packed · **`8.27 TF/s`** zero-copy · **`7.52 TF/s`** concurrent |
+| **Snapdragon X Series** (`X2 Elite`, Windows Arm64) | Qualcomm Hexagon V81 (`80 TOPS`) | `QualcommQnnHtp` (zero-spill VTCM Dual-HMX) | FastRPC shared mem | **`3.08 TF/s`** Dual-HMX · **`2.64 TF/s`** concurrent |
+| **Intel GPU** (`Core Ultra 7 356H`, Panther Lake) | Intel NPU 5000 (`50 TOPS`) | `IntelOpenVino` (`WinDll`/`dlopen` `openvino_c`) | Level Zero USM / `dma-buf` | **`1.41 TF/s`** concurrent (`24/24` exact) |
 
 ## 2. Multi-Node Cluster Support (`2`, `4`, and `8` Nodes)
 

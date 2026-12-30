@@ -9,10 +9,10 @@ const servingStats = [
 ];
 
 const fleetStats = [
-  { value: 3.79, decimals: 2, prefix: '', suffix: '×', label: 'Decode (CUDA graphs)' },
-  { value: 93.0, decimals: 1, prefix: '', suffix: '%', label: 'Theoretical peak BW' },
-  { value: 8.40, decimals: 2, prefix: '', suffix: '×', label: 'Prefill (Q6K DP4A)' },
-  { value: 2.45, decimals: 2, prefix: '', suffix: '×', label: 'NPU vs GPU prefill' },
+  { value: 1.33, decimals: 2, prefix: '', suffix: '×', label: 'Same-GGUF prefill vs llama.cpp' },
+  { value: 1.19, decimals: 2, prefix: '', suffix: '×', label: '.dubu decode vs llama.cpp Q8_0' },
+  { value: 1.81, decimals: 2, prefix: '', suffix: '×', label: 'DiT attention vs PyTorch SDPA' },
+  { value: 7.5, decimals: 1, prefix: '', suffix: '×', label: 'Faster cold start vs SGLang' },
 ];
 
 const servingGroups = [
@@ -31,33 +31,65 @@ const servingGroups = [
     model: 'Gemma 4 31B',
     bars: [
       { label: 'C=4 shared', delta: '1.92×', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama-server', val: '10.1', pct: 52.1 }] },
-      { label: 'B=64 Qwen4', delta: '58.2 B=1', items: [{ name: 'dubu', val: '67.4', pct: 100, accent: true }] },
+      { label: 'C=8 TTFT (s)', delta: '1.85×', items: [{ name: 'dubu', val: '6.13', pct: 54.2, accent: true }, { name: 'llama-server', val: '11.32', pct: 100 }] },
       { label: 'TTFT (s)', delta: '3.07×', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }] },
       { label: 'RSS (GiB)', delta: '19× lower', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama-server', val: '12.33', pct: 100 }] },
     ],
   },
 ];
 
-const peakMeters = [
-  { host: 'AMD Strix Halo', val: '93.0% theoretical peak', pct: 93.0 },
-  { host: 'Muse Glimmer 1.5 (.dubu)', val: '92.0% peak BW', pct: 92.0 },
-  { host: 'Apple Silicon', val: '90.1% theoretical peak', pct: 90.1 },
+const sameGgufBars = [
+  {
+    label: 'Gemma 4 Q8_0 pp512 (tok/s)',
+    delta: '+33.1%',
+    items: [
+      { name: 'dubu', val: '265.4', pct: 100, accent: true },
+      { name: 'llama.cpp', val: '199.4', pct: 75.1 },
+    ],
+  },
+  {
+    label: 'Gemma 4 Q4_K_M pp512 (tok/s)',
+    delta: '+31.5%',
+    items: [
+      { name: 'dubu', val: '279.4', pct: 100, accent: true },
+      { name: 'llama.cpp', val: '212.5', pct: 76.1 },
+    ],
+  },
 ];
 
-const hwRatioRows = [
-  { host: 'AMD Strix Halo', decode: '1.67× decode (1.92× C=4)', prefill: '1.51× GPU||NPU (3.07× TTFT)' },
-  { host: 'Apple Silicon', decode: '2.10× CPU MoE', prefill: '2.36× GPU||ANE' },
-  { host: 'NVIDIA', decode: '3.79× graphs', prefill: '8.40× DP4A' },
-  { host: 'Snapdragon X Series', decode: '−24.2% TTFT', prefill: '2.45× NPU vs GPU' },
-  { host: 'Intel GPU', decode: '−22.6% TTFT', prefill: '1.32× GPU||NPU' },
+const platformStackRows = [
+  { host: 'AMD Strix Halo', peer: 'llama.cpp', result: '1.33× pp512 · 1.92× C=4' },
+  { host: 'NVIDIA L4', peer: 'vLLM / SGLang', result: '+62% C=1 · 3.0× less VRAM' },
+  { host: 'Intel GPU', peer: 'llama.cpp', result: '+9.4% avg (+18.1% peak) 31B' },
+  { host: 'Apple Silicon', peer: 'llama.cpp', result: '1.00× decode (36.2 tok/s)' },
+  { host: 'Snapdragon X Series', peer: 'llama.cpp', result: '5.11 tok/s 31B (0 freezes)' },
+];
+
+const mediaStackBars = [
+  {
+    label: 'Krea 2 DiT Attn (TF/s)',
+    delta: '1.81×',
+    items: [
+      { name: 'dubu', val: '14.32', pct: 100, accent: true },
+      { name: 'PyTorch', val: '7.89', pct: 55.1 },
+    ],
+  },
+  {
+    label: 'FLUX.3 DiT Attn (TF/s)',
+    delta: '1.50×',
+    items: [
+      { name: 'dubu', val: '11.73', pct: 100, accent: true },
+      { name: 'PyTorch', val: '7.83', pct: 66.8 },
+    ],
+  },
 ];
 
 const dubuRows = [
-  { name: 'Gemma 4 31B (.dubu)', col1: '1.19× decode', col2: '1.13× prefill', col3: '−20.8% RAM' },
-  { name: 'NemoChonk 95B (.dubu)', col1: '1.67× decode', col2: '1.12× prefill', col3: '−28.7% RAM' },
-  { name: 'Qwen4 35B A3B (.dubu)', col1: '−74.4% launches', col2: '−47.9% RAM', col3: 'B=64 scaling' },
-  { name: 'Multi-node Cluster', col1: '1.24× TP2 decode', col2: '−72.2% launches', col3: 'Auto TP/PP' },
-  { name: 'MAGI-2 Diffusion', col1: '7.23× DiT', col2: '8.31× TurboVAED', col3: '−75% VRAM' },
+  { name: 'Gemma 4 31B (28gb vs Q8_0)', col1: '1.19× decode', col2: '1.13× prefill', col3: '−20.8% RAM' },
+  { name: 'Gemma 4 31B (20gb vs Q4_K_M)', col1: '1.26× prefill', col2: '−19.3% PPL', col3: '−7.3% GPU' },
+  { name: 'NemoChonk 95B (42gb vs MXFP4)', col1: '1.67× decode', col2: '1.12× prefill', col3: '−28.7% RAM' },
+  { name: 'Qwen4 35B A3B (20gb vs Q4_K)', col1: '58.2 B=1', col2: '67.4 B=64', col3: '−47.9% RAM' },
+  { name: 'Muse Glimmer 30B (20gb vs Q6_K_XL)', col1: '2.8839 PPL', col2: '10.85 tok/s', col3: '−26.8% RAM' },
 ];
 ---
 
@@ -147,38 +179,42 @@ const dubuRows = [
         <div class="dk-bench-grid">
           <article class="dk-card">
             <div class="dk-card-head">
-              <h3 class="dk-card-title">Theoretical peak &amp; hardware ratios</h3>
-              <span class="dk-card-sub">Measured bandwidth utilization, decode, and prefill speedups</span>
+              <h3 class="dk-card-title">Platform comparisons vs other stacks</h3>
+              <span class="dk-card-sub">Fastest dubu-stack path vs llama.cpp, vLLM, and SGLang</span>
             </div>
             <div class="dk-meter-list">
-              {peakMeters.map((n, ni) => (
-                <div class="dk-npu-row dk-meter-row">
+              {sameGgufBars.map((row, ri) => (
+                <div class="dk-meter-row">
                   <div class="dk-meter-meta">
-                    <strong class="dk-npu-host">{n.host}</strong>
-                    <div class="dk-npu-vals">
-                      <code>{n.val}</code>
-                    </div>
+                    <span>{row.label}</span>
+                    <em>{row.delta}</em>
                   </div>
-                  <span class="dk-bar-track">
-                    <i
-                      class="dk-bar-fill is-accent"
-                      style={`--bar-scale: ${(n.pct / 100).toFixed(4)}; --bar-i: ${ni}`}
-                    ></i>
-                  </span>
+                  {row.items.map((it, ii) => (
+                    <div class="dk-bar-line">
+                      <span class="dk-bar-name">{it.name}</span>
+                      <span class="dk-bar-track">
+                        <i
+                          class={it.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
+                          style={`--bar-scale: ${(it.pct / 100).toFixed(4)}; --bar-i: ${ri * 2 + ii}`}
+                        ></i>
+                      </span>
+                      <code class={it.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{it.val}</code>
+                    </div>
+                  ))}
                 </div>
               ))}
             </div>
             <div class="dk-ratio-list" role="list">
               <div class="dk-ratio-head" aria-hidden="true">
-                <span>Hardware</span>
-                <span>Decode</span>
-                <span>Prefill</span>
+                <span>Platform</span>
+                <span>vs Stack</span>
+                <span>dubu-stack</span>
               </div>
-              {hwRatioRows.map((row) => (
+              {platformStackRows.map((row) => (
                 <div class="dk-ratio-row" role="listitem">
                   <span class="dk-ratio-host">{row.host}</span>
-                  <code>{row.decode}</code>
-                  <code>{row.prefill}</code>
+                  <span class="dk-ratio-peer">{row.peer}</span>
+                  <code>{row.result}</code>
                 </div>
               ))}
             </div>
@@ -186,10 +222,32 @@ const dubuRows = [
 
           <article class="dk-card">
             <div class="dk-card-head">
-              <h3 class="dk-card-title">.dubu, Cluster &amp; Media</h3>
-              <span class="dk-card-sub">Decode, prefill, and memory gains vs baseline</span>
+              <h3 class="dk-card-title">.dubu &amp; Media vs other stacks</h3>
+              <span class="dk-card-sub">Native .dubu and CubeCL/HIPRTC vs GGUF &amp; PyTorch</span>
             </div>
-            <ul class="dk-compact-list">
+            <div class="dk-meter-list">
+              {mediaStackBars.map((row, ri) => (
+                <div class="dk-meter-row">
+                  <div class="dk-meter-meta">
+                    <span>{row.label}</span>
+                    <em>{row.delta}</em>
+                  </div>
+                  {row.items.map((it, ii) => (
+                    <div class="dk-bar-line">
+                      <span class="dk-bar-name">{it.name}</span>
+                      <span class="dk-bar-track">
+                        <i
+                          class={it.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
+                          style={`--bar-scale: ${(it.pct / 100).toFixed(4)}; --bar-i: ${4 + ri * 2 + ii}`}
+                        ></i>
+                      </span>
+                      <code class={it.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{it.val}</code>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+            <ul class="dk-compact-list dk-compact-list--divided">
               {dubuRows.map((r) => (
                 <li>
                   <span class="dk-compact-name">{r.name}</span>
