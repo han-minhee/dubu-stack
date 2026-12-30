@@ -97,23 +97,23 @@ const hardwareRows = [
         <ol class="dk-points">
           <li>
             <span class="dk-point-idx" aria-hidden="true">01</span>
-            <span><strong>Up to 3.07× TTFT · 1.92× tok/s vs llama.cpp</strong> — Gemma 4 31B (3.07× TTFT, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (1,102 pp, 67.4 B=64).</span>
+            <span><strong>Up to 3.07× faster TTFT than llama.cpp.</strong> Gemma 4 31B (1.92× C=4, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
           </li>
           <li>
             <span class="dk-point-idx" aria-hidden="true">02</span>
-            <span><strong>One stack for N-tier hardware</strong> — GPU, 4/4 live NPUs, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD cold tiers.</span>
+            <span><strong>One engine across N-tier hardware.</strong> GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
           </li>
           <li>
             <span class="dk-point-idx" aria-hidden="true">03</span>
-            <span><strong>vLLM / SGLang-level serving</strong> — B=64 continuous batching &amp; radix cache (+62% C=1, +33% C=4, 3.0× less VRAM, 7.5× faster start).</span>
+            <span><strong>B=64 serving built in.</strong> Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
           </li>
           <li>
             <span class="dk-point-idx" aria-hidden="true">04</span>
-            <span><strong>Pure Rust &amp; CubeCL kernels</strong> — single binary across HIP, Metal, CUDA, WGPU/Vulkan, and CPU. No Python or C++.</span>
+            <span><strong>Pure Rust, CubeCL kernels.</strong> One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
           </li>
           <li>
             <span class="dk-point-idx" aria-hidden="true">05</span>
-            <span><strong>USB4-RDMA &amp; Ethernet clustering</strong> — auto TP/PP over <code>usb4-rdma</code> (1.61 GB/s, 10.60 tok/s +23.8%), <code>usb4-ip</code>, and TCP.</span>
+            <span><strong>USB4-RDMA and Ethernet clusters.</strong> Auto TP/PP over <code>usb4-rdma</code> (1.61 GB/s, +23.8% TP2), <code>usb4-ip</code>, or TCP.</span>
           </li>
         </ol>
 
