@@ -61,9 +61,9 @@ const models = [
         <a class="dk-inline-link" href={withBase('/docs/quantization/')}>Quantization docs</a>
       </div>
 
-      <div class="dk-quant-proof" role="list" data-reveal style="--reveal-i: 1">
-        {models.map((m) => (
-          <div class="dk-q-row" role="listitem">
+      <div class="dk-quant-proof" role="list">
+        {models.map((m, mi) => (
+          <div class={mi === 0 ? 'dk-q-row is-in-focus' : 'dk-q-row'} role="listitem" data-focus-row>
             <div class="dk-q-row-head">
               <strong class="dk-q-model">{m.name}</strong>
               <span class="dk-q-peer">{m.peer}</span>

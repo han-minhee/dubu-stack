@@ -15,6 +15,12 @@ interface Props {
 
 const { title, description, canonicalPath } = Astro.props;
 
+const catLabels: Record<string, string> = {
+  text: 'Text & MoE',
+  media: 'Image & Video',
+  audio: 'Audio & Embeddings',
+};
+
 const modelTabs = [
   { id: 'all', label: 'All' },
   { id: 'text', label: 'Text & MoE' },
@@ -194,26 +200,32 @@ const hardwareRows = [
           Text LLMs, image and video diffusion, speech, and embeddings in one engine.
         </p>
 
-        <div class="dk-hero-logo-wrap" aria-hidden="true">
-          <div class="dk-logo-stage">
-            <svg class="dk-logo-layer dk-logo-layer--bottom" viewBox="0 0 128 128" focusable="false">
+        <div class="dk-hero-logo-wrap">
+          <button
+            type="button"
+            class="dk-logo-stage"
+            data-logo-toggle
+            aria-pressed="false"
+            aria-label="Toggle exploded stack view"
+          >
+            <svg class="dk-logo-layer dk-logo-layer--bottom" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
               <path class="dk-lg-bot-top" d="M20 79 L64 56 L108 79 L64 102 Z" />
               <path class="dk-lg-bot-left" d="M20 79 L64 102 L64 117 L20 94 Z" />
               <path class="dk-lg-bot-right" d="M64 102 L108 79 L108 94 L64 117 Z" />
             </svg>
-            <svg class="dk-logo-layer dk-logo-layer--mid" viewBox="0 0 128 128" focusable="false">
+            <svg class="dk-logo-layer dk-logo-layer--mid" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
               <path class="dk-lg-mid-top" d="M20 57 L64 34 L108 57 L64 80 Z" />
               <path class="dk-lg-mid-left" d="M20 57 L64 80 L64 95 L20 72 Z" />
               <path class="dk-lg-mid-right" d="M64 80 L108 57 L108 72 L64 95 Z" />
             </svg>
-            <svg class="dk-logo-layer dk-logo-layer--top" viewBox="0 0 128 128" focusable="false">
+            <svg class="dk-logo-layer dk-logo-layer--top" viewBox="0 0 128 128" aria-hidden="true" focusable="false">
               <path class="dk-lg-top-top" d="M20 35 L64 12 L108 35 L64 58 Z" />
               <path class="dk-lg-top-left" d="M20 35 L64 58 L64 73 L20 50 Z" />
               <path class="dk-lg-top-right" d="M64 58 L108 35 L108 50 L64 73 Z" />
               <path class="dk-lg-top-rim" d="M21 35 L64 13 L107 35" />
             </svg>
-          </div>
-          <span class="dk-hero-logo-shadow"></span>
+          </button>
+          <span class="dk-hero-logo-shadow" aria-hidden="true"></span>
         </div>
 
         <div class="dk-hero-install">
@@ -227,23 +239,23 @@ const hardwareRows = [
       </div>
 
       <ul class="dk-points">
-        <li>
+        <li data-reveal="split" style="--reveal-i: 0">
           <strong class="dk-point-main">Up to 1.92× faster decode than llama.cpp</strong>
           <span class="dk-point-sub">Gemma 4 31B (1.92× C=4 decode, 3.07× TTFT, 19× less RSS), NemoChonk 95B (1.67× decode), Qwen4 35B (67.4 tok/s at B=64).</span>
         </li>
-        <li>
+        <li data-reveal="split" style="--reveal-i: 1">
           <strong class="dk-point-main">One engine across N-tier hardware</strong>
           <span class="dk-point-sub">GPU, on-die NPU, CPU MoE, NVMe SSD (<code>io_uring</code>), and HDD.</span>
         </li>
-        <li>
+        <li data-reveal="split" style="--reveal-i: 2">
           <strong class="dk-point-main">B=64 serving built in</strong>
           <span class="dk-point-sub">Continuous batching and radix cache: +62% C=1, +33% C=4, and 3.0× less VRAM than vLLM &amp; SGLang.</span>
         </li>
-        <li>
+        <li data-reveal="split" style="--reveal-i: 3">
           <strong class="dk-point-main">Pure Rust, CubeCL kernels</strong>
           <span class="dk-point-sub">One binary for HIP, Metal, CUDA, WGPU/Vulkan, and CPU.</span>
         </li>
-        <li>
+        <li data-reveal="split" style="--reveal-i: 4">
           <strong class="dk-point-main">USB4-RDMA and Ethernet clusters</strong>
           <span class="dk-point-sub">Auto TP/PP over <code>usb4-rdma</code> (1.24× TP2 decode, −72.2% launches), <code>usb4-ip</code>, or TCP.</span>
         </li>
@@ -282,16 +294,25 @@ const hardwareRows = [
             ))}
             <span class="dk-tab-indicator" aria-hidden="true"></span>
           </div>
-          <span class="dk-cloud-count" aria-live="polite" data-model-count>{supportedModels.length} models</span>
+          <div class="dk-cloud-meta">
+            <span class="dk-cloud-selected" aria-live="polite" data-model-selected hidden></span>
+            <span class="dk-cloud-count" aria-live="polite" data-model-count>{supportedModels.length} models</span>
+          </div>
         </div>
 
-        <ul class="dk-cloud-grid" aria-label="Supported models">
-          {supportedModels.map((m) => (
-            <li
-              class={m.featured ? 'dk-cloud-chip is-featured' : 'dk-cloud-chip'}
-              data-model-cat={m.cat}
-            >
-              {m.name}
+        <ul class="dk-cloud-grid" aria-label="Supported models" data-reveal="wave">
+          {supportedModels.map((m, idx) => (
+            <li data-model-cat={m.cat}>
+              <button
+                type="button"
+                class={m.featured ? 'dk-cloud-chip is-featured' : 'dk-cloud-chip'}
+                data-model-chip={m.name}
+                data-model-cat-label={catLabels[m.cat]}
+                aria-pressed="false"
+                style={`--chip-i: ${idx}`}
+              >
+                {m.name}
+              </button>
             </li>
           ))}
         </ul>
@@ -327,7 +348,7 @@ const hardwareRows = [
         </div>
       </div>
 
-      <div class="dk-ledger" role="list" data-hw-ledger data-reveal>
+      <div class="dk-ledger" role="list" data-hw-ledger data-reveal="cascade">
         <div class="dk-ledger-head" aria-hidden="true">
           <span>Platform</span>
           <span>OS</span>
@@ -339,6 +360,7 @@ const hardwareRows = [
             class={idx === 0 ? 'dk-ledger-row is-selected' : 'dk-ledger-row'}
             role="listitem"
             data-hw-row
+            style={`--row-i: ${idx}`}
           >
             <span class="dk-ledger-name">{hw.name}</span>
             <span class="dk-ledger-os">{hw.os}</span>
@@ -450,14 +472,74 @@ const hardwareRows = [
         });
       }
 
-      // Interactive supported-models cloud filter
+      // Interactive exploded-view logo toggle
+      var logoBtn = document.querySelector('[data-logo-toggle]');
+      if (logoBtn) {
+        logoBtn.addEventListener('click', function () {
+          var on = logoBtn.classList.toggle('is-exploded');
+          logoBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+      }
+
+      // Single passive rAF scroll handler for logo parallax + spine fallback
+      var heroEl = document.getElementById('install');
+      var hasScrollTimeline = window.CSS && CSS.supports && CSS.supports('animation-timeline: scroll()');
+      if (!reduceMotion && (logoBtn || !hasScrollTimeline)) {
+        var ticking = false;
+        function updateScroll() {
+          ticking = false;
+          if (logoBtn && heroEl) {
+            var h = heroEl.offsetHeight || 600;
+            var hp = Math.max(0, Math.min(1, window.scrollY / (h * 0.72)));
+            logoBtn.style.setProperty('--hero-p', hp.toFixed(4));
+          }
+          if (!hasScrollTimeline) {
+            var max = document.documentElement.scrollHeight - window.innerHeight;
+            var sp = max > 0 ? Math.max(0, Math.min(1, window.scrollY / max)) : 0;
+            document.documentElement.style.setProperty('--doc-scroll', sp.toFixed(4));
+          }
+        }
+        window.addEventListener('scroll', function () {
+          if (!ticking) {
+            ticking = true;
+            requestAnimationFrame(updateScroll);
+          }
+        }, { passive: true });
+        updateScroll();
+      }
+
+      // Center-band focus observer for Quantization proof rows
+      var focusRows = Array.from(document.querySelectorAll('[data-focus-row]'));
+      if (focusRows.length) {
+        if (reduceMotion || !('IntersectionObserver' in window)) {
+          focusRows.forEach(function (r) { r.classList.add('is-in-focus'); });
+        } else {
+          var focusIo = new IntersectionObserver(
+            function (entries) {
+              entries.forEach(function (entry) {
+                if (entry.isIntersecting) {
+                  focusRows.forEach(function (r) {
+                    r.classList.toggle('is-in-focus', r === entry.target);
+                  });
+                }
+              });
+            },
+            { rootMargin: '-32% 0px -32% 0px', threshold: 0.1 }
+          );
+          focusRows.forEach(function (r) { focusIo.observe(r); });
+        }
+      }
+
+      // Interactive supported-models cloud filter + chip spotlight
       var cloud = document.querySelector('[data-model-cloud]');
       if (cloud) {
         var mRail = cloud.querySelector('[data-model-rail]');
         var mInd = mRail ? mRail.querySelector('.dk-tab-indicator') : null;
         var mTabs = Array.from(cloud.querySelectorAll('[data-model-tab]'));
-        var mChips = Array.from(cloud.querySelectorAll('[data-model-cat]'));
+        var mItems = Array.from(cloud.querySelectorAll('[data-model-cat]'));
+        var mChips = Array.from(cloud.querySelectorAll('[data-model-chip]'));
         var mCount = cloud.querySelector('[data-model-count]');
+        var mSelected = cloud.querySelector('[data-model-selected]');
         var activeCat = 'all';
 
         function moveModelIndicator(tab) {
@@ -466,8 +548,20 @@ const hardwareRows = [
           mInd.style.setProperty('--ind-w', String(tab.offsetWidth));
         }
 
+        function clearSpotlight() {
+          mChips.forEach(function (c) {
+            c.classList.remove('is-spotlight');
+            c.setAttribute('aria-pressed', 'false');
+          });
+          if (mSelected) {
+            mSelected.hidden = true;
+            mSelected.textContent = '';
+          }
+        }
+
         function setCat(cat) {
           activeCat = cat;
+          clearSpotlight();
           var activeTab = null;
           mTabs.forEach(function (t) {
             var on = t.getAttribute('data-model-tab') === cat;
@@ -475,21 +569,37 @@ const hardwareRows = [
             if (on) activeTab = t;
           });
           var visible = 0;
-          mChips.forEach(function (chip) {
-            var show = cat === 'all' || chip.getAttribute('data-model-cat') === cat;
-            chip.hidden = !show;
+          mItems.forEach(function (item) {
+            var show = cat === 'all' || item.getAttribute('data-model-cat') === cat;
+            item.hidden = !show;
             if (show) {
               visible += 1;
-              if (!reduceMotion) {
-                chip.classList.remove('is-settled');
-                void chip.offsetWidth;
-                chip.classList.add('is-settled');
+              var btn = item.querySelector('[data-model-chip]');
+              if (btn && !reduceMotion) {
+                btn.classList.remove('is-settled');
+                void btn.offsetWidth;
+                btn.classList.add('is-settled');
               }
             }
           });
           if (mCount) mCount.textContent = visible + (visible === 1 ? ' model' : ' models');
           moveModelIndicator(activeTab);
         }
+
+        mChips.forEach(function (chip) {
+          chip.addEventListener('click', function () {
+            var wasActive = chip.getAttribute('aria-pressed') === 'true';
+            clearSpotlight();
+            if (!wasActive) {
+              chip.classList.add('is-spotlight');
+              chip.setAttribute('aria-pressed', 'true');
+              if (mSelected) {
+                mSelected.textContent = chip.getAttribute('data-model-cat-label') || '';
+                mSelected.hidden = false;
+              }
+            }
+          });
+        });
 
         mTabs.forEach(function (tab, idx) {
           tab.addEventListener('click', function () {
