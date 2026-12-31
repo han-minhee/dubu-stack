@@ -147,13 +147,18 @@ pub(in super::super) fn load_shard_1d_or_matrix_opt(
     let entry = shard.tensor(name)?;
     if entry.shape.len() == 1 {
         let v = read_shard_f32_vec(shard, name)?;
-        let cols = v.len().max(h);
+        if v.len() != h {
+            return Err(ModelError::Unsupported(format!(
+                "1D tensor {name} length {} does not match hidden size {h}",
+                v.len()
+            )));
+        }
         *bytes += (v.len() * 4) as u64;
         let words: Vec<u32> = v.iter().map(|f| f.to_bits()).collect();
         Ok(Some(WeightMatrix::F32 {
             buf: dev.create_u32(&words),
             rows: 1,
-            cols,
+            cols: h,
         }))
     } else {
         load_shard_opt_matrix_advise(dev, shard, name, bytes)

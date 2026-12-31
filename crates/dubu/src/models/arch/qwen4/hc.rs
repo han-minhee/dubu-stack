@@ -72,9 +72,14 @@ pub(super) fn can_slim_hc_prefill(
     hc_slim_enabled()
         && can_rq_prefill_hc(dev, mix, batch, hc, h)
         && h.is_multiple_of(32)
-        && scratch.q4_xn.len >= batch * hc
-        && scratch.q4_hc_gate.len >= batch * hc * h
-        && mix.norm.len >= hc * h
+        && batch
+            .checked_mul(hc)
+            .is_some_and(|v| scratch.q4_xn.len >= v)
+        && batch
+            .checked_mul(hc)
+            .and_then(|v| v.checked_mul(h))
+            .is_some_and(|v| scratch.q4_hc_gate.len >= v)
+        && hc.checked_mul(h).is_some_and(|v| mix.norm.len >= v)
 }
 
 #[inline]
@@ -147,7 +152,10 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
 
     if want_inject
         && can_rq_prefill_hc(dev, mix, batch, hc, h)
-        && scratch.q4_hc_gate.len >= batch * hc * h
+        && batch
+            .checked_mul(hc)
+            .and_then(|v| v.checked_mul(h))
+            .is_some_and(|need| scratch.q4_hc_gate.len >= need)
         && let Some(di) = &mix.down_inject
         && let WeightMatrix::UProg24 {
             plane_hi: up_hi,
@@ -994,7 +1002,10 @@ pub(super) fn gpu_q4_hc_mix_into_inner(
                     && (dev.supports_f16 || dev.supports_cmma_i8_i32)));
         if want_inject
             && can_rq_prefill_hc(dev, mix, batch, hc, h)
-            && scratch.q4_hc_gate.len >= batch * hc * h
+            && batch
+                .checked_mul(hc)
+                .and_then(|v| v.checked_mul(h))
+                .is_some_and(|need| scratch.q4_hc_gate.len >= need)
         {
             if can_slim_hc_prefill(dev, mix, batch, hc, h, scratch) {
                 hyperconn::grouped_rms_norm_f32_fwht_slim(

@@ -1019,7 +1019,11 @@ pub(crate) fn gpu_forward_gemma4_core(
             let wo_did_fp16 = !wo_prequantized
                 && !verify_exact
                 && cur_batch >= 128
-                && npu_prefill.is_none()
+                && !crate::models::npu_bridge::will_dispatch_weight_npu(
+                    npu_prefill,
+                    &layer.wo,
+                    cur_batch,
+                )
                 && layer.wo.expects_fwht_input()
                 && {
                     let attn_out_buf = scratch.attn_out.clone();
@@ -1284,17 +1288,11 @@ pub(crate) fn gpu_forward_gemma4_core(
                         // Gate + Up + GeGLU + Down already executed in one NPU round-trip into `scratch.x`.
                     } else {
                         if let Some(n) = npu_prefill
-                            && (n.should_parallel_split_gemm(
-                                crate::core::DType::F16,
+                            && crate::models::npu_bridge::will_dispatch_pair_npu(
+                                Some(n),
+                                du,
                                 cur_batch,
-                                dg.rows(),
-                                dg.cols(),
-                            ) || n.should_offload_prefill_gemm(
-                                crate::core::DType::F16,
-                                cur_batch,
-                                dg.rows(),
-                                dg.cols(),
-                            ))
+                            )
                         {
                             n.record_shared_expert_op();
                             crate::models::npu_bridge::linear_pair_gpu_npu(
@@ -1509,7 +1507,11 @@ pub(crate) fn gpu_forward_gemma4_core(
                         let moe_dd_done_fused = if !capture_io
                             && !down_has_lora
                             && cur_batch >= 128
-                            && npu_prefill.is_none()
+                            && !crate::models::npu_bridge::will_dispatch_weight_npu(
+                                npu_prefill,
+                                dd,
+                                cur_batch,
+                            )
                             && !verify_exact
                             && inter.is_multiple_of(64)
                             && scratch.partial_scratch.len >= cur_batch * (inter / 2)
@@ -1717,19 +1719,11 @@ pub(crate) fn gpu_forward_gemma4_core(
                         )
                 }) {
                     dd_done_fused = true;
-                } else if npu_prefill.is_some_and(|n| {
-                    n.should_parallel_split_gemm(
-                        crate::core::DType::F16,
-                        cur_batch,
-                        dg.rows(),
-                        dg.cols(),
-                    ) || n.should_offload_prefill_gemm(
-                        crate::core::DType::F16,
-                        cur_batch,
-                        dg.rows(),
-                        dg.cols(),
-                    )
-                }) {
+                } else if crate::models::npu_bridge::will_dispatch_pair_npu(
+                    npu_prefill,
+                    du,
+                    cur_batch,
+                ) {
                     crate::models::npu_bridge::linear_pair_gpu_npu(
                         dev,
                         npu_prefill,
@@ -2467,7 +2461,11 @@ pub(crate) fn gpu_forward_gemma4_core(
                     if !capture_io
                         && !down_has_lora
                         && cur_batch >= 128
-                        && npu_prefill.is_none()
+                        && !crate::models::npu_bridge::will_dispatch_weight_npu(
+                            npu_prefill,
+                            dd,
+                            cur_batch,
+                        )
                         && !verify_exact
                         && inter.is_multiple_of(64)
                     {

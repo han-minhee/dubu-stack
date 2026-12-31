@@ -505,7 +505,7 @@ pub fn load_gemma4_weights_dist(
                 layers.push(Gemma4LayerWeights {
                     is_swa,
                     has_kv_write,
-                    tie_k_v,
+                    tie_k_v: has_kv_write && tie_k_v,
                     n_kv_heads,
                     head_dim,
                     attn_norm,

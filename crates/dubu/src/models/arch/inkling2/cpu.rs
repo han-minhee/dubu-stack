@@ -105,13 +105,34 @@ impl CpuInkling2Model {
                 attn_post_conv: read_f32_vector(gguf, &format!("blk.{l}.attn_post_conv.weight"))?,
                 ffn_post_conv: read_f32_vector(gguf, &format!("blk.{l}.ffn_post_conv.weight"))?,
                 attn_norm: if is_swa {
-                    opt_v(&format!("blk.{l}.attn_norm.weight"))?
+                    Some(read_f32_vector(gguf, &format!("blk.{l}.attn_norm.weight"))?)
                 } else {
                     None
                 },
-                attn_q_inp_norm: opt_v(&format!("blk.{l}.attn_q_inp_norm.weight"))?,
-                attn_k_inp_norm: opt_v(&format!("blk.{l}.attn_k_inp_norm.weight"))?,
-                attn_v_inp_norm: opt_v(&format!("blk.{l}.attn_v_inp_norm.weight"))?,
+                attn_q_inp_norm: if !is_swa {
+                    Some(read_f32_vector(
+                        gguf,
+                        &format!("blk.{l}.attn_q_inp_norm.weight"),
+                    )?)
+                } else {
+                    None
+                },
+                attn_k_inp_norm: if !is_swa {
+                    Some(read_f32_vector(
+                        gguf,
+                        &format!("blk.{l}.attn_k_inp_norm.weight"),
+                    )?)
+                } else {
+                    None
+                },
+                attn_v_inp_norm: if !is_swa {
+                    Some(read_f32_vector(
+                        gguf,
+                        &format!("blk.{l}.attn_v_inp_norm.weight"),
+                    )?)
+                } else {
+                    None
+                },
                 attn_k_conv_proj: cpu_load_opt_matrix(
                     gguf,
                     &format!("blk.{l}.attn_k_conv_proj.weight"),
@@ -300,12 +321,24 @@ impl CpuInkling2Model {
         let mut norm_in = vec![vec![0.0f32; batch * h]; 3];
         for j in 0..3 {
             let nw = if layer.is_swa {
-                layer.attn_norm.as_ref().unwrap()
+                layer
+                    .attn_norm
+                    .as_ref()
+                    .expect("swa layer requires attn_norm")
             } else {
                 match j {
-                    0 => layer.attn_q_inp_norm.as_ref().unwrap(),
-                    1 => layer.attn_k_inp_norm.as_ref().unwrap(),
-                    _ => layer.attn_v_inp_norm.as_ref().unwrap(),
+                    0 => layer
+                        .attn_q_inp_norm
+                        .as_ref()
+                        .expect("non-swa layer requires attn_q_inp_norm"),
+                    1 => layer
+                        .attn_k_inp_norm
+                        .as_ref()
+                        .expect("non-swa layer requires attn_k_inp_norm"),
+                    _ => layer
+                        .attn_v_inp_norm
+                        .as_ref()
+                        .expect("non-swa layer requires attn_v_inp_norm"),
                 }
             };
             for t in 0..batch {
