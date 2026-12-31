@@ -1,5 +1,36 @@
 use super::*;
 
+fn build_encode_trie(
+    special_tokens: &[(String, u32)],
+    token_to_id: &HashMap<String, u32>,
+) -> codec::SpecialTokenTrie {
+    let mut entries: Vec<(String, u32)> = special_tokens.to_vec();
+    let mut seen: std::collections::HashSet<&str> =
+        special_tokens.iter().map(|(s, _)| s.as_str()).collect();
+    for (tok, &id) in token_to_id {
+        if is_encode_atomic_token(tok) && seen.insert(tok.as_str()) {
+            entries.push((tok.clone(), id));
+        }
+    }
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    codec::SpecialTokenTrie::from_special_tokens(&entries)
+}
+
+fn parse_hf_chat_template(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        Some(s.to_owned())
+    } else if let Some(arr) = val.as_array() {
+        let joined: String = arr
+            .iter()
+            .filter_map(|e| e.get("template").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!joined.is_empty()).then_some(joined)
+    } else {
+        None
+    }
+}
+
 impl Tokenizer {
     pub fn from_gguf(meta: &GgufMetadata) -> Result<Self> {
         let tokens = meta
@@ -21,6 +52,11 @@ impl Tokenizer {
         let scores = meta
             .get_f32_array("tokenizer.ggml.scores")
             .unwrap_or_else(|| vec![0.0; tokens.len()]);
+        let chat_template = meta
+            .get_str("tokenizer.chat_template")
+            .map(ToOwned::to_owned);
+        let families =
+            ControlFamilies::detect(tokens.iter().map(String::as_str), chat_template.as_deref());
 
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut special_tokens = Vec::new();
@@ -32,10 +68,7 @@ impl Tokenizer {
             if ttype == 3
                 || ttype == 4
                 || (tok.starts_with("<|") && tok.ends_with("|>"))
-                || is_mistral_control_token(tok)
-                || is_deepseek_v41_control_token(tok)
-                || is_hy4_control_token(tok)
-                || is_ling3_control_token(tok)
+                || families.is_control(tok)
             {
                 special_tokens.push((tok.clone(), id));
             }
@@ -82,12 +115,9 @@ impl Tokenizer {
         let add_bos_token = meta
             .get_bool("tokenizer.ggml.add_bos_token")
             .unwrap_or(false);
-        let chat_template = meta
-            .get_str("tokenizer.chat_template")
-            .map(ToOwned::to_owned);
 
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
-        let special_trie = codec::SpecialTokenTrie::from_special_tokens(&special_tokens);
+        let special_trie = build_encode_trie(&special_tokens, &token_to_id);
 
         Ok(Self {
             kind,
@@ -150,11 +180,13 @@ impl Tokenizer {
                 merges.insert((a.to_owned(), b.to_owned()), rank);
             }
         }
+        let families = ControlFamilies::detect(
+            snap.tokens.iter().map(String::as_str),
+            snap.chat_template.as_deref(),
+        );
         let mut special_tokens = snap.special_tokens;
         for (idx, tok) in snap.tokens.iter().enumerate() {
-            if (is_deepseek_v41_control_token(tok)
-                || is_hy4_control_token(tok)
-                || is_ling3_control_token(tok))
+            if families.is_control(tok)
                 && !special_tokens
                     .iter()
                     .any(|(t, id)| *id == idx as u32 || t == tok)
@@ -166,7 +198,7 @@ impl Tokenizer {
         }
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
-        let special_trie = codec::SpecialTokenTrie::from_special_tokens(&special_tokens);
+        let special_trie = build_encode_trie(&special_tokens, &token_to_id);
         Self {
             kind: snap.kind,
             tokens: snap.tokens,
@@ -237,7 +269,12 @@ impl Tokenizer {
                 tokens[id as usize] = tok.clone();
             }
         }
-        let mut special_tokens = Vec::new();
+        let template_for_families = std::fs::read(dir.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|c| c.get("chat_template").and_then(parse_hf_chat_template))
+            .or_else(|| std::fs::read_to_string(dir.join("chat_template.jinja")).ok());
+        let mut added_entries = Vec::new();
         if let Some(added) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for item in added {
                 if let (Some(content), Some(id)) = (
@@ -249,14 +286,18 @@ impl Tokenizer {
                         .get("special")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    if is_spec
-                        || is_deepseek_v41_control_token(content)
-                        || is_hy4_control_token(content)
-                        || is_ling3_control_token(content)
-                    {
-                        special_tokens.push((content.to_owned(), id as u32));
-                    }
+                    added_entries.push((content.to_owned(), id as u32, is_spec));
                 }
+            }
+        }
+        let families = ControlFamilies::detect(
+            tokens.iter().map(String::as_str),
+            template_for_families.as_deref(),
+        );
+        let mut special_tokens = Vec::new();
+        for (content, id, is_spec) in added_entries {
+            if is_spec || families.is_control(&content) {
+                special_tokens.push((content, id));
             }
         }
         let mut token_to_id = HashMap::with_capacity(tokens.len());
@@ -305,10 +346,7 @@ impl Tokenizer {
                 .get("add_bos_token")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            chat_template = cfg
-                .get("chat_template")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned);
+            chat_template = cfg.get("chat_template").and_then(parse_hf_chat_template);
         }
         if chat_template.is_none() {
             let jinja_path = dir.join("chat_template.jinja");
@@ -342,7 +380,7 @@ impl Tokenizer {
         special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         let scores = vec![0.0; tokens.len()];
         let (byte_encoder, byte_decoder) = build_gpt2_byte_maps();
-        let special_trie = codec::SpecialTokenTrie::from_special_tokens(&special_tokens);
+        let special_trie = build_encode_trie(&special_tokens, &token_to_id);
 
         Ok(Self {
             kind,

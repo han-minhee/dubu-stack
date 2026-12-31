@@ -95,6 +95,97 @@ pub(super) fn is_hy4_control_token(tok: &str) -> bool {
     )
 }
 
+pub(super) fn is_gemma4_control_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<|turn>" | "<turn|>" | "<|channel>" | "<channel|>" | "<|think|>"
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ControlFamilies {
+    mistral: bool,
+    deepseek_v41: bool,
+    ling3: bool,
+    hy4: bool,
+    gemma4: bool,
+}
+
+impl ControlFamilies {
+    pub(super) fn detect<'a>(
+        tokens: impl IntoIterator<Item = &'a str>,
+        chat_template: Option<&str>,
+    ) -> Self {
+        let set: std::collections::HashSet<&'a str> = tokens.into_iter().collect();
+        let has = |needle: &str| set.contains(needle);
+        let template = chat_template.unwrap_or("");
+        let gemma4 = has("<|turn>") || template.contains("<|turn>");
+        let mistral = !gemma4
+            && ((has("<s>") && has("[INST]"))
+                || has("[MODEL_SETTINGS]")
+                || template.contains("[INST]")
+                || template.contains("[MODEL_SETTINGS]"));
+        let hy4 = !gemma4
+            && !mistral
+            && (has("<｜hy_start:opensource｜>") || template.contains("<｜hy_start"));
+        let ling3 = !gemma4
+            && !mistral
+            && !hy4
+            && (has("<|role_end|>")
+                || template.contains("Bailing V3")
+                || template.contains("<|role_end|>")
+                || (has("<tool_call>") && has("<arg_key>")));
+        let deepseek_v41 = !gemma4
+            && !mistral
+            && !hy4
+            && !ling3
+            && has("<｜begin▁of▁sentence｜>")
+            && has("<｜end▁of▁sentence｜>");
+        Self {
+            mistral,
+            deepseek_v41,
+            ling3,
+            hy4,
+            gemma4,
+        }
+    }
+
+    pub(super) fn is_control(&self, tok: &str) -> bool {
+        (self.mistral && is_mistral_control_token(tok))
+            || (self.deepseek_v41 && is_deepseek_v41_control_token(tok))
+            || (self.ling3 && is_ling3_control_token(tok))
+            || (self.hy4 && is_hy4_control_token(tok))
+            || (self.gemma4 && is_gemma4_control_token(tok))
+    }
+}
+
+pub(super) fn is_encode_atomic_token(tok: &str) -> bool {
+    is_reasoning_delimiter_token(tok)
+        || matches!(
+            tok,
+            "<tool_call>" | "</tool_call>" | "<tool_response>" | "</tool_response>"
+        )
+}
+
+pub(super) fn is_reasoning_delimiter_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<think>"
+            | "</think>"
+            | "<think:opensource>"
+            | "</think:opensource>"
+            | "[THINK]"
+            | "[/THINK]"
+            | "<ernie:think>"
+            | "</ernie:think>"
+            | "<mm:think>"
+            | "</mm:think>"
+            | "<|think|>"
+            | "<|channel>"
+            | "<channel|>"
+    )
+}
+
 pub(super) fn split_pre_tokens(text: &str) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut i = 0usize;

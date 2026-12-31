@@ -1464,3 +1464,234 @@ fn ling3_control_tokens_registered_from_hf_and_serializable() {
         vec![4, 5, 6, 7]
     );
 }
+
+#[test]
+fn control_families_keep_qwen3_reasoning_and_tool_tokens_out_of_special() {
+    let qwen_tokens = vec![
+        "<|im_start|>".to_owned(),
+        "<|im_end|>".to_owned(),
+        "<think>".to_owned(),
+        "</think>".to_owned(),
+        "<tool_call>".to_owned(),
+        "</tool_call>".to_owned(),
+        "hi".to_owned(),
+    ];
+    let qwen_template = "{#- Qwen3 chat template with enable_thinking toggle -#}{% if enable_thinking %}...{% endif %}";
+
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(qwen_tokens.iter().cloned().map(GgufValue::String).collect()),
+    );
+    kv.insert(
+        "tokenizer.chat_template".into(),
+        GgufValue::String(qwen_template.into()),
+    );
+    let gguf_tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+    let is_qwen_control = |tok: &Tokenizer| {
+        tok.special_tokens.iter().any(|(t, _)| {
+            matches!(
+                t.as_str(),
+                "<think>" | "</think>" | "<tool_call>" | "</tool_call>"
+            )
+        })
+    };
+    assert!(!is_qwen_control(&gguf_tok));
+    assert!(
+        gguf_tok
+            .special_tokens
+            .iter()
+            .any(|(t, _)| t == "<|im_start|>")
+    );
+
+    let snap = SerializableTokenizer {
+        kind: TokenizerKind::ByteLevelBpe,
+        tokens: qwen_tokens.clone(),
+        merges: Vec::new(),
+        scores: Vec::new(),
+        special_tokens: vec![("<|im_start|>".to_owned(), 0)],
+        bos_token_id: None,
+        eos_token_id: 1,
+        eot_token_id: None,
+        add_bos_token: false,
+        chat_template: Some(qwen_template.to_owned()),
+    };
+    let snap_tok = Tokenizer::from_serializable(snap);
+    assert!(!is_qwen_control(&snap_tok));
+
+    let dir = std::env::temp_dir().join(format!(
+        "dubu-tok-qwen3-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": { "<|im_start|>": 0, "<|im_end|>": 1, "hi": 2 },
+            "merges": []
+        },
+        "added_tokens": [
+            { "id": 0, "content": "<|im_start|>", "special": true },
+            { "id": 1, "content": "<|im_end|>", "special": true },
+            { "id": 3, "content": "<think>", "special": false },
+            { "id": 4, "content": "</think>", "special": false },
+            { "id": 5, "content": "<tool_call>", "special": false },
+            { "id": 6, "content": "</tool_call>", "special": false }
+        ]
+    });
+    let tok_cfg = serde_json::json!({
+        "chat_template": qwen_template
+    });
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&tok_cfg).unwrap(),
+    )
+    .unwrap();
+    let hf_tok = Tokenizer::from_hf_dir(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!is_qwen_control(&hf_tok));
+    assert!(
+        hf_tok
+            .special_tokens
+            .iter()
+            .any(|(t, _)| t == "<|im_start|>")
+    );
+}
+
+#[test]
+fn qwen3_chat_template_reasoning_tag_and_prefill() {
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(vec![
+            GgufValue::String("<|im_start|>".into()),
+            GgufValue::String("<|im_end|>".into()),
+            GgufValue::String("<think>".into()),
+            GgufValue::String("</think>".into()),
+        ]),
+    );
+    kv.insert(
+        "tokenizer.chat_template".into(),
+        GgufValue::String("{#- Qwen3 enable_thinking -#}".into()),
+    );
+    let tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+    assert_eq!(tok.reasoning_open_tag(), Some("<think>"));
+
+    let msgs = vec![
+        ChatMessage {
+            role: "user".into(),
+            content: "Hi".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "Hello!".into(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: "Bye".into(),
+        },
+    ];
+    assert_eq!(
+        tok.apply_chat_template(&msgs, true),
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    assert_eq!(
+        tok.apply_chat_template_with_reasoning(&msgs, true, true),
+        "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>"
+    );
+    // Ensure <think> and </think> remain atomically encoded as single token IDs
+    // even when excluded from special_tokens for Qwen3.
+    let think_id = tok.token_to_id["<think>"];
+    let end_think_id = tok.token_to_id["</think>"];
+    let no_think_ids = tok.encode(&tok.apply_chat_template(&msgs, true), false);
+    assert!(
+        no_think_ids.contains(&think_id),
+        "encoded Qwen3 prompt must emit atomic <think> id {think_id}: {no_think_ids:?}"
+    );
+    assert!(
+        no_think_ids.contains(&end_think_id),
+        "encoded Qwen3 prompt must emit atomic </think> id {end_think_id}: {no_think_ids:?}"
+    );
+    let think_ids = tok.encode(
+        &tok.apply_chat_template_with_reasoning(&msgs, true, true),
+        false,
+    );
+    assert_eq!(
+        think_ids.last().copied(),
+        Some(think_id),
+        "reasoning-on Qwen3 prompt must end with atomic <think> id {think_id}: {think_ids:?}"
+    );
+}
+
+#[test]
+fn decode_preserving_reasoning_matches_streaming_decoder() {
+    let mut kv = BTreeMap::new();
+    kv.insert(
+        "tokenizer.ggml.model".into(),
+        GgufValue::String("gpt2".into()),
+    );
+    kv.insert(
+        "tokenizer.ggml.tokens".into(),
+        GgufValue::Array(vec![
+            GgufValue::String("<｜begin▁of▁sentence｜>".into()),
+            GgufValue::String("<｜end▁of▁sentence｜>".into()),
+            GgufValue::String("<think>".into()),
+            GgufValue::String("</think>".into()),
+            GgufValue::String("H".into()),
+            GgufValue::String("i".into()),
+            GgufValue::String("Hi".into()),
+        ]),
+    );
+    kv.insert(
+        "tokenizer.ggml.merges".into(),
+        GgufValue::Array(vec![GgufValue::String("H i".into())]),
+    );
+    kv.insert("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(0));
+    let tok = Tokenizer::from_gguf(&GgufMetadata {
+        version: 3,
+        alignment: 32,
+        kv,
+    })
+    .unwrap();
+
+    let ids = [0u32, 2, 4, 3, 0, 1];
+    assert_eq!(tok.decode(&ids, true), "H");
+    assert_eq!(
+        tok.decode(&ids, false),
+        "<｜begin▁of▁sentence｜><think>H</think><｜begin▁of▁sentence｜><｜end▁of▁sentence｜>"
+    );
+    let preserved = tok.decode_preserving_reasoning(&ids);
+    assert_eq!(preserved, "<think>H</think>");
+
+    let mut stream = StreamingDecoder::new(&tok, true);
+    let streamed = stream.push_batch(&ids);
+    assert_eq!(streamed, preserved);
+    assert_eq!(stream.flush(), "");
+}

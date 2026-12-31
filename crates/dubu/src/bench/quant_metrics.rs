@@ -18,6 +18,8 @@ use crate::bench::schema::{SloConfig, finite_or_zero};
 use crate::bench::stats::{LatencySummary, PairedBootstrapCi, paired_bootstrap_ci, standard_error};
 use crate::bench::target::{GenRequest, NativeEngineTarget, Target};
 
+const NLL_CAP: f64 = 30.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantEvalConfig {
     pub chunks_per_domain: usize,
@@ -137,9 +139,17 @@ pub fn build_eval_chunks(
     corpora: &[EvalCorpus],
     cfg: &QuantEvalConfig,
 ) -> Vec<(EvalCorpus, usize, Vec<u32>, usize)> {
+    if cfg.chunks_per_domain == 0 {
+        return Vec::new();
+    }
     let max_ctx = nat.engine.max_context_len().max(16);
     let chunk_size = cfg.chunk_size.min(max_ctx).max(8);
     let stride = cfg.stride.clamp(1, chunk_size - 1);
+    let max_needed = stride
+        .checked_mul(cfg.chunks_per_domain.saturating_sub(1))
+        .and_then(|v| chunk_size.checked_add(v))
+        .unwrap_or(usize::MAX);
+    let target_len = chunk_size.min(max_needed);
     let mut chunks = Vec::new();
 
     for corpus in corpora {
@@ -148,15 +158,20 @@ pub fn build_eval_chunks(
         if ids.len() < 4 {
             continue;
         }
-        let max_needed = chunk_size + stride * cfg.chunks_per_domain.saturating_sub(1);
-        while ids.len() < chunk_size && ids.len() < max_needed {
-            let copy = ids.clone();
-            ids.extend(copy);
-        }
+        let bos_len = usize::from(
+            nat.engine.tokenizer.add_bos_token
+                && ids
+                    .first()
+                    .is_some_and(|&t| Some(t) == nat.engine.tokenizer.bos_token_id),
+        );
+        extend_body_to_len(&mut ids, bos_len, target_len);
         let mut start = 0usize;
         let mut c_idx = 0usize;
-        while c_idx < cfg.chunks_per_domain && start + 4 <= ids.len() {
-            let end = (start + chunk_size).min(ids.len());
+        while c_idx < cfg.chunks_per_domain && start.checked_add(4).is_some_and(|v| v <= ids.len())
+        {
+            let end = start
+                .checked_add(chunk_size)
+                .map_or(ids.len(), |v| v.min(ids.len()));
             let slice = ids[start..end].to_vec();
             let eval_start = if c_idx == 0 {
                 0
@@ -170,10 +185,27 @@ pub fn build_eval_chunks(
             if end == ids.len() {
                 break;
             }
-            start += stride;
+            let Some(next) = start.checked_add(stride) else {
+                break;
+            };
+            start = next;
         }
     }
     chunks
+}
+
+fn extend_body_to_len(ids: &mut Vec<u32>, body_start: usize, target_len: usize) {
+    if body_start >= ids.len() || ids.len() >= target_len {
+        return;
+    }
+    let body = ids[body_start..].to_vec();
+    while ids.len() < target_len {
+        let take = (target_len - ids.len()).min(body.len());
+        if take == 0 {
+            break;
+        }
+        ids.extend_from_slice(&body[..take]);
+    }
 }
 
 /// Generate a portable `.dubu-log` reference snapshot from a baseline native model.
@@ -260,12 +292,15 @@ pub async fn run_quant_suite(
             None
         };
         let degen = analyze_degeneracy(&resp.text, resp.hit_max_tokens);
-        let reasoning =
-            if gp.domain == "reasoning" || resp.text.to_ascii_lowercase().contains("<think>") {
-                Some(analyze_reasoning_length(&resp.text, token_ids.as_deref()))
-            } else {
-                None
-            };
+        let lower = resp.text.to_ascii_lowercase();
+        let reasoning = if gp.domain == "reasoning"
+            || lower.contains("<think>")
+            || lower.contains("</think>")
+        {
+            Some(analyze_reasoning_length(&resp.text, token_ids.as_deref()))
+        } else {
+            None
+        };
         greedy_trajectories.push(GreedyTrajectory {
             prompt_id: gp.id.clone(),
             domain: gp.domain.clone(),
@@ -327,6 +362,7 @@ fn evaluate_native_standalone(
             })?;
         if chunk_toks > 0 {
             acc.chunk_nlls.push(chunk_nll_sum / chunk_toks as f64);
+            acc.chunk_tokens.push(chunk_toks);
         }
     }
 
@@ -398,6 +434,7 @@ fn evaluate_native_against_snapshot(
 
         if chunk_toks > 0 {
             acc.chunk_nlls.push(chunk_nll_sum / chunk_toks as f64);
+            acc.chunk_tokens.push(chunk_toks);
             acc.chunk_klds.push(chunk_kld_sum / chunk_toks as f64);
         }
     }
@@ -417,6 +454,7 @@ struct DomainAccum {
     total_nll: f64,
     total_entropy: f64,
     chunk_nlls: Vec<f64>,
+    chunk_tokens: Vec<usize>,
     chunk_klds: Vec<f64>,
     klds: Vec<f64>,
     jsds: Vec<f64>,
@@ -439,6 +477,7 @@ impl DomainAccum {
             total_nll: 0.0,
             total_entropy: 0.0,
             chunk_nlls: Vec::new(),
+            chunk_tokens: Vec::new(),
             chunk_klds: Vec::new(),
             klds: Vec::new(),
             jsds: Vec::new(),
@@ -472,6 +511,34 @@ impl DomainAccum {
     }
 }
 
+fn token_weighted_nll_se(chunk_means: &[f64], chunk_tokens: &[usize]) -> f64 {
+    debug_assert_eq!(chunk_means.len(), chunk_tokens.len());
+    let mut weighted_sum = 0.0f64;
+    let mut total_tokens = 0usize;
+    let mut count = 0usize;
+    for (&mean, &n) in chunk_means.iter().zip(chunk_tokens.iter()) {
+        if mean.is_finite() && n > 0 {
+            weighted_sum += mean * n as f64;
+            total_tokens += n;
+            count += 1;
+        }
+    }
+    if count <= 1 || total_tokens == 0 {
+        return 0.0;
+    }
+    let mean = weighted_sum / total_tokens as f64;
+    let mut acc = 0.0f64;
+    for (&m, &n) in chunk_means.iter().zip(chunk_tokens.iter()) {
+        if m.is_finite() && n > 0 {
+            let w = n as f64 / total_tokens as f64;
+            let d = m - mean;
+            acc += w * w * d * d;
+        }
+    }
+    let var = (count as f64 / (count as f64 - 1.0)) * acc;
+    finite_or_zero(var.max(0.0).sqrt())
+}
+
 fn finalize_quant_result(
     ref_logits_path: Option<String>,
     ref_model_id: Option<String>,
@@ -483,6 +550,7 @@ fn finalize_quant_result(
     let mut total_nll = 0.0f64;
     let mut total_entropy = 0.0f64;
     let mut all_chunk_nlls = Vec::new();
+    let mut all_chunk_token_counts = Vec::new();
     let mut all_chunk_klds = Vec::new();
     let mut all_klds = Vec::new();
     let mut all_jsds = Vec::new();
@@ -498,8 +566,8 @@ fn finalize_quant_result(
     for (name, acc) in domain_accum {
         let n = acc.tokens_scored.max(1);
         let mean_nll = acc.total_nll / n as f64;
-        let ppl = mean_nll.min(30.0).exp();
-        let nll_se = standard_error(&acc.chunk_nlls);
+        let ppl = mean_nll.min(NLL_CAP).exp();
+        let nll_se = token_weighted_nll_se(&acc.chunk_nlls, &acc.chunk_tokens);
         let ppl_se = ppl * nll_se;
         let mean_entropy_nats = acc.total_entropy / n as f64;
 
@@ -536,6 +604,7 @@ fn finalize_quant_result(
         total_nll += acc.total_nll;
         total_entropy += acc.total_entropy;
         all_chunk_nlls.extend_from_slice(&acc.chunk_nlls);
+        all_chunk_token_counts.extend_from_slice(&acc.chunk_tokens);
 
         domains.insert(
             name,
@@ -561,11 +630,11 @@ fn finalize_quant_result(
         0.0
     };
     let overall_ppl = if total_tokens_scored > 0 {
-        overall_mean_nll.min(30.0).exp()
+        overall_mean_nll.min(NLL_CAP).exp()
     } else {
         0.0
     };
-    let overall_nll_se = standard_error(&all_chunk_nlls);
+    let overall_nll_se = token_weighted_nll_se(&all_chunk_nlls, &all_chunk_token_counts);
     let overall_ppl_se = overall_ppl * overall_nll_se;
     let overall_entropy_nats = if total_tokens_scored > 0 {
         total_entropy / total_tokens_scored as f64
@@ -651,9 +720,9 @@ fn single_step_nll_entropy(target: u32, logits: &[f32]) -> (f64, f64) {
     let tgt = target as usize;
     let tgt_logit = logits.get(tgt).copied().unwrap_or(f32::NEG_INFINITY) as f64;
     let nll = if tgt_logit.is_finite() {
-        (log_norm - tgt_logit).max(0.0)
+        (log_norm - tgt_logit).clamp(0.0, NLL_CAP)
     } else {
-        30.0
+        NLL_CAP
     };
     let mut ent = 0.0f64;
     for &v in logits {
@@ -678,7 +747,7 @@ pub fn compare_step_distributions(
     let cand_log_norm = (cand_max as f64) + (cand_lse as f64);
     let tgt_idx = target as usize;
     let cand_tgt_lp =
-        ((cand_logits.get(tgt_idx).copied().unwrap_or(-1e9) as f64) - cand_log_norm).max(-35.0);
+        ((cand_logits.get(tgt_idx).copied().unwrap_or(-1e9) as f64) - cand_log_norm).max(-NLL_CAP);
     let cand_nll = (-cand_tgt_lp).max(0.0);
 
     let mut cand_lps = Vec::with_capacity(cand_logits.len());
@@ -983,4 +1052,98 @@ fn format_plain_chat(msgs: &[ChatMessage]) -> String {
         .map(|m| format!("{}: {}", m.role, m.content))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extend_body_to_len_never_repeats_bos_mid_stream() {
+        let bos = 1u32;
+        let mut ids = vec![bos, 10, 11, 12];
+        extend_body_to_len(&mut ids, 1, 12);
+        assert_eq!(ids.len(), 12);
+        assert_eq!(ids[0], bos);
+        assert_eq!(ids.iter().filter(|&&t| t == bos).count(), 1);
+        assert_eq!(&ids[4..8], &[10, 11, 12, 10]);
+        assert_eq!(&ids[8..12], &[11, 12, 10, 11]);
+
+        let mut untouched = vec![bos, 20, 21, 22];
+        extend_body_to_len(&mut untouched, 1, 4);
+        assert_eq!(untouched, vec![bos, 20, 21, 22]);
+    }
+
+    #[test]
+    fn weighted_se_matches_standard_error_when_weights_equal() {
+        let equal = token_weighted_nll_se(&[1.0, 2.0, 3.0], &[10, 10, 10]);
+        let std = standard_error(&[1.0, 2.0, 3.0]);
+        assert!((equal - std).abs() < 1e-12, "equal={equal} std={std}");
+
+        let weighted = token_weighted_nll_se(&[1.0, 2.0, 5.0], &[10, 10, 1]);
+        assert!(
+            (weighted - 10.0 / 21.0).abs() < 1e-12,
+            "weighted={weighted}"
+        );
+        let unweighted = standard_error(&[1.0, 2.0, 5.0]);
+        assert!((weighted - unweighted).abs() > 0.1);
+
+        assert_eq!(token_weighted_nll_se(&[1.0], &[10]), 0.0);
+        assert_eq!(token_weighted_nll_se(&[], &[]), 0.0);
+        assert_eq!(token_weighted_nll_se(&[1.0, 2.0], &[0, 0]), 0.0);
+        assert_eq!(token_weighted_nll_se(&[f64::NAN, 1.0], &[10, 10]), 0.0);
+        assert_eq!(
+            token_weighted_nll_se(&[f64::NAN, f64::INFINITY], &[10, 10]),
+            0.0
+        );
+    }
+
+    #[test]
+    fn finalize_quant_result_uses_token_weighted_se() {
+        let mut acc = DomainAccum::new("d", "sha");
+        acc.tokens_scored = 21;
+        acc.total_nll = 35.0;
+        acc.chunk_nlls = vec![1.0, 2.0, 5.0];
+        acc.chunk_tokens = vec![10, 10, 1];
+
+        let mut domains = BTreeMap::new();
+        domains.insert("d".to_owned(), acc);
+        let res = finalize_quant_result(None, None, domains, Vec::new());
+        let d = res.domains.get("d").unwrap();
+        assert!((d.nll_se - 10.0 / 21.0).abs() < 1e-12);
+        let expected_ppl = (35.0_f64 / 21.0).exp();
+        assert!((d.ppl - expected_ppl).abs() < 1e-12);
+        assert!((d.ppl_se - expected_ppl * (10.0 / 21.0)).abs() < 1e-12);
+        assert!((res.overall_nll_se - 10.0 / 21.0).abs() < 1e-12);
+        assert!((res.overall_ppl_se - expected_ppl * (10.0 / 21.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nll_cap_unified_between_standalone_and_snapshot() {
+        let logits = [0.0f32, -100.0];
+        let (standalone, _) = single_step_nll_entropy(1, &logits);
+        assert_eq!(standalone, NLL_CAP);
+        let rec = RefStepRecord::FullF16 {
+            target_token: 1,
+            top1_token: 0,
+            max_logit: 0.0,
+            lse: 0.0,
+            shifted_f16: vec![half::f16::from_f32(0.0); 2],
+        };
+        let snap = compare_step_distributions(&rec, 1, &logits).cand_nll;
+        assert_eq!(snap, NLL_CAP);
+
+        let finite_logits = [0.0f32, 0.0];
+        let (standalone_finite, _) = single_step_nll_entropy(1, &finite_logits);
+        let rec_finite = RefStepRecord::FullF16 {
+            target_token: 1,
+            top1_token: 0,
+            max_logit: 0.0,
+            lse: 0.0,
+            shifted_f16: vec![half::f16::from_f32(0.0); 2],
+        };
+        let snap_finite = compare_step_distributions(&rec_finite, 1, &finite_logits).cand_nll;
+        assert!((standalone_finite - snap_finite).abs() < 1e-9);
+        assert!((standalone_finite - 2.0_f64.ln()).abs() < 1e-6);
+    }
 }

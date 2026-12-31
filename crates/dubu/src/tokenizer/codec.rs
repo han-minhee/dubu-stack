@@ -198,6 +198,15 @@ impl Tokenizer {
 
     /// Decode token IDs back into UTF-8 text.
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+        self.decode_impl(ids, skip_special, false)
+    }
+
+    /// Decode token IDs while keeping reasoning delimiter tokens even when `skip_special` is on.
+    pub fn decode_preserving_reasoning(&self, ids: &[u32]) -> String {
+        self.decode_impl(ids, true, true)
+    }
+
+    fn decode_impl(&self, ids: &[u32], skip_special: bool, preserve_reasoning: bool) -> String {
         let mut raw_bytes = Vec::new();
         let mut text_out = String::new();
         let special_set: BTreeMap<u32, &str> = self
@@ -207,12 +216,15 @@ impl Tokenizer {
             .collect();
 
         for &id in ids {
-            if skip_special && special_set.contains_key(&id) {
-                continue;
-            }
             let Some(tok) = self.tokens.get(id as usize) else {
                 continue;
             };
+            if skip_special
+                && special_set.contains_key(&id)
+                && !(preserve_reasoning && is_reasoning_delimiter_token(tok))
+            {
+                continue;
+            }
             if special_set.contains_key(&id) {
                 if !raw_bytes.is_empty() {
                     text_out.push_str(&String::from_utf8_lossy(&raw_bytes));

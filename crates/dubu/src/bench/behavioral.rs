@@ -132,32 +132,22 @@ fn estimate_span_tokens(span: &str) -> usize {
     words.max(1) + (non_ascii / 2) + (punct / 4)
 }
 
-/// Extract the final answer segment after the last `</think>` closing tag (or full trimmed text
-/// when no `<think>` block is present; empty string if `<think>` is unterminated).
-pub fn extract_final_answer(text: &str) -> &str {
-    let lower = text.to_ascii_lowercase();
-    if let Some(open_pos) = lower.find("<think>") {
-        let after_open = open_pos + "<think>".len();
-        if let Some(rel_close) = lower[after_open..].rfind("</think>") {
-            let close_end = after_open + rel_close + "</think>".len();
-            text[close_end..].trim()
-        } else {
-            ""
-        }
-    } else {
-        text.trim()
-    }
-}
+const REASONING_TAG_PAIRS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<think:opensource>", "</think:opensource>"),
+    ("[think]", "[/think]"),
+    ("<ernie:think>", "</ernie:think>"),
+    ("<mm:think>", "</mm:think>"),
+];
 
-/// Analyze `<think>...</think>` reasoning-block token length, termination, and answer length.
-pub fn analyze_reasoning_length(text: &str, token_ids: Option<&[u32]>) -> ReasoningLengthMetrics {
+fn split_reasoning_block(text: &str) -> (&str, &str, bool) {
     let lower = text.to_ascii_lowercase();
-    let (think_span, answer_span, unterminated_think) =
-        if let Some(open_pos) = lower.find("<think>") {
-            let after_open = open_pos + "<think>".len();
-            if let Some(rel_close) = lower[after_open..].rfind("</think>") {
+    for &(open, close) in REASONING_TAG_PAIRS {
+        if let Some(open_pos) = lower.find(open) {
+            let after_open = open_pos + open.len();
+            return if let Some(rel_close) = lower[after_open..].rfind(close) {
                 let close_start = after_open + rel_close;
-                let close_end = close_start + "</think>".len();
+                let close_end = close_start + close.len();
                 (
                     text[after_open..close_start].trim(),
                     text[close_end..].trim(),
@@ -165,17 +155,37 @@ pub fn analyze_reasoning_length(text: &str, token_ids: Option<&[u32]>) -> Reason
                 )
             } else {
                 (text[after_open..].trim(), "", true)
-            }
-        } else {
-            ("", text.trim(), false)
-        };
+            };
+        }
+    }
+    for &(_open, close) in REASONING_TAG_PAIRS {
+        if let Some(close_pos) = lower.rfind(close) {
+            return (
+                text[..close_pos].trim(),
+                text[close_pos + close.len()..].trim(),
+                false,
+            );
+        }
+    }
+    ("", text.trim(), false)
+}
+
+/// Extract the final answer segment after the last reasoning closing tag, including outputs
+/// that only carry the closing tag (empty string if a reasoning block is unterminated).
+pub fn extract_final_answer(text: &str) -> &str {
+    split_reasoning_block(text).1
+}
+
+/// Analyze reasoning-block token length, termination, and answer length.
+pub fn analyze_reasoning_length(text: &str, token_ids: Option<&[u32]>) -> ReasoningLengthMetrics {
+    let (think_span, answer_span, unterminated_think) = split_reasoning_block(text);
 
     let est_think = estimate_span_tokens(think_span);
     let est_answer = estimate_span_tokens(answer_span);
     let (think_tokens, answer_tokens) = match token_ids {
         Some(ids) if !ids.is_empty() => {
             let total = ids.len();
-            if think_span.is_empty() {
+            if think_span.is_empty() && !unterminated_think {
                 (0, total)
             } else if answer_span.is_empty() {
                 (total, 0)
@@ -423,8 +433,11 @@ pub async fn run_behavioral_suite(
         let resp = target.generate_async(&req, slo).await?;
         let passed = verify_canary(&spec.verifier, &resp.text);
         let degen = analyze_degeneracy(&resp.text, resp.hit_max_tokens);
+        let lower = resp.text.to_ascii_lowercase();
         let reasoning = if spec.category.starts_with("reasoning")
-            || resp.text.to_ascii_lowercase().contains("<think>")
+            || REASONING_TAG_PAIRS
+                .iter()
+                .any(|&(o, c)| lower.contains(o) || lower.contains(c))
         {
             Some(analyze_reasoning_length(
                 &resp.text,
@@ -1411,6 +1424,73 @@ mod tests {
         assert!(!verify_canary(
             &canaries[14].verifier,
             "The rate is 250 tok/s."
+        ));
+    }
+
+    #[test]
+    fn qwen3_prefix_close_tag_splits_think_and_answer() {
+        let text = "8*128=1024 tokens, 1024*4=4096 KiB. </think> 4096";
+        assert_eq!(extract_final_answer(text), "4096");
+        let m = analyze_reasoning_length(text, None);
+        assert!(!m.unterminated_think);
+        assert!(m.think_tokens > 0);
+        assert!(m.answer_tokens > 0);
+
+        let ids: Vec<u32> = (0..8).collect();
+        let mt = analyze_reasoning_length(text, Some(&ids));
+        assert!(!mt.unterminated_think);
+        assert!(mt.think_tokens > 0);
+        assert!(mt.answer_tokens > 0);
+        assert_eq!(mt.think_tokens + mt.answer_tokens, 8);
+
+        assert_eq!(extract_final_answer("a </think> b </think> c"), "c");
+        let prefix = analyze_reasoning_length("</think> only", Some(&[1, 2]));
+        assert_eq!(prefix.think_tokens, 0);
+        assert_eq!(prefix.answer_tokens, 2);
+        assert!(!prefix.unterminated_think);
+    }
+
+    #[test]
+    fn token_id_branch_prioritizes_unterminated_think() {
+        let m = analyze_reasoning_length("<think>", Some(&[1, 2, 3]));
+        assert_eq!(m.think_tokens, 3);
+        assert_eq!(m.answer_tokens, 0);
+        assert!(m.unterminated_think);
+
+        let m2 = analyze_reasoning_length("<think>abc", Some(&[1, 2, 3]));
+        assert_eq!(m2.think_tokens, 3);
+        assert_eq!(m2.answer_tokens, 0);
+        assert!(m2.unterminated_think);
+    }
+
+    #[test]
+    fn qwen3_think_answer_verifier_rejects_cot_leak() {
+        let canaries = builtin_canary_specs();
+        let math_spec = canaries
+            .iter()
+            .find(|s| s.id == "rc-think-math")
+            .or_else(|| canaries.iter().find(|s| s.category == "reasoning_think"))
+            .expect("missing reasoning_think canary");
+        let order_spec = canaries
+            .iter()
+            .filter(|s| s.category == "reasoning_think")
+            .nth(1)
+            .expect("missing second reasoning_think canary");
+        assert!(!verify_canary(
+            &math_spec.verifier,
+            "reasoning mentions 4096 then concludes. </think> 7"
+        ));
+        assert!(verify_canary(
+            &math_spec.verifier,
+            "8*128=1024; 1024*4=4096 KiB. </think> 4096"
+        ));
+        assert!(verify_canary(
+            &order_spec.verifier,
+            "K before M; J after M; H before K. </think> J"
+        ));
+        assert!(!verify_canary(
+            &order_spec.verifier,
+            "K before M; J after M; H before K. </think> K"
         ));
     }
 }

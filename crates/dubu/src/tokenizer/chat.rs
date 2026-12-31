@@ -13,6 +13,7 @@ struct TemplateFlags {
     is_ling3: bool,
     is_deepseek_v41: bool,
     is_qwen4: bool,
+    is_qwen3: bool,
 }
 
 impl Tokenizer {
@@ -142,6 +143,22 @@ impl Tokenizer {
                 .chat_template
                 .as_deref()
                 .is_some_and(|t| t.contains("Reasoning effort is set to ") || t.contains("Qwen4"));
+        let is_qwen3 = !is_minimax_m3
+            && !is_gemma4
+            && !is_gemma
+            && !is_llama3
+            && !is_inkling2
+            && !is_ernie55
+            && !is_nemochonk
+            && !is_muse_glimmer
+            && !is_hy4
+            && !is_ling3
+            && !is_deepseek_v41
+            && !is_qwen4
+            && self
+                .chat_template
+                .as_deref()
+                .is_some_and(|t| t.contains("enable_thinking") || t.contains("Qwen3"));
         TemplateFlags {
             is_minimax_m3,
             is_gemma4,
@@ -155,6 +172,7 @@ impl Tokenizer {
             is_ling3,
             is_deepseek_v41,
             is_qwen4,
+            is_qwen3,
         }
     }
 
@@ -163,7 +181,7 @@ impl Tokenizer {
         let flags = self.detect_template_flags();
         if flags.is_hy4 {
             Some("<think:opensource>")
-        } else if flags.is_qwen4 || flags.is_deepseek_v41 || flags.is_ling3 {
+        } else if flags.is_qwen3 || flags.is_qwen4 || flags.is_deepseek_v41 || flags.is_ling3 {
             Some("<think>")
         } else {
             None
@@ -206,6 +224,7 @@ impl Tokenizer {
             is_ling3,
             is_deepseek_v41,
             is_qwen4,
+            is_qwen3,
         } = self.detect_template_flags();
 
         let mut out = String::new();
@@ -743,7 +762,7 @@ impl Tokenizer {
                 out.push_str("<|im_start|>");
                 out.push_str(role);
                 out.push('\n');
-                if has_think && !reasoning && role == "assistant" {
+                if has_think && !reasoning && role == "assistant" && !is_qwen3 {
                     out.push_str("<think></think>");
                 }
                 out.push_str(&msg.content);
@@ -752,7 +771,13 @@ impl Tokenizer {
             if add_generation_prompt {
                 out.push_str("<|im_start|>assistant\n");
                 if has_think {
-                    if is_qwen4 && reasoning {
+                    if is_qwen3 {
+                        if reasoning {
+                            out.push_str("<think>");
+                        } else {
+                            out.push_str("<think>\n\n</think>\n\n");
+                        }
+                    } else if is_qwen4 && reasoning {
                         out.push_str("<think>");
                     } else if !reasoning {
                         out.push_str("<think></think>");

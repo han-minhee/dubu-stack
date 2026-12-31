@@ -238,7 +238,7 @@ impl SafeTensorsSource {
 
     pub(super) fn load_f32(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
         let (meta, bytes) = self.raw_tensor_ref(name)?;
-        let n: usize = meta.shape.iter().product::<usize>().max(1);
+        let n: usize = meta.shape.iter().product();
         let out: Vec<f32> = match meta.dtype.as_str() {
             "F32" => bytes
                 .par_chunks_exact(4)
@@ -408,7 +408,9 @@ impl SafeTensorsSource {
                 || {
                     if self.weight_map.contains_key(&gscale_name) {
                         let (_, gs) = self.load_f32_direct(&gscale_name)?;
-                        Ok(Some(gs[0]))
+                        gs.first().copied().map(Some).ok_or_else(|| {
+                            anyhow::anyhow!("empty weight_global_scale tensor {gscale_name}")
+                        })
                     } else {
                         Ok(None)
                     }
@@ -439,7 +441,9 @@ impl SafeTensorsSource {
                 || {
                     if self.weight_map.contains_key(&gscale_name) {
                         let (_, gs) = self.load_f32(&gscale_name)?;
-                        Ok(Some(gs[0]))
+                        gs.first().copied().map(Some).ok_or_else(|| {
+                            anyhow::anyhow!("empty weight_global_scale tensor {gscale_name}")
+                        })
                     } else {
                         Ok(None)
                     }
@@ -467,33 +471,98 @@ fn dequant_packed_linear_f32<F>(
 where
     F: FnOnce() -> Result<Option<f32>>,
 {
-    if p_meta.dtype == "I32" && p_meta.shape.len() == 2 {
-        if s_meta.shape.len() != 2 || s_meta.shape[0] != p_meta.shape[0] {
+    if p_meta.shape.len() != 2 || s_meta.shape.len() != 2 {
+        bail!(
+            "packed linear tensors must be rank-2 for {packed_name}: packed {:?}, scale {:?}",
+            p_meta.shape,
+            s_meta.shape
+        );
+    }
+    if p_meta.shape[0] != s_meta.shape[0] {
+        bail!(
+            "incompatible scale shape {:?} for {packed_name} {:?}",
+            s_meta.shape,
+            p_meta.shape
+        );
+    }
+    if p_meta.dtype == "I32" {
+        let rows = p_meta.shape[0];
+        let packed_cols = p_meta.shape[1];
+        let n_sc = s_meta.shape[1];
+        if packed_cols == 0 || n_sc == 0 {
+            bail!("packed INT4 dimensions must be non-zero for {packed_name}");
+        }
+        let cols = packed_cols
+            .checked_mul(8)
+            .ok_or_else(|| anyhow::anyhow!("INT4 col count overflow for {packed_name}"))?;
+        let packed_bytes = rows
+            .checked_mul(packed_cols)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("INT4 packed len overflow for {packed_name}"))?;
+        let scale_elems = rows
+            .checked_mul(n_sc)
+            .ok_or_else(|| anyhow::anyhow!("INT4 scale len overflow for {packed_name}"))?;
+        if p_bytes.len() < packed_bytes {
             bail!(
-                "incompatible INT4 scale shape {:?} for {packed_name} {:?}",
-                s_meta.shape,
-                p_meta.shape
+                "packed INT4 slice too short for {packed_name}: got {}, expected at least {packed_bytes}",
+                p_bytes.len()
             );
         }
-        let out = unpack_int4_i32_matrix(
-            p_bytes,
-            p_meta.shape[0],
-            p_meta.shape[1],
-            &s_meta.dtype,
-            s_bytes,
-            s_meta.shape[1],
-        )?;
-        return Ok((p_meta.shape[0], p_meta.shape[1] * 8, out));
+        if s_bytes.len() < scale_elems {
+            bail!(
+                "INT4 scale slice too short for {packed_name}: got {}, expected at least {scale_elems}",
+                s_bytes.len()
+            );
+        }
+        let out = unpack_int4_i32_matrix(p_bytes, rows, packed_cols, &s_meta.dtype, s_bytes, n_sc)?;
+        return Ok((rows, cols, out));
     }
     let rows = p_meta.shape[0];
     let half_cols = p_meta.shape[1];
-    let cols = half_cols * 2;
+    let cols = half_cols
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("FP4 col count overflow for {packed_name}"))?;
     let n_sc = s_meta.shape[1];
+    let packed_len = rows
+        .checked_mul(half_cols)
+        .ok_or_else(|| anyhow::anyhow!("FP4 packed len overflow for {packed_name}"))?;
+    let scale_len = rows
+        .checked_mul(n_sc)
+        .ok_or_else(|| anyhow::anyhow!("FP4 scale len overflow for {packed_name}"))?;
+    if cols == 0 {
+        bail!("packed FP4 columns must be non-zero for {packed_name}");
+    }
+    if p_bytes.len() < packed_len {
+        bail!(
+            "packed slice too short for {packed_name}: got {}, expected at least {packed_len}",
+            p_bytes.len()
+        );
+    }
+    if s_bytes.len() < scale_len {
+        bail!(
+            "scale slice too short for {packed_name}: got {}, expected at least {scale_len}",
+            s_bytes.len()
+        );
+    }
+    let needed_sc = cols.div_ceil(16);
+    if n_sc < needed_sc {
+        bail!(
+            "scale row too short for {packed_name}: got {n_sc} scales, need {needed_sc} for {cols} FP4 values"
+        );
+    }
+    let out_len = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("FP4 output len overflow for {packed_name}"))?;
     let inv_global = match load_global_scale()? {
-        Some(gs) if gs != 0.0 => 1.0 / gs,
-        _ => 1.0,
+        Some(gs) => {
+            if !gs.is_finite() || gs == 0.0 {
+                bail!("invalid weight_global_scale {gs} for {packed_name}");
+            }
+            1.0 / gs
+        }
+        None => 1.0,
     };
-    let mut out = vec![0.0f32; rows * cols];
+    let mut out = vec![0.0f32; out_len];
     out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
         let pr = &p_bytes[r * half_cols..(r + 1) * half_cols];
         let sr = &s_bytes[r * n_sc..(r + 1) * n_sc];
