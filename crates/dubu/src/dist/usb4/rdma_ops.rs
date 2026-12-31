@@ -141,7 +141,7 @@ impl Usb4Inner {
     }
 
     #[inline]
-    fn consume_and_refill_imm_recv(&self, p: &PeerRdma) -> Result<()> {
+    pub(super) fn consume_and_refill_imm_recv(&self, p: &PeerRdma) -> Result<()> {
         let prev = p.posted_imm_recvs.fetch_sub(1, Ordering::Relaxed);
         let rem = prev.saturating_sub(1);
         if rem <= self.standing_imm_refill_at {
@@ -150,7 +150,7 @@ impl Usb4Inner {
         Ok(())
     }
 
-    fn refill_standing_imm_recvs(&self, p: &PeerRdma, initial: bool) -> Result<()> {
+    pub(super) fn refill_standing_imm_recvs(&self, p: &PeerRdma, initial: bool) -> Result<()> {
         let mut posted = p.posted_imm_recvs.load(Ordering::Relaxed);
         while posted < self.standing_imm_recvs {
             let wr = self.alloc_wr();
@@ -165,18 +165,18 @@ impl Usb4Inner {
     }
 
     #[inline]
-    fn alloc_wr(&self) -> u64 {
+    pub(super) fn alloc_wr(&self) -> u64 {
         self.next_wr_id.fetch_add(1, Ordering::Relaxed)
     }
 
     #[inline]
-    fn next_pingpong_offset(&self, half_cap: usize) -> usize {
+    pub(super) fn next_pingpong_offset(&self, half_cap: usize) -> usize {
         let slot = (self.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         slot * half_cap
     }
 
     #[inline]
-    fn peer(&self, r: usize) -> Result<&PeerRdma> {
+    pub(super) fn peer(&self, r: usize) -> Result<&PeerRdma> {
         self.peers
             .get(r)
             .and_then(|o| o.as_ref())
@@ -184,7 +184,7 @@ impl Usb4Inner {
     }
 
     #[allow(clippy::mut_from_ref)]
-    fn send_mr_slice_mut(&self, len: usize) -> Result<&mut [u8]> {
+    pub(super) fn send_mr_slice_mut(&self, len: usize) -> Result<&mut [u8]> {
         if len > self.send_mr.len() {
             return Err(DistError::InvalidArg(format!(
                 "send len {len} exceeds send_mr {}",
@@ -200,7 +200,7 @@ impl Usb4Inner {
         Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
     }
 
-    fn recv_mr_slice(&self, offset: usize, len: usize) -> Result<&[u8]> {
+    pub(super) fn recv_mr_slice(&self, offset: usize, len: usize) -> Result<&[u8]> {
         if offset.saturating_add(len) > self.recv_mr.len() {
             return Err(DistError::InvalidArg("recv_mr slice out of bounds".into()));
         }
@@ -209,7 +209,7 @@ impl Usb4Inner {
         Ok(unsafe { std::slice::from_raw_parts(ptr.add(offset), len) })
     }
 
-    fn poll_send_and_recv(
+    pub(super) fn poll_send_and_recv(
         p: &PeerRdma,
         timeout: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
@@ -264,7 +264,7 @@ impl Usb4Inner {
         }
     }
 
-    fn poll_one_blocking(
+    pub(super) fn poll_one_blocking(
         p: &PeerRdma,
         expect_send: bool,
         timeout: Option<Duration>,
@@ -314,7 +314,7 @@ impl Usb4Inner {
         }
     }
 
-    fn recv_bytes_with_timeout(
+    pub(super) fn recv_bytes_with_timeout(
         &self,
         src_rank: usize,
         tag: u64,

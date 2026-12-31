@@ -2,7 +2,7 @@ use super::*;
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn snap_scale_pair_quad(
+pub(super) fn snap_scale_pair_quad(
     pre_lo: &BlockPrecomp,
     pre_hi: &BlockPrecomp,
     h_lo: BlockH<'_>,
