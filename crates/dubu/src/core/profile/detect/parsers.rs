@@ -1,4 +1,4 @@
-pub(super) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+pub(in crate::core::profile) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 

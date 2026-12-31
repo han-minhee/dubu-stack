@@ -358,7 +358,17 @@ pub(super) fn download_single_artifact(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let total_expected = expected_bytes.or_else(|| content_length.map(|cl| resume_offset + cl));
+    let total_expected = match expected_bytes {
+        Some(v) => Some(v),
+        None => match content_length {
+            Some(cl) => Some(
+                resume_offset
+                    .checked_add(cl)
+                    .context("HTTP Content-Length plus resume offset overflows u64")?,
+            ),
+            None => None,
+        },
+    };
 
     if resume_offset > 0 {
         let range = resp

@@ -131,8 +131,16 @@ pub struct ModelVariant {
 
 impl ModelVariant {
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.bytes).sum()
+        checked_byte_sum(self.files.iter().map(|f| f.bytes)).unwrap_or(u64::MAX)
     }
+}
+
+pub(crate) fn checked_byte_sum(iter: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let mut total = 0u64;
+    for b in iter {
+        total = total.checked_add(b)?;
+    }
+    Some(total)
 }
 
 /// Thin model reference inside a schema-2 `catalog/profiles/<profile>.json`.
@@ -193,11 +201,9 @@ pub fn load_model_docs(models_dir: &Path) -> Result<BTreeMap<String, ModelDoc>> 
 pub fn load_embedded_model_docs() -> BTreeMap<String, ModelDoc> {
     let mut docs = BTreeMap::new();
     for (name, raw) in crate::catalog::hub::embedded_catalog::EMBEDDED_MODELS {
-        if let Ok(doc) = serde_json::from_str::<ModelDoc>(raw) {
-            docs.insert(doc.id.clone(), doc);
-        } else {
-            debug_assert!(false, "embedded model {name} failed to parse");
-        }
+        let doc: ModelDoc = serde_json::from_str(raw)
+            .unwrap_or_else(|err| panic!("embedded model {name} failed to parse: {err}"));
+        docs.insert(doc.id.clone(), doc);
     }
     docs
 }
