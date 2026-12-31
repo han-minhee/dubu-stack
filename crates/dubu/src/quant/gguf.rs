@@ -573,7 +573,13 @@ pub(super) fn quantize_gguf_model(
             let exp_bytes = erows * row_bytes;
 
             if name.contains("ffn_gate_up_exps") {
+                if !erows.is_multiple_of(2) {
+                    bail!("tensor {name} erows {erows} is not even");
+                }
                 let half_rows = erows / 2;
+                if !half_rows.is_multiple_of(tp) {
+                    bail!("tensor {name} half_rows {half_rows} not divisible by TP={tp}");
+                }
                 let gate_name = name.replace("ffn_gate_up_exps", "ffn_gate_exps");
                 let up_name = name.replace("ffn_gate_up_exps", "ffn_up_exps");
                 let gate_dt = recipe.tensor_dtype(&gate_name, layer_idx, n_layers, n_dense_lead);
@@ -619,11 +625,13 @@ pub(super) fn quantize_gguf_model(
                         let imp_g =
                             imatrix.and_then(|t| t.row_importance(&gate_name, cols, Some(e)));
                         let imp_u = imatrix.and_then(|t| t.row_importance(&up_name, cols, Some(e)));
+                        let g_eff_dt = safe_2d_dtype(gate_dt, s, cols);
+                        let u_eff_dt = safe_2d_dtype(up_dt, s, cols);
                         let (gp, g_planes) = encode_plane_matrix_with_block32(
                             &g_slice[r0 * cols..(r0 + s) * cols],
                             s,
                             cols,
-                            gate_dt,
+                            g_eff_dt,
                             imp_g.as_deref(),
                             None,
                             b32_g.as_ref(),
@@ -632,7 +640,7 @@ pub(super) fn quantize_gguf_model(
                             &u_slice[r0 * cols..(r0 + s) * cols],
                             s,
                             cols,
-                            up_dt,
+                            u_eff_dt,
                             imp_u.as_deref(),
                             None,
                             b32_u.as_ref(),
@@ -650,10 +658,12 @@ pub(super) fn quantize_gguf_model(
                     }
                 }
                 for (rank, writer) in writers.iter_mut().enumerate() {
+                    let g_eff_dt = safe_2d_dtype(gate_dt, g_sr, cols);
+                    let u_eff_dt = safe_2d_dtype(up_dt, u_sr, cols);
                     let g_refs = assemble_plane_refs(&g_names, &g_planes_by_rank, rank)?;
                     writer.add_tensor(
                         &gate_name,
-                        gate_dt,
+                        g_eff_dt,
                         vec![n_exp, g_sr, cols],
                         g_pad,
                         Some(0),
@@ -662,7 +672,7 @@ pub(super) fn quantize_gguf_model(
                     let u_refs = assemble_plane_refs(&u_names, &u_planes_by_rank, rank)?;
                     writer.add_tensor(
                         &up_name,
-                        up_dt,
+                        u_eff_dt,
                         vec![n_exp, u_sr, cols],
                         u_pad,
                         Some(0),
@@ -677,6 +687,11 @@ pub(super) fn quantize_gguf_model(
             } else {
                 0u8
             };
+            if axis == 0 && !erows.is_multiple_of(tp) {
+                bail!("tensor {name} erows {erows} not divisible by TP={tp}");
+            } else if axis == 1 && !cols.is_multiple_of(tp) {
+                bail!("tensor {name} cols {cols} not divisible by TP={tp}");
+            }
             let target_dt = recipe.tensor_dtype(name, layer_idx, n_layers, n_dense_lead);
             println!(
                 "quantizing {name} ({n_exp} experts, {erows}x{cols}, has_scale={}) -> {target_dt:?}...",
@@ -729,11 +744,16 @@ pub(super) fn quantize_gguf_model(
                         };
                         (erows, s, slice_cols(&mat, erows, cols, c0, s), imp, b32_s)
                     };
+                    let eff_dt = if axis == 0 {
+                        safe_2d_dtype(target_dt, sr, cols)
+                    } else {
+                        safe_2d_dtype(target_dt, erows, sc)
+                    };
                     let (padded, planes) = encode_plane_matrix_with_block32(
                         &sub,
                         sr,
                         sc,
-                        target_dt,
+                        eff_dt,
                         imp.as_deref(),
                         None,
                         b32_sub.as_ref(),
@@ -747,11 +767,12 @@ pub(super) fn quantize_gguf_model(
                     extend_rank_planes(rank_plane_bufs, &planes, name)?;
                 }
             }
+            let out_eff_dt = safe_2d_dtype(target_dt, out_rows, out_cols);
             for (rank, writer) in writers.iter_mut().enumerate() {
                 let p_refs = assemble_plane_refs(&plane_names, &rank_planes, rank)?;
                 writer.add_tensor(
                     name,
-                    target_dt,
+                    out_eff_dt,
                     vec![n_exp, out_rows, out_cols],
                     exp_padded,
                     Some(axis),

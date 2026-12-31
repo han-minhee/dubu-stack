@@ -304,16 +304,19 @@ impl PagedKvCache {
                         tail_blocks_needed,
                         bs,
                         token_words,
-                    );
-                    let v_tail = raw_v.as_ref().map(|rv| {
-                        copy_tail_raw_u32(
-                            rv,
-                            &keep_indices[start_compact_tok..],
-                            tail_blocks_needed,
-                            bs,
-                            v_token_words,
-                        )
-                    });
+                    )?;
+                    let v_tail = raw_v
+                        .as_ref()
+                        .map(|rv| {
+                            copy_tail_raw_u32(
+                                rv,
+                                &keep_indices[start_compact_tok..],
+                                tail_blocks_needed,
+                                bs,
+                                v_token_words,
+                            )
+                        })
+                        .transpose()?;
                     (k_tail, v_tail)
                 }
             };
@@ -333,7 +336,7 @@ impl PagedKvCache {
                     tail_blocks_needed,
                     bs,
                     ik_stride,
-                ))
+                )?)
             } else {
                 None
             };
@@ -347,12 +350,29 @@ impl PagedKvCache {
         }
 
         // Release old tail blocks BEFORE allocating replacement tail blocks so compaction
-        // succeeds even when `free_block_count() == 0` at the start of compaction.
+        // succeeds even when `free_block_count() == 0` at the start of compaction. Verify
+        // capacity first so a failed compaction never truncates the caller's sequence.
         let free_before = self.free_blocks.len();
         let old_tail_blocks = seq.block_table[preserved_prefix_blocks..].to_vec();
+        let old_tail_hashes = seq
+            .prefix_hashes
+            .get(preserved_prefix_blocks..)
+            .map(<[u64]>::to_vec)
+            .unwrap_or_default();
+        let reclaimable = old_tail_blocks
+            .iter()
+            .filter(|&&blk| self.ref_counts[blk as usize] == 1)
+            .count();
+        let available = self.free_blocks.len() + reclaimable;
+        if available < tail_blocks_needed {
+            return Err(KvError::OutOfBlocks {
+                requested: tail_blocks_needed,
+                free: available,
+            });
+        }
         seq.block_table.truncate(preserved_prefix_blocks);
         seq.prefix_hashes.truncate(preserved_prefix_blocks);
-        for blk in old_tail_blocks {
+        for &blk in &old_tail_blocks {
             self.release_block_ref(blk);
         }
 
@@ -367,8 +387,19 @@ impl PagedKvCache {
                     for blk in new_tail_blocks {
                         self.release_block_ref(blk);
                     }
-                    seq.seq_len = preserved_prefix_blocks * bs;
-                    seq.token_history.truncate(seq.seq_len);
+                    // Restore the released tail blocks and the truncated table so a failed
+                    // allocation leaves the sequence unchanged.
+                    for &blk in &old_tail_blocks {
+                        let was_free = self.ref_counts[blk as usize] == 0;
+                        self.ref_counts[blk as usize] += 1;
+                        if was_free
+                            && let Some(pos) = self.free_blocks.iter().position(|&b| b == blk)
+                        {
+                            self.free_blocks.remove(pos);
+                        }
+                    }
+                    seq.block_table.extend_from_slice(&old_tail_blocks);
+                    seq.prefix_hashes.extend_from_slice(&old_tail_hashes);
                     return Err(KvError::OutOfBlocks {
                         requested: tail_blocks_needed,
                         free: self.free_blocks.len(),
@@ -962,15 +993,35 @@ fn copy_tail_raw_u32(
     tail_blocks: usize,
     block_size: usize,
     token_words: usize,
-) -> Vec<u32> {
-    let mut out = vec![0u32; tail_blocks * block_size * token_words];
+) -> Result<Vec<u32>> {
+    let block_words = block_size
+        .checked_mul(token_words)
+        .ok_or_else(|| KvError::SpillIo("copy_tail_raw_u32 block size overflow".into()))?;
+    let out_len = tail_blocks
+        .checked_mul(block_words)
+        .ok_or_else(|| KvError::SpillIo("copy_tail_raw_u32 output length overflow".into()))?;
+    let mut out = vec![0u32; out_len];
     for (local_pos, &old_pos) in keep_tail_indices.iter().enumerate() {
-        let src_off = old_pos * token_words;
-        let dst_off = local_pos * token_words;
-        if src_off + token_words <= raw.len() && dst_off + token_words <= out.len() {
-            out[dst_off..dst_off + token_words]
-                .copy_from_slice(&raw[src_off..src_off + token_words]);
+        let src_off = old_pos
+            .checked_mul(token_words)
+            .ok_or_else(|| KvError::SpillIo("copy_tail_raw_u32 source offset overflow".into()))?;
+        let src_end = src_off
+            .checked_add(token_words)
+            .ok_or_else(|| KvError::SpillIo("copy_tail_raw_u32 source end overflow".into()))?;
+        let dst_off = local_pos.checked_mul(token_words).ok_or_else(|| {
+            KvError::SpillIo("copy_tail_raw_u32 destination offset overflow".into())
+        })?;
+        let dst_end = dst_off
+            .checked_add(token_words)
+            .ok_or_else(|| KvError::SpillIo("copy_tail_raw_u32 destination end overflow".into()))?;
+        if src_end > raw.len() || dst_end > out.len() {
+            return Err(KvError::SpillIo(format!(
+                "copy_tail_raw_u32 out of bounds: src {src_off}..{src_end} (len {}), dst {dst_off}..{dst_end} (len {})",
+                raw.len(),
+                out.len()
+            )));
         }
+        out[dst_off..dst_end].copy_from_slice(&raw[src_off..src_end]);
     }
-    out
+    Ok(out)
 }

@@ -1,9 +1,11 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use crate::gguf::GgmlType;
 use crate::kv::KvDType;
 
 #[test]
 fn inkling2_gguf_run_quantize_tp2_end_to_end_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
     use crate::gguf::GgufWriter;
     use crate::kernels::{BackendPreference, Device};

@@ -1,4 +1,5 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use crate::core::DType;
 use serde_json::Value;
 use std::fs::File;
@@ -7,6 +8,7 @@ use std::path::Path;
 
 #[test]
 fn hy4_1_flash_hf_int4_quantize_tp1_tp2_and_engram_sidecar() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::core::ShardFile;
 
     let h = 64usize;

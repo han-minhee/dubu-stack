@@ -1,9 +1,11 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use crate::gguf::GgmlType;
 use crate::kv::KvDType;
 
 #[test]
 fn muse_glimmer_budget_quantize_and_reload_roundtrip() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::core::ShardFile;
     use crate::gguf::GgufWriter;
     use crate::kernels::{BackendPreference, Device};

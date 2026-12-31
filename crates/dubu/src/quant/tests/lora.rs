@@ -1,4 +1,5 @@
 use super::super::*;
+use super::GUARD_TEST_LOCK;
 use crate::core::ShardFile;
 use crate::gguf::{GgmlType, GgufValue, GgufWriter};
 use crate::kernels::{BackendPreference, Device};
@@ -6,6 +7,7 @@ use crate::models::{HostLoraPair, LoadOptions, LoraDtype, TransformerModel, save
 
 #[test]
 fn run_quantize_with_lora_folds_delta_into_shard() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let n_layers = 1usize;
     let hidden = 32usize;
     let inter = 64usize;
