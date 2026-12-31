@@ -8,6 +8,51 @@ use std::io::Write;
 use super::recipe::*;
 use super::*;
 
+fn extend_rank_planes(
+    dst: &mut Vec<Vec<u8>>,
+    planes: &[(&'static str, Vec<u8>)],
+    tensor_name: &str,
+) -> Result<()> {
+    if planes.is_empty() {
+        bail!("empty plane list for {tensor_name}");
+    }
+    if dst.is_empty() {
+        dst.resize_with(planes.len(), Vec::new);
+    } else if dst.len() != planes.len() {
+        bail!(
+            "plane count changed for {tensor_name}: expected {}, got {}",
+            dst.len(),
+            planes.len()
+        );
+    }
+    for (buf, (_, bytes)) in dst.iter_mut().zip(planes.iter()) {
+        buf.extend_from_slice(bytes);
+    }
+    Ok(())
+}
+
+fn assemble_plane_refs<'a>(
+    names: &[&'static str],
+    planes_by_rank: &'a [Vec<Vec<u8>>],
+    rank: usize,
+) -> Result<Vec<(&'static str, &'a [u8])>> {
+    let Some(rank_planes) = planes_by_rank.get(rank) else {
+        return Ok(Vec::new());
+    };
+    if names.len() != rank_planes.len() {
+        bail!(
+            "plane name/buffer count mismatch for rank {rank}: {} names vs {} buffers",
+            names.len(),
+            rank_planes.len()
+        );
+    }
+    Ok(names
+        .iter()
+        .zip(rank_planes.iter())
+        .map(|(&name, buf)| (name, buf.as_slice()))
+        .collect())
+}
+
 pub(super) fn load_gguf_2d_f32(gguf: &GgufFile, name: &str) -> Result<(usize, usize, Vec<f32>)> {
     let info = gguf.tensor_info(name)?;
     let (rows, cols) = info.matrix_shape()?;
@@ -539,12 +584,8 @@ pub(super) fn quantize_gguf_model(
                 );
                 let _ = std::io::stdout().flush();
 
-                let mut g_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
-                let mut g_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
-                let mut g_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
-                let mut u_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
-                let mut u_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
-                let mut u_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
+                let mut g_planes_by_rank: Vec<Vec<Vec<u8>>> = vec![Vec::new(); tp];
+                let mut u_planes_by_rank: Vec<Vec<Vec<u8>>> = vec![Vec::new(); tp];
                 let mut g_names: Vec<&'static str> = Vec::new();
                 let mut u_names: Vec<&'static str> = Vec::new();
                 let (mut g_sr, mut g_pad) = (0usize, 0usize);
@@ -568,7 +609,11 @@ pub(super) fn quantize_gguf_model(
                     }
                     let g_slice = &mat[..half_rows * cols];
                     let u_slice = &mat[half_rows * cols..];
-                    for rank in 0..tp {
+                    for (rank, (g_bufs, u_bufs)) in g_planes_by_rank
+                        .iter_mut()
+                        .zip(u_planes_by_rank.iter_mut())
+                        .enumerate()
+                    {
                         let s = half_rows / tp;
                         let r0 = rank * s;
                         let imp_g =
@@ -600,68 +645,29 @@ pub(super) fn quantize_gguf_model(
                             u_pad = up;
                             u_names = u_planes.iter().map(|(n, _)| *n).collect();
                         }
-                        if !g_planes.is_empty() {
-                            g_p0[rank].extend_from_slice(&g_planes[0].1);
-                        }
-                        if g_planes.len() > 1 {
-                            g_p1[rank].extend_from_slice(&g_planes[1].1);
-                        }
-                        if g_planes.len() > 2 {
-                            g_p2[rank].extend_from_slice(&g_planes[2].1);
-                        }
-                        if !u_planes.is_empty() {
-                            u_p0[rank].extend_from_slice(&u_planes[0].1);
-                        }
-                        if u_planes.len() > 1 {
-                            u_p1[rank].extend_from_slice(&u_planes[1].1);
-                        }
-                        if u_planes.len() > 2 {
-                            u_p2[rank].extend_from_slice(&u_planes[2].1);
-                        }
+                        extend_rank_planes(g_bufs, &g_planes, &gate_name)?;
+                        extend_rank_planes(u_bufs, &u_planes, &up_name)?;
                     }
                 }
-                for rank in 0..tp {
-                    for (tname, tdt, tsr, tpad, names, p0, p1, p2) in [
-                        (
-                            &gate_name,
-                            gate_dt,
-                            g_sr,
-                            g_pad,
-                            &g_names,
-                            &g_p0[rank],
-                            &g_p1[rank],
-                            &g_p2[rank],
-                        ),
-                        (
-                            &up_name,
-                            up_dt,
-                            u_sr,
-                            u_pad,
-                            &u_names,
-                            &u_p0[rank],
-                            &u_p1[rank],
-                            &u_p2[rank],
-                        ),
-                    ] {
-                        let mut refs: Vec<(&str, &[u8])> = Vec::new();
-                        if !names.is_empty() {
-                            refs.push((names[0], p0));
-                        }
-                        if names.len() > 1 {
-                            refs.push((names[1], p1));
-                        }
-                        if names.len() > 2 {
-                            refs.push((names[2], p2));
-                        }
-                        writers[rank].add_tensor(
-                            tname,
-                            tdt,
-                            vec![n_exp, tsr, cols],
-                            tpad,
-                            Some(0),
-                            &refs,
-                        )?;
-                    }
+                for (rank, writer) in writers.iter_mut().enumerate() {
+                    let g_refs = assemble_plane_refs(&g_names, &g_planes_by_rank, rank)?;
+                    writer.add_tensor(
+                        &gate_name,
+                        gate_dt,
+                        vec![n_exp, g_sr, cols],
+                        g_pad,
+                        Some(0),
+                        &g_refs,
+                    )?;
+                    let u_refs = assemble_plane_refs(&u_names, &u_planes_by_rank, rank)?;
+                    writer.add_tensor(
+                        &up_name,
+                        up_dt,
+                        vec![n_exp, u_sr, cols],
+                        u_pad,
+                        Some(0),
+                        &u_refs,
+                    )?;
                 }
                 continue;
             }
@@ -678,9 +684,7 @@ pub(super) fn quantize_gguf_model(
             );
             let _ = std::io::stdout().flush();
             let exp_bytes = erows * row_bytes;
-            let mut rank_p0: Vec<Vec<u8>> = vec![Vec::new(); tp];
-            let mut rank_p1: Vec<Vec<u8>> = vec![Vec::new(); tp];
-            let mut rank_p2: Vec<Vec<u8>> = vec![Vec::new(); tp];
+            let mut rank_planes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); tp];
             let mut plane_names: Vec<&'static str> = Vec::new();
             let mut out_rows = 0usize;
             let mut out_cols = 0usize;
@@ -701,7 +705,7 @@ pub(super) fn quantize_gguf_model(
                         mat.par_iter_mut().for_each(|v| *v *= sc);
                     }
                 }
-                for rank in 0..tp {
+                for (rank, rank_plane_bufs) in rank_planes.iter_mut().enumerate() {
                     let (sr, sc, sub, imp, b32_sub) = if axis == 0 {
                         let s = erows / tp;
                         let r0 = rank * s;
@@ -740,29 +744,12 @@ pub(super) fn quantize_gguf_model(
                         exp_padded = padded;
                         plane_names = planes.iter().map(|(n, _)| *n).collect();
                     }
-                    if !planes.is_empty() {
-                        rank_p0[rank].extend_from_slice(&planes[0].1);
-                    }
-                    if planes.len() > 1 {
-                        rank_p1[rank].extend_from_slice(&planes[1].1);
-                    }
-                    if planes.len() > 2 {
-                        rank_p2[rank].extend_from_slice(&planes[2].1);
-                    }
+                    extend_rank_planes(rank_plane_bufs, &planes, name)?;
                 }
             }
-            for rank in 0..tp {
-                let mut p_refs: Vec<(&str, &[u8])> = Vec::new();
-                if !plane_names.is_empty() {
-                    p_refs.push((plane_names[0], &rank_p0[rank]));
-                }
-                if plane_names.len() > 1 {
-                    p_refs.push((plane_names[1], &rank_p1[rank]));
-                }
-                if plane_names.len() > 2 {
-                    p_refs.push((plane_names[2], &rank_p2[rank]));
-                }
-                writers[rank].add_tensor(
+            for (rank, writer) in writers.iter_mut().enumerate() {
+                let p_refs = assemble_plane_refs(&plane_names, &rank_planes, rank)?;
+                writer.add_tensor(
                     name,
                     target_dt,
                     vec![n_exp, out_rows, out_cols],
@@ -774,4 +761,43 @@ pub(super) fn quantize_gguf_model(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_plane_assembly_preserves_four_or_more_planes() {
+        let names: Vec<&'static str> = vec!["p0", "p1", "p2", "p3"];
+        let mut dst: Vec<Vec<u8>> = Vec::new();
+        let first: Vec<(&'static str, Vec<u8>)> = vec![
+            ("p0", vec![1]),
+            ("p1", vec![2, 2]),
+            ("p2", vec![3, 3, 3]),
+            ("p3", vec![4, 4, 4, 4]),
+        ];
+        extend_rank_planes(&mut dst, &first, "tensor").unwrap();
+        let second: Vec<(&'static str, Vec<u8>)> = vec![
+            ("p0", vec![5]),
+            ("p1", vec![6, 6]),
+            ("p2", vec![7, 7, 7]),
+            ("p3", vec![8, 8, 8, 8]),
+        ];
+        extend_rank_planes(&mut dst, &second, "tensor").unwrap();
+        assert_eq!(dst.len(), 4);
+        let by_rank = [dst.clone()];
+        let refs = assemble_plane_refs(&names, &by_rank, 0).unwrap();
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0].0, "p0");
+        assert_eq!(refs[0].1, &[1u8, 5]);
+        assert_eq!(refs[3].0, "p3");
+        assert_eq!(refs[3].1, &[4u8, 4, 4, 4, 8, 8, 8, 8]);
+
+        let mismatch = vec![("p0", vec![9]), ("p1", vec![10])];
+        assert!(extend_rank_planes(&mut dst, &mismatch, "tensor").is_err());
+        let mut empty_dst: Vec<Vec<u8>> = Vec::new();
+        assert!(extend_rank_planes(&mut empty_dst, &[], "empty_tensor").is_err());
+        assert!(assemble_plane_refs(&["p0", "p1"], &by_rank, 0).is_err());
+    }
 }

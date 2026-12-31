@@ -354,19 +354,6 @@ pub fn run_npu_bench(
         }
     }
 
-    let final_stats = session.stats();
-    println!(
-        "\nNPU stage stats  : zero_copy_ops={} quant_ops={} fused_ffn_ops={} cpu_moe_ops={} | pack_us={} handoff_us={} exec_us={} unpack_us={}",
-        final_stats.zero_copy_ops,
-        final_stats.quant_ops,
-        final_stats.fused_ffn_ops,
-        final_stats.cpu_moe_ops,
-        final_stats.pack_us,
-        final_stats.handoff_us,
-        final_stats.exec_us,
-        final_stats.unpack_us,
-    );
-
     // 3. Zero-copy GPU-buffer fast-path probe (e.g. AMD XDNA 2 dma-buf / hipHostRegister / PinnedHipStage + HIPRTC pack).
     if session.supports_f16_gemm() && probed.zero_copy != crate::core::NpuZeroCopyKind::None {
         let partial_zc = dev.empty_f32(128 * 1024);
@@ -453,6 +440,19 @@ pub fn run_npu_bench(
             }
         }
     }
+
+    let final_stats = session.stats();
+    println!(
+        "\nNPU stage stats  : zero_copy_ops={} quant_ops={} fused_ffn_ops={} cpu_moe_ops={} | pack_us={} handoff_us={} exec_us={} unpack_us={}",
+        final_stats.zero_copy_ops,
+        final_stats.quant_ops,
+        final_stats.fused_ffn_ops,
+        final_stats.cpu_moe_ops,
+        final_stats.pack_us,
+        final_stats.handoff_us,
+        final_stats.exec_us,
+        final_stats.unpack_us,
+    );
 
     if save_calibration {
         let cache_dir = stack

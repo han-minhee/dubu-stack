@@ -5,11 +5,12 @@ use crate::kv::KvDType;
 use crate::models::{ModelArch, ModelConfig};
 
 pub(super) fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecipe) {
+    let tp = tp.max(1);
     let gib = 1024.0 * 1024.0 * 1024.0;
     let h = config.hidden_size;
     let q_dim = config.q_dim();
     let kv_dim = config.kv_dim();
-    let vocab_tp = config.vocab_size / tp;
+    let vocab_tp = (config.vocab_size / tp).max(1);
 
     let emb_dt = recipe.tensor_dtype("token_embd.weight", None);
     let out_dt = recipe.tensor_dtype("output.weight", None);
@@ -684,7 +685,11 @@ pub(super) fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecip
                     recipe.tensor_dtype(&format!("{pfx}.ffn_down.weight"), Some(l)),
                 );
             } else {
-                let lat = hy.expert_latent_length.max(h);
+                let lat = if hy.expert_latent_length > 0 {
+                    hy.expert_latent_length
+                } else {
+                    h
+                };
                 let ex_inter = (config.expert_intermediate_size / tp).max(1);
                 let gate_dt = recipe.tensor_dtype(&format!("{pfx}.ffn_gate_exps.weight"), Some(l));
                 let up_dt = recipe.tensor_dtype(&format!("{pfx}.ffn_up_exps.weight"), Some(l));
@@ -706,8 +711,19 @@ pub(super) fn print_analysis(config: &ModelConfig, tp: usize, recipe: QuantRecip
                         + est_matrix_bytes(lat, ex_inter, down_dt));
                 if config.frontier.shared_intermediate_size > 0 {
                     let sh = (config.frontier.shared_intermediate_size / tp).max(1);
-                    sh_b += est_matrix_bytes(sh, h, DType::Q8_0) * 2
-                        + est_matrix_bytes(h, sh, DType::Q8_0);
+                    sh_b += est_matrix_bytes(
+                        sh,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_gate_shexp.weight"), Some(l)),
+                    ) + est_matrix_bytes(
+                        sh,
+                        h,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_up_shexp.weight"), Some(l)),
+                    ) + est_matrix_bytes(
+                        h,
+                        sh,
+                        recipe.tensor_dtype(&format!("{pfx}.ffn_down_shexp.weight"), Some(l)),
+                    );
                 }
                 f32_b += config.n_experts * (h + 1) * 4;
             }

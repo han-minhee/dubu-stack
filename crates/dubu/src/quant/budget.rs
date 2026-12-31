@@ -16,7 +16,7 @@ pub(super) fn est_matrix_bytes(rows: usize, cols: usize, dt: DType) -> usize {
         }
         DType::DQ4 => {
             let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
         }
         DType::DQ2
@@ -633,8 +633,9 @@ pub fn build_model_budget_plan_for_recipe(
                     ex_inter,
                     config.n_experts,
                 );
-                let sh = (config.frontier.shared_intermediate_size / tp).max(1);
-                if config.frontier.has_shared_expert && sh > 0 {
+                if config.frontier.has_shared_expert && config.frontier.shared_intermediate_size > 0
+                {
+                    let sh = (config.frontier.shared_intermediate_size / tp).max(1);
                     push_spec(format!("blk.{l}.ffn_gate_shexp.weight"), sh, h, 1);
                     push_spec(format!("blk.{l}.ffn_up_shexp.weight"), sh, h, 1);
                     push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
@@ -866,6 +867,121 @@ pub fn build_model_budget_plan_for_recipe(
                 push_spec(format!("blk.{l}.ffn_gate.weight"), inter, h, 1);
                 push_spec(format!("blk.{l}.ffn_up.weight"), inter, h, 1);
                 push_spec(format!("blk.{l}.ffn_down.weight"), h, inter, 1);
+            }
+        }
+    } else if config.arch == ModelArch::DeepSeekV41 {
+        let ds = &config.frontier.deepseek41;
+        let hc = ds.hc_mult.max(1);
+        let hc_mix = (2 + hc) * hc;
+        let nh_tp = (config.n_heads / tp).max(1);
+        let o_grp_tp = (ds.o_groups.max(1) / tp).max(1);
+        let hpg = (config.n_heads / ds.o_groups.max(1)).max(1);
+        let ex_inter = (config.expert_intermediate_size / tp).max(1);
+        for l in 0..n_layers {
+            push_spec(format!("blk.{l}.attn_q_a.weight"), ds.q_lora_rank, h, 1);
+            push_spec(
+                format!("blk.{l}.attn_q_b.weight"),
+                nh_tp * config.head_dim,
+                ds.q_lora_rank,
+                1,
+            );
+            push_spec(format!("blk.{l}.attn_kv.weight"), config.head_dim, h, 1);
+            push_spec(
+                format!("blk.{l}.attn_out_a.weight"),
+                ds.o_group_rank,
+                hpg * config.head_dim,
+                o_grp_tp,
+            );
+            push_spec(
+                format!("blk.{l}.attn_out_b.weight"),
+                h,
+                o_grp_tp * ds.o_group_rank,
+                1,
+            );
+            push_spec(format!("blk.{l}.hc_attn_fn.weight"), hc_mix, hc * h, 1);
+            push_spec(format!("blk.{l}.hc_ffn_fn.weight"), hc_mix, hc * h, 1);
+            let ratio = ds.csa2_compress_ratios.get(l).copied().unwrap_or(0);
+            if ratio > 0 {
+                let owns_comp = if !ds.csa2_comp_src.is_empty() {
+                    let comp_src = ds.csa2_comp_src.get(l).copied().unwrap_or(-1);
+                    comp_src < 0 || comp_src as usize == l
+                } else {
+                    let kv_src = ds.csa2_kv_src.get(l).copied().unwrap_or(-1);
+                    kv_src < 0 || kv_src as usize == l
+                };
+                if owns_comp {
+                    push_spec(
+                        format!("blk.{l}.attn_comp_wkv.weight"),
+                        config.head_dim,
+                        h,
+                        1,
+                    );
+                    push_spec(
+                        format!("blk.{l}.attn_comp_wgate.weight"),
+                        config.head_dim,
+                        h,
+                        1,
+                    );
+                    push_spec(
+                        format!("blk.{l}.indexer_attn_k.weight"),
+                        ds.csa2_indexer_dim,
+                        config.head_dim,
+                        1,
+                    );
+                }
+                push_spec(
+                    format!("blk.{l}.indexer_attn_q_b.weight"),
+                    ds.csa2_indexer_heads * ds.csa2_indexer_dim,
+                    ds.q_lora_rank,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.indexer_proj.weight"),
+                    ds.csa2_indexer_heads,
+                    h,
+                    1,
+                );
+            }
+            if ds.engram_layers.contains(&l) {
+                push_spec(format!("blk.{l}.engram_kv.weight"), (hc + 1) * h, 6144, 1);
+            }
+            if l < n_dense_lead || config.n_experts == 0 {
+                let inter = (config.intermediate_size / tp).max(1);
+                push_spec(format!("blk.{l}.ffn_gate.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_up.weight"), inter, h, 1);
+                push_spec(format!("blk.{l}.ffn_down.weight"), h, inter, 1);
+            } else {
+                push_spec(
+                    format!("blk.{l}.ffn_gate_inp.weight"),
+                    config.n_experts,
+                    h,
+                    1,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_gate_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_up_exps.weight"),
+                    ex_inter,
+                    h,
+                    config.n_experts,
+                );
+                push_spec(
+                    format!("blk.{l}.ffn_down_exps.weight"),
+                    h,
+                    ex_inter,
+                    config.n_experts,
+                );
+                if config.frontier.has_shared_expert && config.frontier.shared_intermediate_size > 0
+                {
+                    let sh = (config.frontier.shared_intermediate_size / tp).max(1);
+                    push_spec(format!("blk.{l}.ffn_gate_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_up_shexp.weight"), sh, h, 1);
+                    push_spec(format!("blk.{l}.ffn_down_shexp.weight"), h, sh, 1);
+                }
             }
         }
     } else {

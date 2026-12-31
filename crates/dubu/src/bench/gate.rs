@@ -13,6 +13,84 @@ use crate::bench::quant_metrics::{
 use crate::bench::schema::{BenchmarkRun, finite_or_zero};
 use crate::bench::stats::{McNemarResult, PairedBootstrapCi, mcnemar_exact};
 
+#[derive(Debug, Clone, Copy)]
+enum GateCmp {
+    Le,
+    Ge,
+}
+
+fn push_missing_check(
+    checks: &mut Vec<GateCheckResult>,
+    name: &str,
+    threshold: String,
+    detail: &str,
+) {
+    checks.push(GateCheckResult {
+        name: name.to_owned(),
+        measured: "missing".to_owned(),
+        threshold,
+        passed: false,
+        detail: detail.to_owned(),
+    });
+}
+
+fn push_non_finite_check(
+    checks: &mut Vec<GateCheckResult>,
+    name: &str,
+    threshold: String,
+    detail: &str,
+) {
+    checks.push(GateCheckResult {
+        name: name.to_owned(),
+        measured: "non-finite".to_owned(),
+        threshold,
+        passed: false,
+        detail: detail.to_owned(),
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_checked_metric(
+    checks: &mut Vec<GateCheckResult>,
+    name: &str,
+    metric: Option<f64>,
+    threshold: Option<f64>,
+    cmp: GateCmp,
+    measured: impl FnOnce(f64) -> String,
+    threshold_text: impl FnOnce(f64) -> String,
+    detail: impl FnOnce(f64) -> String,
+    missing_detail: &str,
+) {
+    let Some(th) = threshold else {
+        return;
+    };
+    let threshold = threshold_text(th);
+    let Some(value) = metric else {
+        push_missing_check(checks, name, threshold, missing_detail);
+        return;
+    };
+    if !value.is_finite() {
+        push_non_finite_check(
+            checks,
+            name,
+            threshold,
+            &format!("{name} metric is non-finite"),
+        );
+        return;
+    }
+    let passed = match cmp {
+        GateCmp::Le => value <= th,
+        GateCmp::Ge => value >= th,
+    };
+    checks.push(GateCheckResult {
+        name: name.to_owned(),
+        measured: measured(value),
+        threshold,
+        passed,
+        detail: detail(value),
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GatePreset {
@@ -311,206 +389,452 @@ pub fn compare_runs(
     });
 
     let perf_delta = compute_perf_delta(baseline, candidate);
-    if let (Some(pd), Some(min_slo)) = (&perf_delta, policy.min_slo_attainment_pct) {
-        let ok = pd.candidate_min_slo_attainment_pct >= min_slo;
-        gate_checks.push(GateCheckResult {
-            name: "perf_slo_attainment".to_owned(),
-            measured: format!("{:.2}%", pd.candidate_min_slo_attainment_pct),
-            threshold: format!(">= {:.2}%", min_slo),
-            passed: ok,
-            detail: "minimum SLO attainment across candidate performance cells".to_owned(),
-        });
-    }
+    push_checked_metric(
+        &mut gate_checks,
+        "perf_slo_attainment",
+        perf_delta
+            .as_ref()
+            .map(|pd| pd.candidate_min_slo_attainment_pct),
+        policy.min_slo_attainment_pct,
+        GateCmp::Ge,
+        |v| format!("{v:.2}%"),
+        |t| format!(">= {t:.2}%"),
+        |_| "minimum SLO attainment across candidate performance cells".to_owned(),
+        "performance SLO attainment metric missing",
+    );
 
     let quant_delta = compute_quant_delta(baseline, candidate);
-    if let Some(qd) = &quant_delta {
-        if let Some(max_ppl) = policy.max_ppl_rel_increase
-            && qd.baseline_ppl > 0.0
-            && qd.candidate_ppl > 0.0
-        {
-            let ok = qd.ppl_rel_increase <= max_ppl;
-            gate_checks.push(GateCheckResult {
-                name: "quant_ppl_rel_increase".to_owned(),
-                measured: format!("{:+.3}%", qd.ppl_rel_increase * 100.0),
-                threshold: format!("<= +{:.2}%", max_ppl * 100.0),
-                passed: ok,
-                detail: format!(
-                    "overall PPL {:.4} -> {:.4}",
-                    qd.baseline_ppl, qd.candidate_ppl
-                ),
-            });
-        }
-        if let (Some((dom, worst_rel)), Some(max_dom_ppl)) =
-            (&qd.worst_domain_ppl_rel, policy.max_domain_ppl_rel_increase)
-        {
-            gate_checks.push(GateCheckResult {
-                name: "quant_domain_ppl_rel_increase".to_owned(),
-                measured: format!("{dom}: {:+.3}%", worst_rel * 100.0),
-                threshold: format!("<= +{:.2}%", max_dom_ppl * 100.0),
-                passed: *worst_rel <= max_dom_ppl,
-                detail: "worst single-domain relative PPL increase".to_owned(),
-            });
-        }
-        if let (Some(kld), Some(max_kld)) = (qd.kld_mean, policy.max_kld_mean) {
-            gate_checks.push(GateCheckResult {
-                name: "quant_kld_mean".to_owned(),
-                measured: format!("{kld:.6}"),
-                threshold: format!("<= {max_kld:.6}"),
-                passed: kld <= max_kld,
-                detail: "mean forward KL divergence vs reference logits".to_owned(),
-            });
-        }
-        if let (Some(kld95), Some(max_kld95)) = (qd.kld_p95, policy.max_kld_p95) {
-            gate_checks.push(GateCheckResult {
-                name: "quant_kld_p95".to_owned(),
-                measured: format!("{kld95:.6}"),
-                threshold: format!("<= {max_kld95:.6}"),
-                passed: kld95 <= max_kld95,
-                detail: "95th percentile tail KL divergence".to_owned(),
-            });
-        }
-        if let (Some(kld99), Some(max_kld99)) = (qd.kld_p99, policy.max_kld_p99) {
-            gate_checks.push(GateCheckResult {
-                name: "quant_kld_p99".to_owned(),
-                measured: format!("{kld99:.6}"),
-                threshold: format!("<= {max_kld99:.6}"),
-                passed: kld99 <= max_kld99,
-                detail: "99th percentile tail KL divergence".to_owned(),
-            });
-        }
-        if let (Some(kld_max), Some(max_kld_max)) = (qd.kld_max, policy.max_kld_max) {
-            gate_checks.push(GateCheckResult {
-                name: "quant_kld_max".to_owned(),
-                measured: format!("{kld_max:.6}"),
-                threshold: format!("<= {max_kld_max:.6}"),
-                passed: kld_max <= max_kld_max,
-                detail: "maximum single-token forward KL divergence outlier".to_owned(),
-            });
-        }
-        if let (Some(flip), Some(max_flip)) = (qd.top1_flip_rate, policy.max_top1_flip_rate) {
-            gate_checks.push(GateCheckResult {
-                name: "quant_top1_flip_rate".to_owned(),
-                measured: format!("{:.2}%", flip * 100.0),
-                threshold: format!("<= {:.2}%", max_flip * 100.0),
-                passed: flip <= max_flip,
-                detail: "fraction of tokens whose argmax decision flipped".to_owned(),
-            });
-        }
-        if let (Some(ga), Some(min_exact)) = (&qd.greedy_agreement, policy.min_greedy_exact_match) {
-            gate_checks.push(GateCheckResult {
-                name: "quant_greedy_exact_match".to_owned(),
-                measured: format!("{:.2}%", ga.exact_match_rate * 100.0),
-                threshold: format!(">= {:.2}%", min_exact * 100.0),
-                passed: ga.exact_match_rate >= min_exact,
-                detail: format!(
-                    "mean prefix {:.1} tok, token agreement {:.1}%",
-                    ga.mean_prefix_match_tokens,
-                    ga.token_level_agreement * 100.0
-                ),
-            });
+    if let Some(max_ppl) = policy.max_ppl_rel_increase {
+        let threshold = format!("<= +{:.2}%", max_ppl * 100.0);
+        let name = "quant_ppl_rel_increase";
+        match &quant_delta {
+            None => push_missing_check(
+                &mut gate_checks,
+                name,
+                threshold,
+                "quant fidelity metrics missing",
+            ),
+            Some(qd) => {
+                let inputs_ok = qd.baseline_ppl.is_finite()
+                    && qd.baseline_ppl > 0.0
+                    && qd.candidate_ppl.is_finite()
+                    && qd.candidate_ppl > 0.0;
+                if !inputs_ok || !qd.ppl_rel_increase.is_finite() {
+                    gate_checks.push(GateCheckResult {
+                        name: name.to_owned(),
+                        measured: if inputs_ok {
+                            "non-finite".to_owned()
+                        } else {
+                            "invalid".to_owned()
+                        },
+                        threshold,
+                        passed: false,
+                        detail: format!(
+                            "overall PPL {:.4} -> {:.4}",
+                            qd.baseline_ppl, qd.candidate_ppl
+                        ),
+                    });
+                } else {
+                    gate_checks.push(GateCheckResult {
+                        name: name.to_owned(),
+                        measured: format!("{:+.3}%", qd.ppl_rel_increase * 100.0),
+                        threshold,
+                        passed: qd.ppl_rel_increase <= max_ppl,
+                        detail: format!(
+                            "overall PPL {:.4} -> {:.4}",
+                            qd.baseline_ppl, qd.candidate_ppl
+                        ),
+                    });
+                }
+            }
         }
     }
+    if let Some(max_dom_ppl) = policy.max_domain_ppl_rel_increase {
+        let threshold = format!("<= +{:.2}%", max_dom_ppl * 100.0);
+        let name = "quant_domain_ppl_rel_increase";
+        match &quant_delta {
+            None => push_missing_check(
+                &mut gate_checks,
+                name,
+                threshold,
+                "quant fidelity metrics missing",
+            ),
+            Some(qd) => {
+                if let Some((dom, _)) = qd
+                    .per_domain_ppl_rel
+                    .iter()
+                    .find(|(_, rel)| !rel.is_finite())
+                {
+                    push_non_finite_check(
+                        &mut gate_checks,
+                        name,
+                        threshold,
+                        &format!("domain {dom} PPL ratio is non-finite"),
+                    );
+                } else if let Some((dom, worst_rel)) = &qd.worst_domain_ppl_rel {
+                    if !worst_rel.is_finite() {
+                        push_non_finite_check(
+                            &mut gate_checks,
+                            name,
+                            threshold,
+                            &format!("domain {dom} PPL ratio is non-finite"),
+                        );
+                    } else {
+                        gate_checks.push(GateCheckResult {
+                            name: name.to_owned(),
+                            measured: format!("{dom}: {:+.3}%", worst_rel * 100.0),
+                            threshold,
+                            passed: *worst_rel <= max_dom_ppl,
+                            detail: "worst single-domain relative PPL increase".to_owned(),
+                        });
+                    }
+                } else {
+                    push_missing_check(
+                        &mut gate_checks,
+                        name,
+                        threshold,
+                        "no domain PPL metrics available",
+                    );
+                }
+            }
+        }
+    }
+    let quant_metric =
+        |f: fn(&QuantDelta) -> Option<f64>| -> Option<f64> { quant_delta.as_ref().and_then(f) };
+    push_checked_metric(
+        &mut gate_checks,
+        "quant_kld_mean",
+        quant_metric(|qd| qd.kld_mean),
+        policy.max_kld_mean,
+        GateCmp::Le,
+        |v| format!("{v:.6}"),
+        |t| format!("<= {t:.6}"),
+        |_| "mean forward KL divergence vs reference logits".to_owned(),
+        "mean KLD metric missing",
+    );
+    push_checked_metric(
+        &mut gate_checks,
+        "quant_kld_p95",
+        quant_metric(|qd| qd.kld_p95),
+        policy.max_kld_p95,
+        GateCmp::Le,
+        |v| format!("{v:.6}"),
+        |t| format!("<= {t:.6}"),
+        |_| "95th percentile tail KL divergence".to_owned(),
+        "KLD p95 metric missing",
+    );
+    push_checked_metric(
+        &mut gate_checks,
+        "quant_kld_p99",
+        quant_metric(|qd| qd.kld_p99),
+        policy.max_kld_p99,
+        GateCmp::Le,
+        |v| format!("{v:.6}"),
+        |t| format!("<= {t:.6}"),
+        |_| "99th percentile tail KL divergence".to_owned(),
+        "KLD p99 metric missing",
+    );
+    push_checked_metric(
+        &mut gate_checks,
+        "quant_kld_max",
+        quant_metric(|qd| qd.kld_max),
+        policy.max_kld_max,
+        GateCmp::Le,
+        |v| format!("{v:.6}"),
+        |t| format!("<= {t:.6}"),
+        |_| "maximum single-token forward KL divergence outlier".to_owned(),
+        "max KLD metric missing",
+    );
+    push_checked_metric(
+        &mut gate_checks,
+        "quant_top1_flip_rate",
+        quant_metric(|qd| qd.top1_flip_rate),
+        policy.max_top1_flip_rate,
+        GateCmp::Le,
+        |v| format!("{:.2}%", v * 100.0),
+        |t| format!("<= {:.2}%", t * 100.0),
+        |_| "fraction of tokens whose argmax decision flipped".to_owned(),
+        "top-1 flip rate metric missing",
+    );
+    push_checked_metric(
+        &mut gate_checks,
+        "quant_greedy_exact_match",
+        quant_delta
+            .as_ref()
+            .and_then(|qd| qd.greedy_agreement.as_ref())
+            .map(|ga| ga.exact_match_rate),
+        policy.min_greedy_exact_match,
+        GateCmp::Ge,
+        |v| format!("{:.2}%", v * 100.0),
+        |t| format!(">= {:.2}%", t * 100.0),
+        |_| {
+            quant_delta
+                .as_ref()
+                .and_then(|qd| qd.greedy_agreement.as_ref())
+                .map_or_else(
+                    || "no greedy trajectories compared".to_owned(),
+                    |ga| {
+                        format!(
+                            "mean prefix {:.1} tok, token agreement {:.1}%",
+                            ga.mean_prefix_match_tokens,
+                            ga.token_level_agreement * 100.0
+                        )
+                    },
+                )
+        },
+        "greedy exact-match agreement metric missing",
+    );
 
     let behavioral_delta = match (&baseline.behavioral, &candidate.behavioral) {
         (Some(b), Some(c)) => {
             let cmp = compare_behavioral(b, c);
             if let Some(max_drop) = policy.max_behavioral_drop_pp {
-                let drop = (-cmp.overall.net_delta_pp).max(0.0);
-                gate_checks.push(GateCheckResult {
-                    name: "behavioral_overall_drop".to_owned(),
-                    measured: format!("{:+.2} pp", cmp.overall.net_delta_pp),
-                    threshold: format!("drop <= {max_drop:.2} pp"),
-                    passed: drop <= max_drop,
-                    detail: format!(
-                        "McNemar p={:.4}, pass->fail={}, fail->pass={}",
-                        cmp.overall.exact_p_value,
-                        cmp.overall.pass_to_fail,
-                        cmp.overall.fail_to_pass
+                let threshold = format!("drop <= {max_drop:.2} pp");
+                if !cmp.overall.net_delta_pp.is_finite() {
+                    push_non_finite_check(
+                        &mut gate_checks,
+                        "behavioral_overall_drop",
+                        threshold,
+                        "behavioral overall net delta is non-finite",
+                    );
+                } else {
+                    let drop = (-cmp.overall.net_delta_pp).max(0.0);
+                    gate_checks.push(GateCheckResult {
+                        name: "behavioral_overall_drop".to_owned(),
+                        measured: format!("{:+.2} pp", cmp.overall.net_delta_pp),
+                        threshold,
+                        passed: drop <= max_drop,
+                        detail: format!(
+                            "McNemar p={:.4}, pass->fail={}, fail->pass={}",
+                            cmp.overall.exact_p_value,
+                            cmp.overall.pass_to_fail,
+                            cmp.overall.fail_to_pass
+                        ),
+                    });
+                }
+            }
+            if let Some(max_r_drop) = policy.max_ruler_drop_pp {
+                let threshold = format!("drop <= {max_r_drop:.2} pp");
+                match cmp.per_category.get("ruler") {
+                    None => push_missing_check(
+                        &mut gate_checks,
+                        "behavioral_ruler_drop",
+                        threshold,
+                        "ruler behavioral category missing",
                     ),
-                });
+                    Some(ruler_m) if !ruler_m.net_delta_pp.is_finite() => {
+                        push_non_finite_check(
+                            &mut gate_checks,
+                            "behavioral_ruler_drop",
+                            threshold,
+                            "ruler behavioral net delta is non-finite",
+                        );
+                    }
+                    Some(ruler_m) => {
+                        let drop = (-ruler_m.net_delta_pp).max(0.0);
+                        gate_checks.push(GateCheckResult {
+                            name: "behavioral_ruler_drop".to_owned(),
+                            measured: format!("{:+.2} pp", ruler_m.net_delta_pp),
+                            threshold,
+                            passed: drop <= max_r_drop,
+                            detail: format!(
+                                "RULER long-context flip rate {:.2}%",
+                                ruler_m.flip_rate * 100.0
+                            ),
+                        });
+                    }
+                }
             }
-            if let (Some(ruler_m), Some(max_r_drop)) =
-                (cmp.per_category.get("ruler"), policy.max_ruler_drop_pp)
-            {
-                let drop = (-ruler_m.net_delta_pp).max(0.0);
-                gate_checks.push(GateCheckResult {
-                    name: "behavioral_ruler_drop".to_owned(),
-                    measured: format!("{:+.2} pp", ruler_m.net_delta_pp),
-                    threshold: format!("drop <= {max_r_drop:.2} pp"),
-                    passed: drop <= max_r_drop,
-                    detail: format!(
-                        "RULER long-context flip rate {:.2}%",
-                        ruler_m.flip_rate * 100.0
+            if let Some(max_j_drop) = policy.max_json_schema_drop_pp {
+                let threshold = format!("drop <= {max_j_drop:.2} pp");
+                match cmp.per_category.get("json_schema") {
+                    None => push_missing_check(
+                        &mut gate_checks,
+                        "behavioral_json_schema_drop",
+                        threshold,
+                        "json_schema behavioral category missing",
                     ),
-                });
+                    Some(json_m) if !json_m.net_delta_pp.is_finite() => {
+                        push_non_finite_check(
+                            &mut gate_checks,
+                            "behavioral_json_schema_drop",
+                            threshold,
+                            "json_schema behavioral net delta is non-finite",
+                        );
+                    }
+                    Some(json_m) => {
+                        let drop = (-json_m.net_delta_pp).max(0.0);
+                        gate_checks.push(GateCheckResult {
+                            name: "behavioral_json_schema_drop".to_owned(),
+                            measured: format!("{:+.2} pp", json_m.net_delta_pp),
+                            threshold,
+                            passed: drop <= max_j_drop,
+                            detail: "strict raw JSON schema adherence".to_owned(),
+                        });
+                    }
+                }
             }
-            if let (Some(json_m), Some(max_j_drop)) = (
-                cmp.per_category.get("json_schema"),
-                policy.max_json_schema_drop_pp,
-            ) {
-                let drop = (-json_m.net_delta_pp).max(0.0);
-                gate_checks.push(GateCheckResult {
-                    name: "behavioral_json_schema_drop".to_owned(),
-                    measured: format!("{:+.2} pp", json_m.net_delta_pp),
-                    threshold: format!("drop <= {max_j_drop:.2} pp"),
-                    passed: drop <= max_j_drop,
-                    detail: "strict raw JSON schema adherence".to_owned(),
-                });
-            }
-            if let (Some(tool_m), Some(max_t_drop)) = (
-                cmp.per_category.get("tool_call"),
-                policy.max_tool_call_drop_pp,
-            ) {
-                let drop = (-tool_m.net_delta_pp).max(0.0);
-                gate_checks.push(GateCheckResult {
-                    name: "behavioral_tool_call_drop".to_owned(),
-                    measured: format!("{:+.2} pp", tool_m.net_delta_pp),
-                    threshold: format!("drop <= {max_t_drop:.2} pp"),
-                    passed: drop <= max_t_drop,
-                    detail: "strict function/tool-call payload adherence".to_owned(),
-                });
+            if let Some(max_t_drop) = policy.max_tool_call_drop_pp {
+                let threshold = format!("drop <= {max_t_drop:.2} pp");
+                match cmp.per_category.get("tool_call") {
+                    None => push_missing_check(
+                        &mut gate_checks,
+                        "behavioral_tool_call_drop",
+                        threshold,
+                        "tool_call behavioral category missing",
+                    ),
+                    Some(tool_m) if !tool_m.net_delta_pp.is_finite() => {
+                        push_non_finite_check(
+                            &mut gate_checks,
+                            "behavioral_tool_call_drop",
+                            threshold,
+                            "tool_call behavioral net delta is non-finite",
+                        );
+                    }
+                    Some(tool_m) => {
+                        let drop = (-tool_m.net_delta_pp).max(0.0);
+                        gate_checks.push(GateCheckResult {
+                            name: "behavioral_tool_call_drop".to_owned(),
+                            measured: format!("{:+.2} pp", tool_m.net_delta_pp),
+                            threshold,
+                            passed: drop <= max_t_drop,
+                            detail: "strict function/tool-call payload adherence".to_owned(),
+                        });
+                    }
+                }
             }
             if let Some(max_degen) = policy.max_degeneracy_rate {
-                gate_checks.push(GateCheckResult {
-                    name: "behavioral_degeneracy_rate".to_owned(),
-                    measured: format!("{:.2}%", c.degeneracy_rate * 100.0),
-                    threshold: format!("<= {:.2}%", max_degen * 100.0),
-                    passed: c.degeneracy_rate <= max_degen,
-                    detail: format!(
-                        "{}/{} candidate behavioral outputs flagged degenerate",
-                        c.degeneracy_count, c.total_tasks
-                    ),
-                });
+                let threshold = format!("<= {:.2}%", max_degen * 100.0);
+                if !c.degeneracy_rate.is_finite() {
+                    push_non_finite_check(
+                        &mut gate_checks,
+                        "behavioral_degeneracy_rate",
+                        threshold,
+                        "candidate behavioral degeneracy rate is non-finite",
+                    );
+                } else {
+                    gate_checks.push(GateCheckResult {
+                        name: "behavioral_degeneracy_rate".to_owned(),
+                        measured: format!("{:.2}%", c.degeneracy_rate * 100.0),
+                        threshold,
+                        passed: c.degeneracy_rate <= max_degen,
+                        detail: format!(
+                            "{}/{} candidate behavioral outputs flagged degenerate",
+                            c.degeneracy_count, c.total_tasks
+                        ),
+                    });
+                }
             }
             Some(cmp)
         }
-        _ => None,
+        _ => {
+            if policy.max_behavioral_drop_pp.is_some() {
+                push_missing_check(
+                    &mut gate_checks,
+                    "behavioral_overall_drop",
+                    "drop <= behavioral suite".to_owned(),
+                    "behavioral suite results missing",
+                );
+            }
+            if let Some(max_r_drop) = policy.max_ruler_drop_pp {
+                push_missing_check(
+                    &mut gate_checks,
+                    "behavioral_ruler_drop",
+                    format!("drop <= {max_r_drop:.2} pp"),
+                    "behavioral suite results missing",
+                );
+            }
+            if let Some(max_j_drop) = policy.max_json_schema_drop_pp {
+                push_missing_check(
+                    &mut gate_checks,
+                    "behavioral_json_schema_drop",
+                    format!("drop <= {max_j_drop:.2} pp"),
+                    "behavioral suite results missing",
+                );
+            }
+            if let Some(max_t_drop) = policy.max_tool_call_drop_pp {
+                push_missing_check(
+                    &mut gate_checks,
+                    "behavioral_tool_call_drop",
+                    format!("drop <= {max_t_drop:.2} pp"),
+                    "behavioral suite results missing",
+                );
+            }
+            if let Some(max_degen) = policy.max_degeneracy_rate {
+                push_missing_check(
+                    &mut gate_checks,
+                    "behavioral_degeneracy_rate",
+                    format!("<= {:.2}%", max_degen * 100.0),
+                    "behavioral suite results missing",
+                );
+            }
+            None
+        }
     };
 
     let external_deltas = compute_external_deltas(baseline, candidate);
     if let Some(max_ext_drop) = policy.max_external_drop_pp {
+        if external_deltas.is_empty() {
+            push_missing_check(
+                &mut gate_checks,
+                "external_metrics_present",
+                format!("drop <= {max_ext_drop:.2} pp"),
+                "no matched external harness metrics available",
+            );
+        }
         for ext in &external_deltas {
+            let check_name = format!("ext_{}_{}", ext.suite_name, ext.metric_name);
             if ext.metric_name.starts_with("ppl_") {
-                if ext.baseline > 0.0 {
-                    let rel = (ext.candidate / ext.baseline) - 1.0;
-                    let limit = policy.max_ppl_rel_increase.unwrap_or(0.01);
+                let limit = policy.max_ppl_rel_increase.unwrap_or(0.01);
+                let threshold = format!("<= +{:.2}%", limit * 100.0);
+                let inputs_ok =
+                    ext.baseline.is_finite() && ext.baseline > 0.0 && ext.candidate.is_finite();
+                if !inputs_ok {
                     gate_checks.push(GateCheckResult {
-                        name: format!("ext_{}_{}", ext.suite_name, ext.metric_name),
-                        measured: format!("{:+.3}%", rel * 100.0),
-                        threshold: format!("<= +{:.2}%", limit * 100.0),
-                        passed: rel <= limit,
+                        name: check_name,
+                        measured: "invalid".to_owned(),
+                        threshold,
+                        passed: false,
+                        detail: format!("{:.4} -> {:.4}", ext.baseline, ext.candidate),
+                    });
+                } else {
+                    let rel = (ext.candidate / ext.baseline) - 1.0;
+                    if !rel.is_finite() {
+                        push_non_finite_check(
+                            &mut gate_checks,
+                            &check_name,
+                            threshold,
+                            &format!("{:.4} -> {:.4}", ext.baseline, ext.candidate),
+                        );
+                    } else {
+                        gate_checks.push(GateCheckResult {
+                            name: check_name,
+                            measured: format!("{:+.3}%", rel * 100.0),
+                            threshold,
+                            passed: rel <= limit,
+                            detail: format!("{:.4} -> {:.4}", ext.baseline, ext.candidate),
+                        });
+                    }
+                }
+            } else {
+                let threshold = format!("drop <= {max_ext_drop:.2} pp");
+                if !ext.delta_pp.is_finite() {
+                    push_non_finite_check(
+                        &mut gate_checks,
+                        &check_name,
+                        threshold,
+                        &format!("{:.4} -> {:.4}", ext.baseline, ext.candidate),
+                    );
+                } else {
+                    let drop = (-ext.delta_pp).max(0.0);
+                    gate_checks.push(GateCheckResult {
+                        name: check_name,
+                        measured: format!("{:+.2} pp", ext.delta_pp),
+                        threshold,
+                        passed: drop <= max_ext_drop,
                         detail: format!("{:.4} -> {:.4}", ext.baseline, ext.candidate),
                     });
                 }
-            } else {
-                let drop = (-ext.delta_pp).max(0.0);
-                gate_checks.push(GateCheckResult {
-                    name: format!("ext_{}_{}", ext.suite_name, ext.metric_name),
-                    measured: format!("{:+.2} pp", ext.delta_pp),
-                    threshold: format!("drop <= {max_ext_drop:.2} pp"),
-                    passed: drop <= max_ext_drop,
-                    detail: format!("{:.4} -> {:.4}", ext.baseline, ext.candidate),
-                });
             }
         }
     }
@@ -519,35 +843,38 @@ pub fn compare_runs(
         (Some(b), Some(c)) => Some(compare_layer_suites(b, c)),
         _ => None,
     };
-    if let Some(ref c_layers) = candidate.layers {
-        if let (Some(worst), Some(max_rel)) = (c_layers.worst_layer_rel_l2, policy.max_layer_rel_l2)
-        {
-            gate_checks.push(GateCheckResult {
-                name: "layer_worst_rel_l2".to_owned(),
-                measured: format!("{worst:.5}"),
-                threshold: format!("<= {max_rel:.5}"),
-                passed: worst <= max_rel,
-                detail: format!(
-                    "worst relative L2 drift across {} captured layers",
-                    c_layers.layer_drift.len()
-                ),
-            });
-        }
-        if let (Some(min_sqnr), Some(req_sqnr)) =
-            (c_layers.min_layer_sqnr_db, policy.min_layer_sqnr_db)
-        {
-            gate_checks.push(GateCheckResult {
-                name: "layer_min_sqnr_db".to_owned(),
-                measured: format!("{min_sqnr:.2} dB"),
-                threshold: format!(">= {req_sqnr:.2} dB"),
-                passed: min_sqnr >= req_sqnr,
-                detail: format!(
-                    "minimum layer SQNR across {} captured layers",
-                    c_layers.layer_drift.len()
-                ),
-            });
-        }
-    }
+    push_checked_metric(
+        &mut gate_checks,
+        "layer_worst_rel_l2",
+        candidate.layers.as_ref().and_then(|l| l.worst_layer_rel_l2),
+        policy.max_layer_rel_l2,
+        GateCmp::Le,
+        |v| format!("{v:.5}"),
+        |t| format!("<= {t:.5}"),
+        |_| {
+            format!(
+                "worst relative L2 drift across {} captured layers",
+                candidate.layers.as_ref().map_or(0, |l| l.layer_drift.len())
+            )
+        },
+        "layer relative L2 drift metric missing",
+    );
+    push_checked_metric(
+        &mut gate_checks,
+        "layer_min_sqnr_db",
+        candidate.layers.as_ref().and_then(|l| l.min_layer_sqnr_db),
+        policy.min_layer_sqnr_db,
+        GateCmp::Ge,
+        |v| format!("{v:.2} dB"),
+        |t| format!(">= {t:.2} dB"),
+        |_| {
+            format!(
+                "minimum layer SQNR across {} captured layers",
+                candidate.layers.as_ref().map_or(0, |l| l.layer_drift.len())
+            )
+        },
+        "layer minimum SQNR metric missing",
+    );
 
     let reasoning_delta = merge_reasoning_comparisons(
         quant_delta
@@ -854,24 +1181,22 @@ fn compute_perf_delta(base: &BenchmarkRun, cand: &BenchmarkRun) -> Option<PerfDe
     let (Some(bp), Some(cp)) = (&base.perf, &cand.perf) else {
         return None;
     };
-    let ratio = |num: f64, den: f64| -> f64 {
-        if den > 0.0 && num.is_finite() {
-            finite_or_zero(num / den)
-        } else {
-            1.0
-        }
-    };
+    let ratio = |num: f64, den: f64| -> f64 { if den > 0.0 { num / den } else { f64::NAN } };
     let memory_ratio = match (&base.memory, &cand.memory) {
-        (Some(bm), Some(cm)) if bm.gpu_weight_bytes > 0 => Some(finite_or_zero(
-            cm.gpu_weight_bytes as f64 / bm.gpu_weight_bytes as f64,
-        )),
+        (Some(bm), Some(cm)) if bm.gpu_weight_bytes > 0 => {
+            Some(cm.gpu_weight_bytes as f64 / bm.gpu_weight_bytes as f64)
+        }
         _ => None,
     };
-    let candidate_min_slo_attainment_pct = cp
-        .cells
-        .iter()
-        .map(|c| c.slo_attainment_pct)
-        .fold(100.0f64, f64::min);
+    let candidate_min_slo_attainment_pct =
+        if cp.cells.is_empty() || cp.cells.iter().any(|c| !c.slo_attainment_pct.is_finite()) {
+            f64::NAN
+        } else {
+            cp.cells
+                .iter()
+                .map(|c| c.slo_attainment_pct)
+                .fold(f64::INFINITY, f64::min)
+        };
     Some(PerfDelta {
         decode_speedup: ratio(cp.headline_decode_tok_s, bp.headline_decode_tok_s),
         prefill_speedup: ratio(cp.headline_prefill_tok_s, bp.headline_prefill_tok_s),
@@ -879,7 +1204,7 @@ fn compute_perf_delta(base: &BenchmarkRun, cand: &BenchmarkRun) -> Option<PerfDe
         itl_p95_ratio: ratio(cp.headline_itl_p95_ms, bp.headline_itl_p95_ms),
         goodput_ratio: ratio(cp.headline_goodput_req_s, bp.headline_goodput_req_s),
         memory_ratio,
-        candidate_min_slo_attainment_pct: finite_or_zero(candidate_min_slo_attainment_pct),
+        candidate_min_slo_attainment_pct,
     })
 }
 
@@ -888,20 +1213,23 @@ fn compute_quant_delta(base: &BenchmarkRun, cand: &BenchmarkRun) -> Option<Quant
         return None;
     };
     let ppl_rel_increase = if bq.overall_ppl > 0.0 && cq.overall_ppl > 0.0 {
-        finite_or_zero((cq.overall_ppl / bq.overall_ppl) - 1.0)
+        (cq.overall_ppl / bq.overall_ppl) - 1.0
     } else {
-        0.0
+        f64::NAN
     };
     let mut per_domain_ppl_rel = BTreeMap::new();
     let mut worst_domain_ppl_rel: Option<(String, f64)> = None;
     for (dom, cm) in &cq.domains {
-        if let Some(bm) = bq.domains.get(dom)
-            && bm.ppl > 0.0
-        {
-            let rel = finite_or_zero((cm.ppl / bm.ppl) - 1.0);
-            if worst_domain_ppl_rel
-                .as_ref()
-                .is_none_or(|(_, best)| rel > *best)
+        if let Some(bm) = bq.domains.get(dom) {
+            let rel = if bm.ppl > 0.0 && cm.ppl > 0.0 {
+                (cm.ppl / bm.ppl) - 1.0
+            } else {
+                f64::NAN
+            };
+            if rel.is_finite()
+                && worst_domain_ppl_rel
+                    .as_ref()
+                    .is_none_or(|(_, best)| rel > *best)
             {
                 worst_domain_ppl_rel = Some((dom.clone(), rel));
             }
@@ -960,11 +1288,244 @@ fn compute_external_deltas(base: &BenchmarkRun, cand: &BenchmarkRun) -> Vec<Exte
                     metric_name: metric_name.clone(),
                     baseline: b_val,
                     candidate: c_val,
-                    delta_pp: finite_or_zero((c_val - b_val) * scale),
+                    delta_pp: (c_val - b_val) * scale,
                     mcnemar: mcnemar.clone(),
                 });
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::external::{ExternalHarnessKind, ExternalHarnessResult};
+    use crate::bench::quant_metrics::{DomainQuantMetrics, QuantFidelityResult};
+    use crate::bench::schema::RunProvenance;
+
+    fn minimal_policy() -> GatePolicy {
+        GatePolicy {
+            name: "test".to_owned(),
+            max_ppl_rel_increase: None,
+            max_domain_ppl_rel_increase: None,
+            max_kld_mean: None,
+            max_kld_p95: None,
+            max_kld_p99: None,
+            max_kld_max: None,
+            max_top1_flip_rate: None,
+            min_greedy_exact_match: None,
+            max_ruler_drop_pp: None,
+            max_behavioral_drop_pp: None,
+            max_json_schema_drop_pp: None,
+            max_tool_call_drop_pp: None,
+            max_degeneracy_rate: None,
+            max_external_drop_pp: None,
+            min_slo_attainment_pct: None,
+            max_layer_rel_l2: None,
+            min_layer_sqnr_db: None,
+            allow_kv_change: false,
+            allow_engine_change: false,
+            allow_backend_change: false,
+        }
+    }
+
+    fn provenance() -> RunProvenance {
+        RunProvenance {
+            engine_kind: "dubu-engine-native".to_owned(),
+            engine_version: "test".to_owned(),
+            model_id: "test-model".to_owned(),
+            model_path: None,
+            model_sha256: None,
+            model_file_bytes: Some(1024),
+            arch: Some("Llama".to_owned()),
+            quant_recipe: None,
+            effective_bpw: Some(4.25),
+            kv_dtype: Some("Q8".to_owned()),
+            max_context_len: Some(4096),
+            repack_soa: Some(true),
+            tokenizer_sha256: Some("tok".to_owned()),
+            vocab_size: Some(64),
+            chat_template_sha256: Some("chat".to_owned()),
+            backend: "cpu".to_owned(),
+            device_name: "test".to_owned(),
+            device_fingerprint: None,
+            peak_bandwidth_gbs: None,
+            dist_mode: "None".to_owned(),
+            world_size: 1,
+            transport: None,
+            corpus_sha256: BTreeMap::new(),
+        }
+    }
+
+    fn run(label: &str) -> BenchmarkRun {
+        BenchmarkRun::new(label, provenance())
+    }
+
+    fn quant_result(ppl: f64) -> QuantFidelityResult {
+        QuantFidelityResult {
+            ref_logits_path: None,
+            ref_model_id: None,
+            total_tokens_scored: 16,
+            overall_ppl: ppl,
+            overall_ppl_se: 0.01,
+            overall_mean_nll: 1.0,
+            overall_nll_se: 0.01,
+            overall_entropy_nats: 1.0,
+            all_chunk_nlls: Vec::new(),
+            overall_ref_cmp: None,
+            domains: BTreeMap::new(),
+            greedy_trajectories: Vec::new(),
+        }
+    }
+
+    fn domain_metrics(domain: &str, ppl: f64) -> DomainQuantMetrics {
+        DomainQuantMetrics {
+            domain: domain.to_owned(),
+            corpus_sha256: "hash".to_owned(),
+            chunks_scored: 1,
+            tokens_scored: 16,
+            ppl,
+            ppl_se: 0.01,
+            mean_nll: 1.0,
+            nll_se: 0.01,
+            mean_entropy_nats: 1.0,
+            chunk_nlls: Vec::new(),
+            ref_cmp: None,
+        }
+    }
+
+    fn external_result(metrics: BTreeMap<String, f64>) -> ExternalHarnessResult {
+        ExternalHarnessResult {
+            kind: ExternalHarnessKind::LmEval,
+            source_path: "test.json".to_owned(),
+            source_sha256: "sha".to_owned(),
+            suite_name: "lm-eval".to_owned(),
+            headline_metrics: metrics,
+            task_outcomes: BTreeMap::new(),
+        }
+    }
+
+    fn check<'a>(report: &'a ComparisonReport, name: &str) -> &'a GateCheckResult {
+        report
+            .gate_checks
+            .iter()
+            .find(|g| g.name == name)
+            .unwrap_or_else(|| panic!("missing gate check {name}: {:?}", report.gate_checks))
+    }
+
+    #[test]
+    fn non_finite_metrics_fail_closed() {
+        let baseline = run("base");
+        let mut candidate = run("cand");
+
+        for bad_ppl in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut b = baseline.clone();
+            b.quant = Some(quant_result(5.0));
+            candidate.quant = Some(quant_result(bad_ppl));
+            let mut policy = minimal_policy();
+            policy.max_ppl_rel_increase = Some(0.01);
+            let report = compare_runs(&b, &candidate, &policy, &ProvenanceCheckOptions::default());
+            assert!(!report.passed, "bad_ppl={bad_ppl} must fail");
+            let c = check(&report, "quant_ppl_rel_increase");
+            assert!(!c.passed, "bad_ppl={bad_ppl} check must fail: {c:?}");
+        }
+
+        let mut b = baseline.clone();
+        let mut bq = quant_result(5.0);
+        bq.domains
+            .insert("prose".to_owned(), domain_metrics("prose", 5.0));
+        b.quant = Some(bq);
+        let mut cq = quant_result(5.0);
+        cq.domains
+            .insert("prose".to_owned(), domain_metrics("prose", f64::NAN));
+        candidate.quant = Some(cq);
+        let mut policy = minimal_policy();
+        policy.max_domain_ppl_rel_increase = Some(0.02);
+        let report = compare_runs(&b, &candidate, &policy, &ProvenanceCheckOptions::default());
+        assert!(!report.passed);
+        let c = check(&report, "quant_domain_ppl_rel_increase");
+        assert!(!c.passed, "non-finite domain PPL must fail: {c:?}");
+
+        let mut b = baseline.clone();
+        b.external = vec![external_result(BTreeMap::from([("acc".to_owned(), 0.5)]))];
+        candidate.external = vec![external_result(BTreeMap::from([(
+            "acc".to_owned(),
+            f64::NAN,
+        )]))];
+        let mut policy = minimal_policy();
+        policy.max_external_drop_pp = Some(0.5);
+        let report = compare_runs(&b, &candidate, &policy, &ProvenanceCheckOptions::default());
+        assert!(!report.passed);
+        let c = check(&report, "ext_lm-eval_acc");
+        assert!(!c.passed, "non-finite external delta must fail: {c:?}");
+    }
+
+    #[test]
+    fn missing_metrics_fail_instead_of_passing_vacuously() {
+        let baseline = run("base");
+        let candidate = run("cand");
+        let mut policy = minimal_policy();
+        policy.max_ppl_rel_increase = Some(0.01);
+        let report = compare_runs(
+            &baseline,
+            &candidate,
+            &policy,
+            &ProvenanceCheckOptions::default(),
+        );
+        assert!(!report.passed);
+        let c = check(&report, "quant_ppl_rel_increase");
+        assert!(!c.passed);
+        assert_eq!(c.measured, "missing");
+
+        let mut b = baseline.clone();
+        b.quant = Some(quant_result(5.0));
+        let mut c = candidate.clone();
+        c.quant = Some(quant_result(0.0));
+        let report = compare_runs(&b, &c, &policy, &ProvenanceCheckOptions::default());
+        assert!(!report.passed);
+        let chk = check(&report, "quant_ppl_rel_increase");
+        assert!(!chk.passed, "zero candidate PPL must fail: {chk:?}");
+
+        let no_thresholds = minimal_policy();
+        let report = compare_runs(
+            &baseline,
+            &candidate,
+            &no_thresholds,
+            &ProvenanceCheckOptions::default(),
+        );
+        assert!(
+            report.passed,
+            "no configured thresholds should pass: {report:?}"
+        );
+    }
+
+    #[test]
+    fn absent_threshold_metrics_emit_failing_checks() {
+        let baseline = run("base");
+        let mut candidate = run("cand");
+        candidate.quant = Some(quant_result(5.01));
+
+        let mut policy = minimal_policy();
+        policy.max_kld_mean = Some(0.01);
+        policy.min_slo_attainment_pct = Some(95.0);
+        policy.max_external_drop_pp = Some(0.5);
+        policy.max_layer_rel_l2 = Some(0.05);
+        let report = compare_runs(
+            &baseline,
+            &candidate,
+            &policy,
+            &ProvenanceCheckOptions::default(),
+        );
+        assert!(!report.passed);
+        for name in [
+            "quant_kld_mean",
+            "perf_slo_attainment",
+            "external_metrics_present",
+            "layer_worst_rel_l2",
+        ] {
+            let c = check(&report, name);
+            assert!(!c.passed, "{name} should fail when metric is absent: {c:?}");
+        }
+    }
 }
