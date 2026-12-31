@@ -363,14 +363,38 @@ pub async fn handle_with_state(
                 }
                 return match ledger(service, {
                     let id = job_id.to_owned();
-                    move |svc| svc.get_media_artifact(&id)
+                    move |svc| svc.get_media_artifact_meta(&id)
                 })
                 .await
                 {
-                    Ok((raw, mime, sha)) => {
+                    Ok((path, len, mime, sha)) => {
+                        let file = match tokio::fs::File::open(&path).await {
+                            Ok(f) => f,
+                            Err(err) => {
+                                return MediaError::bad_gateway(
+                                    "artifact_read_error",
+                                    err.to_string(),
+                                )
+                                .into_response();
+                            }
+                        };
+                        let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+                            use tokio::io::AsyncReadExt;
+                            let mut buf = vec![0u8; 64 * 1024];
+                            let n = f.read(&mut buf).await?;
+                            if n == 0 {
+                                Ok::<_, std::io::Error>(None)
+                            } else {
+                                buf.truncate(n);
+                                Ok(Some((axum::body::Bytes::from(buf), f)))
+                            }
+                        });
                         let mut headers = HeaderMap::new();
                         if let Ok(val) = HeaderValue::from_str(&mime) {
                             headers.insert(header::CONTENT_TYPE, val);
+                        }
+                        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                            headers.insert(header::CONTENT_LENGTH, val);
                         }
                         if !sha.is_empty()
                             && let Ok(val) = HeaderValue::from_str(&format!("\"{sha}\""))
@@ -378,7 +402,7 @@ pub async fn handle_with_state(
                             headers.insert(header::ETAG, val);
                         }
                         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                        (StatusCode::OK, headers, raw).into_response()
+                        (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
                     }
                     Err(err) => err.into_response(),
                 };

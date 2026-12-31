@@ -1365,10 +1365,14 @@ fn collect_npu_prewarm_weights(model: &TransformerModel) -> Vec<&crate::models::
                             refs.push(down);
                         }
                         crate::models::arch::nemochonk::NemoChonkFfnWeights::LatentMoe {
+                            latent_down,
+                            latent_up,
                             shexp_up,
                             shexp_down,
                             ..
                         } => {
+                            refs.push(latent_down);
+                            refs.push(latent_up);
                             refs.push(shexp_up);
                             refs.push(shexp_down);
                         }

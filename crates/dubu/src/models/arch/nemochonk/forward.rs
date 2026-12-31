@@ -286,7 +286,15 @@ pub(super) fn gpu_forward_nemochonk_core(
 ) -> Result<()> {
     let mut scoped = scoped;
     let batch = tokens.len();
-    let npu_prefill = npu.filter(|n| batch > 1 && lora.is_none() && n.supports_f16_gemm());
+    let npu_prefill = npu.filter(|n| {
+        batch > 1
+            && batch >= n.config.effective_prefill_min_batch()
+            && lora.is_none()
+            && n.supports_f16_gemm()
+    });
+    let graph_enabled =
+        crate::kernels::env::env_bool("DUBU_NEMOCHONK_GPU_GRAPH", dev.recipe_gpu_graph());
+    let batch_sync_stride = dev.profile.periodic_batch_sync_stride();
     if batch == 0 {
         return Ok(());
     }
@@ -341,6 +349,18 @@ pub(super) fn gpu_forward_nemochonk_core(
             sc.profile.active_bytes +=
                 (token_embd.gpu_bytes() / (cfg.vocab_size.max(1) as u64)) * (batch as u64);
         }
+    } else if pp_non_first && let Some(d) = dist {
+        const PP_TAG_NEMOCHONK: u64 = 0x4E43_0001;
+        let res_buf = scratch.residual.clone();
+        crate::models::arch::dist_pp_recv_residual(
+            dev,
+            &*d.comm,
+            d.rank() - 1,
+            PP_TAG_NEMOCHONK,
+            &res_buf,
+            scratch,
+            batch * hc * h,
+        )?;
     }
 
     let filter = scoped
@@ -362,8 +382,6 @@ pub(super) fn gpu_forward_nemochonk_core(
         let is_gdp = matches!(layer.attn, NemoChonkAttnWeights::Gdp { .. });
         let layer_kind = if is_gdp { "gdp" } else { "mqa-dsa" };
 
-        let graph_enabled =
-            crate::kernels::env::env_bool("DUBU_NEMOCHONK_GPU_GRAPH", dev.recipe_gpu_graph());
         let can_graph_base = batch == 1
             && dev.supports_graph_capture()
             && graph_enabled
@@ -929,18 +947,23 @@ pub(super) fn gpu_forward_nemochonk_core(
             run_gdp_or_full(seq, scratch, scoped.as_deref_mut())?
         };
 
+        if batch > 1
+            && let Some(stride) = batch_sync_stride
+            && (gl + 1).is_multiple_of(stride)
+        {
+            let _ = dev.sync();
+        }
         if capture_hidden {
-            let collapsed = dev.empty_f32(batch * h);
             hyperconn::wide_res_read(
                 dev,
                 &scratch.residual,
                 &weights.hc_head_read,
-                &collapsed,
+                &scratch.x,
                 batch,
                 h,
                 hc,
             );
-            let host = dev.read_f32(&collapsed)?;
+            let host = dev.read_f32(&scratch.x)?;
             let last_start = (batch - 1) * h;
             if let Some(sc) = scoped.as_mut() {
                 sc.layer_hidden
@@ -965,40 +988,91 @@ pub(super) fn gpu_forward_nemochonk_core(
         }
     }
 
+    if pp_non_last && let Some(d) = dist {
+        const PP_TAG_NEMOCHONK: u64 = 0x4E43_0001;
+        let res_buf = scratch.residual.clone();
+        crate::models::arch::dist_pp_send_residual(
+            dev,
+            &*d.comm,
+            d.rank() + 1,
+            PP_TAG_NEMOCHONK,
+            &res_buf,
+            scratch,
+            batch * hc * h,
+        )?;
+    }
+
     if run_lm_head && !pp_non_last {
         let t_head = Instant::now();
         let k = verify_k.clamp(1, batch);
-        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * hc * h);
-        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, k * h);
-        ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
-        let last_streams = scratch.x.clone();
-        let last_in = scratch.hy4_cur.clone();
-        copy_slice(
-            dev,
-            &scratch.residual,
-            &last_streams,
-            (batch - k) * hc * h,
-            0,
-            k * hc * h,
-        );
-        hyperconn::wide_res_read(
-            dev,
-            &last_streams,
-            &weights.hc_head_read,
-            &last_in,
-            k,
-            h,
-            hc,
-        );
-        norm::rms_norm(dev, &last_in, output_norm, &scratch.normed, k, h, eps);
-        let head_in = scratch.normed.clone();
-        let logits_buf = if k == 1 {
-            scratch.logits.clone()
+        if k == 1
+            && batch == 1
+            && h <= 8192
+            && h.is_multiple_of(32)
+            && output_head.supports_fwht_q8_1_dp4a(dev)
+            && dev.has_fixed_plane_dim(32)
+            && (h <= 4096 || dev.profile.max_shared_mem_bytes >= 32_896)
+        {
+            scratch.ensure_x_q8_1(dev, 1, h);
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, h);
+            hyperconn::wide_res_read_rms_norm_fwht_q8_1_blocksum(
+                dev,
+                &scratch.residual,
+                &weights.hc_head_read,
+                output_norm,
+                &scratch.normed,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                h,
+                hc,
+                eps,
+                true,
+            );
+            let logits_buf = scratch.logits.clone();
+            if !output_head.linear_prequantized_fwht_q8_1_blocksum(
+                dev,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                &logits_buf,
+            ) {
+                let head_in = scratch.normed.clone();
+                linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, 1);
+            }
         } else {
-            scratch.ensure_verify_logits(dev, k, output_head.rows());
-            scratch.verify_logits.clone()
-        };
-        linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, k);
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.x, k * hc * h);
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_cur, k * h);
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.normed, k * h);
+            let last_streams = scratch.x.clone();
+            let last_in = scratch.hy4_cur.clone();
+            copy_slice(
+                dev,
+                &scratch.residual,
+                &last_streams,
+                (batch - k) * hc * h,
+                0,
+                k * hc * h,
+            );
+            hyperconn::wide_res_read(
+                dev,
+                &last_streams,
+                &weights.hc_head_read,
+                &last_in,
+                k,
+                h,
+                hc,
+            );
+            norm::rms_norm(dev, &last_in, output_norm, &scratch.normed, k, h, eps);
+            let head_in = scratch.normed.clone();
+            let logits_buf = if k == 1 {
+                scratch.logits.clone()
+            } else {
+                scratch.ensure_verify_logits(dev, k, output_head.rows());
+                scratch.verify_logits.clone()
+            };
+            linear_blocksum(dev, scratch, output_head, &head_in, &logits_buf, k);
+        }
         if let Some(sc) = scoped.as_mut() {
             if sc.opts.sync_profile {
                 let _ = dev.sync();

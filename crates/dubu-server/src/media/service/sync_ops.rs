@@ -68,7 +68,7 @@ impl MediaService {
                 ));
             }
             let names = obj.get("reference_filenames").and_then(Value::as_array);
-            let mut uploaded = Vec::with_capacity(arr.len());
+            let mut decoded = Vec::with_capacity(arr.len());
             for (idx, item) in arr.iter().enumerate() {
                 let b64 = item
                     .as_str()
@@ -77,14 +77,20 @@ impl MediaService {
                 let bytes = BASE64
                     .decode(b64)
                     .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
-                let fallback = format!("reference_{}.png", idx + 1);
                 let fname = names
                     .and_then(|ns| ns.get(idx))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&fallback);
-                uploaded.push(client.upload_image(fname, bytes).await?);
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("reference_{}.png", idx + 1));
+                decoded.push((fname, bytes));
             }
+            let uploaded = futures_util::future::try_join_all(
+                decoded
+                    .into_iter()
+                    .map(|(fname, bytes)| async move { client.upload_image(&fname, bytes).await }),
+            )
+            .await?;
             return Ok(uploaded);
         }
         if let Some(single) = self.upload_optional_reference_on(client, obj).await? {

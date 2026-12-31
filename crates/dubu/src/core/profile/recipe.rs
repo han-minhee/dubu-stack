@@ -829,6 +829,16 @@ impl ExecutionRecipe {
                         _ => {}
                     }
                 }
+                // Muse-Glimmer hits a Q8_1 drift basin on AMD RDNA3/RDNA4/Ryzen iGPU/Strix/Gorgon;
+                // force FP16 WMMA regardless of RAM tier.
+                if arch_name.eq_ignore_ascii_case("MuseGlimmer")
+                    && matches!(
+                        gpu.family,
+                        TargetFamily::AmdRdnaUma | TargetFamily::AmdDiscrete
+                    )
+                {
+                    r.rq_wmma = RqWmmaPolicy::Fp16Only;
+                }
                 r
             }
             None => Self::universal(gpu),

@@ -164,17 +164,181 @@ pub(crate) fn gpu_forward_packed_moe_exec(
     let down_needs_fwht = down.expects_fwht_input();
     let n_slots = batch * k;
     let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
-    let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
-        Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
-    } else {
-        None
-    };
-    let slot_opt_wmma = if batch >= 2 {
-        Some(&scratch.mm_moe_slot_out)
-    } else {
-        None
-    };
     if same_idx {
+        // Dispatch Qwen4/DeepSeek41 super-tile WMMA for SwiGLU (act_kind == 0) prefill batches.
+        if act_kind == 0
+            && batch >= 64
+            && dev.recipe_moe_supertile_wmma()
+            && moe::qwen4_supertile_level() >= 1
+        {
+            match (gate, up, down) {
+                (
+                    PackedMoeProj::UProg24 {
+                        plane_hi: g_hi,
+                        plane_lo: g_lo,
+                        scales: g_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: u_hi,
+                        plane_lo: u_lo,
+                        scales: u_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: d_hi,
+                        plane_lo: d_lo,
+                        scales: d_sc,
+                        ..
+                    },
+                ) => {
+                    let max_super = (512 + n_slots / 32).min(n_slots).max(1);
+                    let need_super = max_super * 68;
+                    if scratch.mm_moe_super_meta.len < need_super {
+                        scratch.mm_moe_super_meta = dev.empty_u32(need_super);
+                    }
+                    if scratch.mm_moe_super_count.len < 1 {
+                        scratch.mm_moe_super_count = dev.empty_u32(1);
+                    }
+                    let need_tiles = max_tiles * 34;
+                    if scratch.mm_moe_tile_meta.len < need_tiles {
+                        scratch.mm_moe_tile_meta = dev.empty_u32(need_tiles);
+                    }
+                    if scratch.mm_moe_tile_count.len < 1 {
+                        scratch.mm_moe_tile_count = dev.empty_u32(1);
+                    }
+                    ExecutionScratch::ensure_gpu_f32(
+                        dev,
+                        &mut scratch.q4_moe_act_rot,
+                        n_slots * d_ff_local,
+                    );
+                    let supertile_slot_opt =
+                        if batch >= 2 && scratch.mm_moe_slot_out.len >= n_slots * in_dim {
+                            Some(&scratch.mm_moe_slot_out)
+                        } else {
+                            None
+                        };
+                    if moe::qwen4_dq4_moe_forward_supertile(
+                        dev,
+                        g_hi,
+                        g_lo,
+                        g_sc,
+                        u_hi,
+                        u_lo,
+                        u_sc,
+                        d_hi,
+                        d_lo,
+                        d_sc,
+                        &scratch.mm_normed_fwht,
+                        s1_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_moe_act_rot,
+                        supertile_slot_opt,
+                        None,
+                        None,
+                        &scratch.mm_moe_super_meta,
+                        &scratch.mm_moe_super_count,
+                        &scratch.mm_moe_tile_meta,
+                        &scratch.mm_moe_tile_count,
+                        out_buf,
+                        batch,
+                        in_dim,
+                        d_ff_local,
+                        k,
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                (
+                    PackedMoeProj::UProg24 {
+                        plane_hi: g_hi,
+                        plane_lo: g_lo,
+                        scales: g_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: u_hi,
+                        plane_lo: u_lo,
+                        scales: u_sc,
+                        ..
+                    },
+                    PackedMoeProj::U3Sliced {
+                        plane_b2: d_b2,
+                        plane_b1: d_b1,
+                        scales: d_sc,
+                        ..
+                    },
+                ) => {
+                    let max_super = (512 + n_slots / 32).min(n_slots).max(1);
+                    let need_super = max_super * 68;
+                    if scratch.mm_moe_super_meta.len < need_super {
+                        scratch.mm_moe_super_meta = dev.empty_u32(need_super);
+                    }
+                    if scratch.mm_moe_super_count.len < 1 {
+                        scratch.mm_moe_super_count = dev.empty_u32(1);
+                    }
+                    let need_tiles = max_tiles * 34;
+                    if scratch.mm_moe_tile_meta.len < need_tiles {
+                        scratch.mm_moe_tile_meta = dev.empty_u32(need_tiles);
+                    }
+                    if scratch.mm_moe_tile_count.len < 1 {
+                        scratch.mm_moe_tile_count = dev.empty_u32(1);
+                    }
+                    ExecutionScratch::ensure_gpu_f32(
+                        dev,
+                        &mut scratch.q4_moe_act_rot,
+                        n_slots * d_ff_local,
+                    );
+                    let supertile_slot_opt =
+                        if batch >= 2 && scratch.mm_moe_slot_out.len >= n_slots * in_dim {
+                            Some(&scratch.mm_moe_slot_out)
+                        } else {
+                            None
+                        };
+                    if moe::qwen4_dq3_moe_forward_supertile(
+                        dev,
+                        g_hi,
+                        g_lo,
+                        g_sc,
+                        u_hi,
+                        u_lo,
+                        u_sc,
+                        d_b2,
+                        d_b1,
+                        d_sc,
+                        &scratch.mm_normed_fwht,
+                        s1_top_idx,
+                        &scratch.q4_moe_top_w,
+                        &scratch.q4_moe_act_rot,
+                        supertile_slot_opt,
+                        None,
+                        None,
+                        &scratch.mm_moe_super_meta,
+                        &scratch.mm_moe_super_count,
+                        &scratch.mm_moe_tile_meta,
+                        &scratch.mm_moe_tile_count,
+                        out_buf,
+                        batch,
+                        in_dim,
+                        d_ff_local,
+                        k,
+                    ) {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
+            Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
+        } else {
+            None
+        };
+        let slot_opt_wmma = if batch >= 2 {
+            Some(&scratch.mm_moe_slot_out)
+        } else {
+            None
+        };
         match (gate, up, down) {
             (
                 PackedMoeProj::U3Sliced {
@@ -490,6 +654,11 @@ pub(crate) fn gpu_forward_packed_moe_exec(
         return Ok(true);
     }
 
+    let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
+        Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
+    } else {
+        None
+    };
     let can_share_tile16 = same_idx
         && batch >= moe::moe_wmma_min_batch()
         && dev.supports_cmma_f16_f32

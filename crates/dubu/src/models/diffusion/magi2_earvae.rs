@@ -1607,8 +1607,8 @@ fn earvae_transpose_btd_to_bdt_kernel(
 #[cube(launch_unchecked)]
 fn earvae_snake_beta_kernel(
     inp: &[f32],
-    alpha: &[f32],
-    beta: &[f32],
+    exp_alpha: &[f32],
+    inv_exp_beta: &[f32],
     out: &mut [f32],
     total: u32,
     channels: u32,
@@ -1620,10 +1620,8 @@ fn earvae_snake_beta_kernel(
         let l = len as usize;
         let c = (idx / l) % (channels as usize);
         let x = inp[idx];
-        let a = f32::exp(alpha[c]);
-        let be = f32::exp(beta[c]);
-        let s = f32::sin(x * a);
-        out[idx] = x + (1.0f32 / (be + 1.0e-9f32)) * (s * s);
+        let s = f32::sin(x * exp_alpha[c]);
+        out[idx] = x + inv_exp_beta[c] * (s * s);
     }
 }
 
@@ -1726,8 +1724,8 @@ fn earvae_conv_transpose1d_kernel(
 }
 
 struct GpuSnake {
-    alpha: GpuBuffer,
-    beta: GpuBuffer,
+    exp_alpha: GpuBuffer,
+    inv_exp_beta: GpuBuffer,
 }
 
 struct GpuConv1d {
@@ -1769,8 +1767,10 @@ struct GpuTrLayer {
     ff_norm_gamma: GpuBuffer,
     ff_proj_w: GpuBuffer,
     ff_proj_b: GpuBuffer,
+    ff_proj_b_host: Vec<f32>,
     ff_out_w: GpuBuffer,
     ff_out_b: GpuBuffer,
+    ff_out_b_host: Vec<f32>,
 }
 
 /// GPU-accelerated `earlab/EAR_VAE` 44.1 kHz stereo audio decoder.
@@ -1804,9 +1804,13 @@ impl GpuEarVaeDecoder {
             dilation: c.dilation,
             pad: c.pad,
         };
-        let up_sn = |s: &SnakeBetaWeights| GpuSnake {
-            alpha: dev.create_f32(&s.alpha),
-            beta: dev.create_f32(&s.beta),
+        let up_sn = |s: &SnakeBetaWeights| {
+            let exp_a: Vec<f32> = s.alpha.iter().map(|&a| a.exp()).collect();
+            let inv_b: Vec<f32> = s.beta.iter().map(|&b| 1.0 / (b.exp() + 1.0e-9)).collect();
+            GpuSnake {
+                exp_alpha: dev.create_f32(&exp_a),
+                inv_exp_beta: dev.create_f32(&inv_b),
+            }
         };
         let tr_layers = cpu
             .weights
@@ -1819,8 +1823,10 @@ impl GpuEarVaeDecoder {
                 ff_norm_gamma: dev.create_f32(&l.ff_norm_gamma),
                 ff_proj_w: dev.create_f32(&l.ff_proj_w),
                 ff_proj_b: dev.create_f32(&l.ff_proj_b),
+                ff_proj_b_host: l.ff_proj_b.clone(),
                 ff_out_w: dev.create_f32(&l.ff_out_w),
                 ff_out_b: dev.create_f32(&l.ff_out_b),
+                ff_out_b_host: l.ff_out_b.clone(),
             })
             .collect();
         let blocks = cpu
@@ -1881,8 +1887,8 @@ impl GpuEarVaeDecoder {
                 CubeCount::Static(cx, cy, 1),
                 CubeDim::new_1d(wg),
                 inp.as_arg(),
-                act.alpha.as_arg(),
-                act.beta.as_arg(),
+                act.exp_alpha.as_arg(),
+                act.inv_exp_beta.as_arg(),
                 out.as_arg(),
                 total as u32,
                 c as u32,
@@ -1970,6 +1976,7 @@ impl GpuEarVaeDecoder {
         x: &GpuBuffer,
         w: &GpuBuffer,
         b: Option<&GpuBuffer>,
+        b_host: Option<&[f32]>,
         rows: usize,
         od: usize,
         id: usize,
@@ -2009,7 +2016,15 @@ impl GpuEarVaeDecoder {
             if let Some(w_kn) = w_kn_opt
                 && let Some(mut y) = try_earvae_linear_npu(session, &x_h, &w_kn, rows, od, id)
             {
-                if let Some(bias_buf) = b
+                if let Some(bias) = b_host
+                    && bias.len() == od
+                {
+                    for row in y.chunks_exact_mut(od) {
+                        for (dst, &bv) in row.iter_mut().zip(bias) {
+                            *dst += bv;
+                        }
+                    }
+                } else if let Some(bias_buf) = b
                     && let Ok(bias) = self.dev.read_f32(bias_buf)
                     && bias.len() == od
                 {
@@ -2100,7 +2115,7 @@ impl GpuEarVaeDecoder {
                 );
             }
             self.dev.record_launch();
-            let qkv = self.linear(&xn, &layer.to_qkv, None, rows, 3 * dim, dim);
+            let qkv = self.linear(&xn, &layer.to_qkv, None, None, rows, 3 * dim, dim);
             let attn = self.dev.empty_f32(total_lat);
             unsafe {
                 earvae_rope_mha_kernel::launch_unchecked(
@@ -2120,7 +2135,7 @@ impl GpuEarVaeDecoder {
                 );
             }
             self.dev.record_launch();
-            let ao = self.linear(&attn, &layer.to_out, None, rows, dim, dim);
+            let ao = self.linear(&attn, &layer.to_out, None, None, rows, dim, dim);
             unsafe {
                 earvae_add_kernel::launch_unchecked(
                     &self.dev.client,
@@ -2152,6 +2167,7 @@ impl GpuEarVaeDecoder {
                 &xf,
                 &layer.ff_proj_w,
                 Some(&layer.ff_proj_b),
+                Some(&layer.ff_proj_b_host),
                 rows,
                 2 * inner,
                 dim,
@@ -2174,6 +2190,7 @@ impl GpuEarVaeDecoder {
                 &glu,
                 &layer.ff_out_w,
                 Some(&layer.ff_out_b),
+                Some(&layer.ff_out_b_host),
                 rows,
                 dim,
                 inner,

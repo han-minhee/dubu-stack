@@ -1862,6 +1862,7 @@ mod tests {
             first_step_unconditional: true,
             last_step_unconditional: true,
             max_consecutive_skips: 2,
+            forecast_order: Default::default(),
         };
         let mut host_tc = TeaCacheHostState::new(tc_cfg);
         let mut cpu_sample = img_f.clone();

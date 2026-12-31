@@ -816,8 +816,8 @@ pub fn gpu_forward_ffn_with_npu(
                             batch * h,
                         );
                         let sh_buf = scratch.hy4_shexp_out.clone();
-                        let tmp = dev.create_f32(sh_vec);
-                        copy_slice(dev, &tmp, &sh_buf, 0, 0, sh_vec.len().min(batch * h));
+                        let n_write = sh_vec.len().min(batch * h);
+                        dev.write_f32_inplace(&sh_buf, &sh_vec[..n_write]);
                         add_inplace(dev, out_buf, &sh_buf, batch * h);
                         return Ok(());
                     }

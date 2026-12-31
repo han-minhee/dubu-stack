@@ -15,6 +15,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use cubecl::prelude::*;
 use half::{bf16, f16};
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::core::{DType, f32_to_f16_bits, quantize_q8_0_row, repack_q8_0_bytes};
@@ -238,12 +239,14 @@ impl GpuLinear {
                 cols: in_dim,
             }),
             GpuWeightFormat::F16Packed => {
-                let mut words = Vec::with_capacity((out_dim * in_dim) / 2);
-                for pair in weight.as_chunks::<2>().0 {
-                    let lo = f32_to_f16_bits(pair[0]) as u32;
-                    let hi = f32_to_f16_bits(pair[1]) as u32;
-                    words.push(lo | (hi << 16));
-                }
+                let words: Vec<u32> = weight
+                    .par_chunks_exact(2)
+                    .map(|pair| {
+                        let lo = f32_to_f16_bits(pair[0]) as u32;
+                        let hi = f32_to_f16_bits(pair[1]) as u32;
+                        lo | (hi << 16)
+                    })
+                    .collect();
                 GpuLinearBacking::Matrix(WeightMatrix::F16Packed {
                     buf: dev.create_u32(&words),
                     rows: out_dim,
@@ -251,12 +254,14 @@ impl GpuLinear {
                 })
             }
             GpuWeightFormat::Bf16Packed => {
-                let mut words = Vec::with_capacity((out_dim * in_dim) / 2);
-                for pair in weight.as_chunks::<2>().0 {
-                    let lo = bf16::from_f32(pair[0]).to_bits() as u32;
-                    let hi = bf16::from_f32(pair[1]).to_bits() as u32;
-                    words.push(lo | (hi << 16));
-                }
+                let words: Vec<u32> = weight
+                    .par_chunks_exact(2)
+                    .map(|pair| {
+                        let lo = bf16::from_f32(pair[0]).to_bits() as u32;
+                        let hi = bf16::from_f32(pair[1]).to_bits() as u32;
+                        lo | (hi << 16)
+                    })
+                    .collect();
                 GpuLinearBacking::Matrix(WeightMatrix::Bf16Packed {
                     buf: dev.create_u32(&words),
                     rows: out_dim,
@@ -265,29 +270,36 @@ impl GpuLinear {
             }
             GpuWeightFormat::Q8_0SoA => {
                 let row_bytes = (in_dim / 32) * 34;
-                let mut q8_raw = Vec::with_capacity(out_dim * row_bytes);
-                for r in 0..out_dim {
-                    let row = &weight[r * in_dim..(r + 1) * in_dim];
-                    let q = quantize_q8_0_row(row)
-                        .map_err(|e| anyhow::anyhow!("q8_0 quantize row {r}: {e}"))?;
-                    q8_raw.extend_from_slice(&q);
-                }
+                let mut q8_raw = vec![0u8; out_dim * row_bytes];
+                q8_raw
+                    .par_chunks_exact_mut(row_bytes)
+                    .enumerate()
+                    .try_for_each(|(r, dst)| -> Result<()> {
+                        let row = &weight[r * in_dim..(r + 1) * in_dim];
+                        let q = quantize_q8_0_row(row)
+                            .map_err(|e| anyhow::anyhow!("q8_0 quantize row {r}: {e}"))?;
+                        dst.copy_from_slice(&q);
+                        Ok(())
+                    })?;
                 GpuLinearBacking::Matrix(upload_q8_0_raw(dev, &q8_raw, out_dim, in_dim)?)
             }
             GpuWeightFormat::W8A8Int8 => {
                 // Per-row symmetric INT8 quantization (1.000 B/weight + per-row F32 scale).
                 let mut i8_w = vec![0i8; out_dim * in_dim];
                 let mut scales = vec![0.0f32; out_dim];
-                for r in 0..out_dim {
-                    let row = &weight[r * in_dim..(r + 1) * in_dim];
-                    let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
-                    scales[r] = scale;
-                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-                    for c in 0..in_dim {
-                        i8_w[r * in_dim + c] = (row[c] * inv).round().clamp(-127.0, 127.0) as i8;
-                    }
-                }
+                i8_w.par_chunks_exact_mut(in_dim)
+                    .zip(scales.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(r, (dst_row, sc_slot))| {
+                        let row = &weight[r * in_dim..(r + 1) * in_dim];
+                        let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+                        *sc_slot = scale;
+                        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                        for (dst, &val) in dst_row.iter_mut().zip(row) {
+                            *dst = (val * inv).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    });
                 upload_w8a8_per_row_packed(dev, out_dim, in_dim, &i8_w, &scales)?
             }
             GpuWeightFormat::W8A8Int8ConvRot { group_size } => {
@@ -5002,7 +5014,7 @@ gemm_fp8_e4m3_128x128_bk64_f16(
     int per_row_scale)
 {
 #if DUBU_DIFF_HAS_WMMA
-    constexpr int BM = 128, BN = 128, BK = 64, LDK = BK + 8, GM = 8;
+    constexpr int BM = 128, BN = 128, BK = 32, LDK = BK + 8, GM = 8;
     __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sB[BN][LDK] __attribute__((aligned(16)));
 
@@ -5025,10 +5037,12 @@ gemm_fp8_e4m3_128x128_bk64_f16(
     const int m0 = (first_m + rem % gsize) * BM;
     const int n0 = (rem / gsize) * BN;
 
-    const int srA = tid >> 3;  // 0..31
-    const int sqA = tid & 7;   // 0..7 (8 f16 = 16 B)
-    const int srB = tid >> 2;  // 0..63
-    const int sqB = tid & 3;   // 0..3 (16 fp8 = 16 B uint4!)
+    // 256 threads, BK=32 halves/row -> 4 threads/row for A (2 rows/thread), 2 threads/row for B (1 row/thread).
+    // LDS footprint: (128+128)*40*2 = 20,480 B (<= 32 KiB, enabling 3 WGs/CU on RDNA3/3.5).
+    const int srA = tid >> 2;  // 0..63
+    const int sqA = tid & 3;   // 0..3 (8 f16 = 16 B)
+    const int srB = tid >> 1;  // 0..127
+    const int sqB = tid & 1;   // 0..1 (16 fp8 = 16 B uint4!)
     const int w_stride_u32 = K >> 2;
 
     auto ldA = [&](int k0, int r) -> uint4 {
@@ -5042,23 +5056,18 @@ gemm_fp8_e4m3_128x128_bk64_f16(
         return make_uint4(0, 0, 0, 0);
     };
 
-    uint4 ra0, ra1, ra2, ra3, rb0, rb1;
+    uint4 ra0, ra1, rb0;
     auto load_tile = [&](int k0) {
-        ra0 = ldA(k0, srA); ra1 = ldA(k0, srA + 32); ra2 = ldA(k0, srA + 64); ra3 = ldA(k0, srA + 96);
-        rb0 = ldB(k0, srB); rb1 = ldB(k0, srB + 64);
+        ra0 = ldA(k0, srA); ra1 = ldA(k0, srA + 64);
+        rb0 = ldB(k0, srB);
     };
     auto store_tile = [&]() {
         *reinterpret_cast<uint4*>(&sA[srA][8 * sqA])      = ra0;
-        *reinterpret_cast<uint4*>(&sA[srA + 32][8 * sqA]) = ra1;
-        *reinterpret_cast<uint4*>(&sA[srA + 64][8 * sqA]) = ra2;
-        *reinterpret_cast<uint4*>(&sA[srA + 96][8 * sqA]) = ra3;
-        uint4 h0, h1, h2, h3;
+        *reinterpret_cast<uint4*>(&sA[srA + 64][8 * sqA]) = ra1;
+        uint4 h0, h1;
         fp8_u4_to_f16_u4x2_scaled(rb0, h0, h1);
-        fp8_u4_to_f16_u4x2_scaled(rb1, h2, h3);
-        *reinterpret_cast<uint4*>(&sB[srB][16 * sqB])          = h0;
-        *reinterpret_cast<uint4*>(&sB[srB][16 * sqB + 8])      = h1;
-        *reinterpret_cast<uint4*>(&sB[srB + 64][16 * sqB])     = h2;
-        *reinterpret_cast<uint4*>(&sB[srB + 64][16 * sqB + 8]) = h3;
+        *reinterpret_cast<uint4*>(&sB[srB][16 * sqB])     = h0;
+        *reinterpret_cast<uint4*>(&sB[srB][16 * sqB + 8]) = h1;
     };
 
     f32x8_t acc[4][2];
@@ -5141,7 +5150,7 @@ gemm_fp8_e4m3_gate_up_swiglu_128x64_bk64_f16(
     int per_row_scale)
 {
 #if DUBU_DIFF_HAS_WMMA
-    constexpr int BM = 128, BN = 64, BK = 64, LDK = BK + 8, GM = 8;
+    constexpr int BM = 128, BN = 64, BK = 32, LDK = BK + 8, GM = 8;
     __shared__ _Float16 sA[BM][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sG[BN][LDK] __attribute__((aligned(16)));
     __shared__ _Float16 sU[BN][LDK] __attribute__((aligned(16)));
@@ -5165,10 +5174,12 @@ gemm_fp8_e4m3_gate_up_swiglu_128x64_bk64_f16(
     const int m0 = (first_m + rem % gsize) * BM;
     const int n0 = (rem / gsize) * BN;
 
-    const int srA = tid >> 3;  // 0..31
-    const int sqA = tid & 7;   // 0..7
-    const int srB = tid >> 2;  // 0..63
-    const int sqB = tid & 3;   // 0..3 (16 fp8 = 16 B uint4!)
+    // 256 threads, BK=32 halves/row -> LDS footprint: (128+64+64)*40*2 = 20,480 B (<= 32 KiB).
+    const int srA = tid >> 2;  // 0..63
+    const int sqA = tid & 3;   // 0..3 (8 f16 = 16 B)
+    const int srB = (tid & 127) >> 1;  // 0..63
+    const int sqB = tid & 1;   // 0..1 (16 fp8 = 16 B uint4!)
+    const int is_u = tid >> 7; // 0 loads G, 1 loads U
     const int w_stride_u32 = K >> 2;
 
     auto ldA = [&](int k0, int r) -> uint4 {
@@ -5182,24 +5193,19 @@ gemm_fp8_e4m3_gate_up_swiglu_128x64_bk64_f16(
         return make_uint4(0, 0, 0, 0);
     };
 
-    uint4 ra0, ra1, ra2, ra3, rg, ru;
+    uint4 ra0, ra1, rgu;
     auto load_tile = [&](int k0) {
-        ra0 = ldA(k0, srA); ra1 = ldA(k0, srA + 32); ra2 = ldA(k0, srA + 64); ra3 = ldA(k0, srA + 96);
-        rg = ldW(G_fp8, k0);
-        ru = ldW(U_fp8, k0);
+        ra0 = ldA(k0, srA); ra1 = ldA(k0, srA + 64);
+        rgu = ldW(is_u ? U_fp8 : G_fp8, k0);
     };
     auto store_tile = [&]() {
         *reinterpret_cast<uint4*>(&sA[srA][8 * sqA])      = ra0;
-        *reinterpret_cast<uint4*>(&sA[srA + 32][8 * sqA]) = ra1;
-        *reinterpret_cast<uint4*>(&sA[srA + 64][8 * sqA]) = ra2;
-        *reinterpret_cast<uint4*>(&sA[srA + 96][8 * sqA]) = ra3;
-        uint4 hg0, hg1, hu0, hu1;
-        fp8_u4_to_f16_u4x2_scaled(rg, hg0, hg1);
-        fp8_u4_to_f16_u4x2_scaled(ru, hu0, hu1);
-        *reinterpret_cast<uint4*>(&sG[srB][16 * sqB])     = hg0;
-        *reinterpret_cast<uint4*>(&sG[srB][16 * sqB + 8]) = hg1;
-        *reinterpret_cast<uint4*>(&sU[srB][16 * sqB])     = hu0;
-        *reinterpret_cast<uint4*>(&sU[srB][16 * sqB + 8]) = hu1;
+        *reinterpret_cast<uint4*>(&sA[srA + 64][8 * sqA]) = ra1;
+        uint4 h0, h1;
+        fp8_u4_to_f16_u4x2_scaled(rgu, h0, h1);
+        _Float16 (*dst)[LDK] = is_u ? sU : sG;
+        *reinterpret_cast<uint4*>(&dst[srB][16 * sqB])     = h0;
+        *reinterpret_cast<uint4*>(&dst[srB][16 * sqB + 8]) = h1;
     };
 
     f32x8_t g_acc[4], u_acc[4];

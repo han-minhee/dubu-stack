@@ -1241,8 +1241,12 @@ pub(super) fn gpu_forward_nemochonk_ffn(
 
     match ffn {
         NemoChonkFfnWeights::Dense { up, down } => {
-            let down_key = format!("blk.{layer_idx}.ffn_down.weight");
-            let hook_down = has_lora_target(lora, &down_key) || capture_io;
+            let down_key =
+                (capture_io || lora.is_some()).then(|| format!("blk.{layer_idx}.ffn_down.weight"));
+            let hook_down = down_key
+                .as_deref()
+                .is_some_and(|k| has_lora_target(lora, k))
+                || capture_io;
             let inter_l = up.rows();
             ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.gate, batch * inter_l);
             let act_buf = scratch.gate.clone();
@@ -1321,12 +1325,12 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                     linear_blocksum(dev, scratch, down, &act_buf, out_buf, batch);
                 }
             }
-            if hook_down {
-                if has_lora_target(lora, &down_key) {
+            if hook_down && let Some(down_key) = down_key.as_deref() {
+                if has_lora_target(lora, down_key) {
                     apply_lora_2d(
                         dev,
                         lora,
-                        &down_key,
+                        down_key,
                         &act_buf,
                         out_buf,
                         &scratch.lora_h,
@@ -1335,7 +1339,15 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                     );
                 }
                 if let Some(sc) = scoped.as_deref_mut() {
-                    sc.record_last_row_io(dev, down_key, &act_buf, inter_l, out_buf, h, batch)?;
+                    sc.record_last_row_io(
+                        dev,
+                        down_key.to_owned(),
+                        &act_buf,
+                        inter_l,
+                        out_buf,
+                        h,
+                        batch,
+                    )?;
                 }
             }
             tp_allreduce_f32_inplace(
