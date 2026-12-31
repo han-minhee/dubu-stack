@@ -277,12 +277,13 @@ pub(in crate::kernels::gemm) fn try_gemm_q8_0_soa_xmx(
 #[allow(clippy::too_many_arguments)]
 fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
     qs: &[u32],
-    scales_mins: &[f16],
+    scales_mins: &[u32],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -299,8 +300,9 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
     let k_tiles = cols_u / 32usize;
-    let qs_stride = (cols_u / 256usize) * 32usize;
-    let spr_f16 = (cols_u / 256usize) * 16usize;
+    let sb_per_row = cols_u / 256usize;
+    let qs_stride = sb_per_row * 32usize;
+    let compact_sm_row = sb_per_row * 5usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(SH32_LEN);
     let mut sh_w = Shared::<[f16]>::new_slice(SH32_LEN);
@@ -324,22 +326,21 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
         let in_sb = blk % 8usize;
         let chunk = in_sb / 2usize;
         let is_hi_nib = (in_sb & 1usize) != 0usize;
-        let sm_off = sb * 16usize + chunk * 4usize + select(is_hi_nib, 2usize, 0usize);
         let q_off = sb * 32usize + chunk * 8usize + w_kc;
         #[unroll]
         for pass in 0..4usize {
             let lr = pass * 16usize + w_r0;
             let gr = r_base + lr;
             let valid = gr < rows_u;
-            let d = if valid {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_off])
+            let (d, m) = if valid {
+                if compact {
+                    unpack_q4k_compact_sub(scales_mins, gr * compact_sm_row + sb * 5usize, in_sb)
+                } else {
+                    let sm = scales_mins[gr * k_tiles + blk];
+                    (unpack_f16_lo(sm), unpack_f16_hi(sm))
+                }
             } else {
-                0.0f32
-            };
-            let m = if valid {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 1usize])
-            } else {
-                0.0f32
+                (0.0f32, 0.0f32)
             };
             let qw = if valid {
                 qs[gr * qs_stride + q_off]
@@ -520,6 +521,7 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
     if !can_use_xmx(dev) || batch < 9 || !cols.is_multiple_of(256) || !x.len.is_multiple_of(4) {
         return false;
     }
+    let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
     unsafe {
         if can_use_xmx_256t_pad0(dev) {
@@ -528,13 +530,14 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
                 count,
                 CubeDim::new_1d(256),
                 qs.as_arg(),
-                scales_mins.as_f16_arg(),
+                scales_mins.as_arg(),
                 x.as_vec4_arg(),
                 out.as_arg(),
                 batch as u32,
                 rows as u32,
                 cols as u32,
                 dev.profile.plane_dim == 32,
+                compact,
             );
         } else {
             gemm_q4k_soa_xmx_64x64_bk32_kernel::launch_unchecked(
@@ -542,12 +545,13 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
                 count,
                 CubeDim::new_1d(128),
                 qs.as_arg(),
-                scales_mins.as_f16_arg(),
+                scales_mins.as_arg(),
                 x.as_vec4_arg(),
                 out.as_arg(),
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                compact,
             );
         }
     }

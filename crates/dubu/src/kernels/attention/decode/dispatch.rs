@@ -73,6 +73,8 @@ pub fn flash_attention_ex_with_split(
         && dev.supports_cmma_f16_f32
         && batch >= 16
         && matches!(head_dim, 64 | 128 | 256 | 512)
+        && n_heads > 0
+        && n_kv_heads > 0
         && n_heads.is_multiple_of(n_kv_heads)
         && std::env::var_os("DUBU_DEV_NO_HIPRTC_PREFILL_ATTN").is_none()
         && crate::kernels::hiprtc::try_causal_flash_attention_prefill(
@@ -103,6 +105,8 @@ pub fn flash_attention_ex_with_split(
         && dev.profile.max_shared_mem_bytes >= wmma_flash_attn_required_lds(head_dim)
         && batch >= 16
         && (head_dim == 128 || head_dim == 256 || head_dim == 512)
+        && n_heads > 0
+        && n_kv_heads > 0
         && n_heads.is_multiple_of(n_kv_heads)
     {
         let x_cubes = batch.div_ceil(16) as u32;
@@ -142,6 +146,8 @@ pub fn flash_attention_ex_with_split(
     if dev.supports_cmma8_f16_f32
         && prof_plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= cmma8_flash_attn_required_lds(head_dim)
+        && n_heads > 0
+        && n_kv_heads > 0
         && n_heads.is_multiple_of(n_kv_heads)
     {
         if head_dim == 512 && batch >= 8 {
@@ -371,7 +377,7 @@ pub fn flash_attention_ex_with_split(
             && n_kv_heads > 0
             && n_heads.is_multiple_of(n_kv_heads)
             && kv_span >= 256
-            && batch * n_heads < 256
+            && batch * n_heads <= 256
             && words_per_lane <= 4
             && std::env::var_os("DUBU_DEV_NO_BATCHED_SPLIT_KV").is_none()
         {
@@ -438,6 +444,8 @@ pub fn flash_attention_ex_with_split(
             && let Some((sb, split_kv)) = choose_split_kv(kv_span, n_heads, head_dim, eff_split_buf)
         {
             if elems_per_lane == 2u32
+                && n_heads > 0
+                && n_kv_heads > 0
                 && n_heads.is_multiple_of(n_kv_heads)
                 && (n_heads / n_kv_heads).is_multiple_of(4)
             {
@@ -609,7 +617,7 @@ pub fn flash_attention_decode_batched(
             && n_heads > 0
             && n_kv_heads > 0
             && n_heads.is_multiple_of(n_kv_heads)
-            && batch * n_heads < 256
+            && batch * n_heads <= 256
             && words_per_lane <= 4
             && std::env::var_os("DUBU_DEV_NO_BATCHED_SPLIT_KV").is_none()
         {

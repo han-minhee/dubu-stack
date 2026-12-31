@@ -9,7 +9,7 @@ use super::{
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use crate::kernels::q4k_scales::{
-    decode_q4k_compact_words, q4k_soa_is_compact, unpack_q4k_compact_sub,
+    decode_q4k_compact_words, q4k_soa_is_compact, unpack_q4k_compact_chunk, unpack_q4k_compact_sub,
 };
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use half::f16;
@@ -19,12 +19,13 @@ use half::f16;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
     qs: &[u32],
-    scales_mins: &[f16],
+    scales_mins: &[u32],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -39,8 +40,10 @@ pub(crate) fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
     let k_tiles = cols_u / 64usize;
-    let qs_stride = (cols_u / 256usize) * 32usize;
-    let spr_f16 = (cols_u / 256usize) * 16usize;
+    let sb_per_row = cols_u / 256usize;
+    let qs_stride = sb_per_row * 32usize;
+    let spr_u32 = sb_per_row * 8usize;
+    let compact_sm_row = sb_per_row * 5usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(4608usize);
     let mut sh_w = Shared::<[f16]>::new_slice(9216usize);
@@ -86,7 +89,7 @@ pub(crate) fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
         wmma_64x128_load_x_bk64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols);
         let sb = blk / 4usize;
         let chunk = blk % 4usize;
-        let sm_base = sb * 16usize + chunk * 4usize;
+        let sm_base = sb * 8usize + chunk * 2usize;
         let q_off = sb * 32usize + chunk * 8usize + w_u32;
 
         #[unroll]
@@ -94,25 +97,21 @@ pub(crate) fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
             let lr = pass * 32usize + w_r0;
             let gr = r_base + lr;
             let valid = gr < rows_u;
-            let d0 = if valid {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_base])
+            let (d0, m0, d1, m1) = if valid {
+                if compact {
+                    unpack_q4k_compact_chunk(scales_mins, gr * compact_sm_row + sb * 5usize, chunk)
+                } else {
+                    let w0 = scales_mins[gr * spr_u32 + sm_base];
+                    let w1 = scales_mins[gr * spr_u32 + sm_base + 1usize];
+                    (
+                        unpack_f16_lo(w0),
+                        unpack_f16_hi(w0),
+                        unpack_f16_lo(w1),
+                        unpack_f16_hi(w1),
+                    )
+                }
             } else {
-                0.0f32
-            };
-            let m0 = if valid {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_base + 1usize])
-            } else {
-                0.0f32
-            };
-            let d1 = if valid {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_base + 2usize])
-            } else {
-                0.0f32
-            };
-            let m1 = if valid {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_base + 3usize])
-            } else {
-                0.0f32
+                (0.0f32, 0.0f32, 0.0f32, 0.0f32)
             };
             let qw = if valid {
                 qs[gr * qs_stride + q_off]
@@ -156,12 +155,13 @@ pub(crate) fn gemm_q4k_wmma_64x128_bk64_w32_kernel(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_wmma_64x128_w32_kernel(
     qs: &[u32],
-    scales_mins: &[f16],
+    scales_mins: &[u32],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -176,8 +176,9 @@ pub(crate) fn gemm_q4k_wmma_64x128_w32_kernel(
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
     let k_tiles = cols_u / 32usize;
-    let qs_stride = (cols_u / 256usize) * 32usize;
-    let spr_f16 = (cols_u / 256usize) * 16usize;
+    let sb_per_row = cols_u / 256usize;
+    let qs_stride = sb_per_row * 32usize;
+    let compact_sm_row = sb_per_row * 5usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(2560usize);
     let mut sh_w = Shared::<[f16]>::new_slice(5120usize);
@@ -225,22 +226,21 @@ pub(crate) fn gemm_q4k_wmma_64x128_w32_kernel(
         let kt = blk % 8usize;
         let chunk = kt / 2usize;
         let use_hi = (kt % 2usize) != 0usize;
-        let sm_off = blk * 2usize;
         let q_off = sb * 32usize + chunk * 8usize + w_u32;
 
         #[unroll]
         for pass in 0..4usize {
             let lr = pass * 32usize + w_r0;
             let gr = r_base + lr;
-            let d = if gr < rows_u {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_off])
+            let (d, m) = if gr < rows_u {
+                if compact {
+                    unpack_q4k_compact_sub(scales_mins, gr * compact_sm_row + sb * 5usize, kt)
+                } else {
+                    let sm = scales_mins[gr * k_tiles + blk];
+                    (unpack_f16_lo(sm), unpack_f16_hi(sm))
+                }
             } else {
-                0.0f32
-            };
-            let m = if gr < rows_u {
-                f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 1usize])
-            } else {
-                0.0f32
+                (0.0f32, 0.0f32)
             };
             let qw = if gr < rows_u {
                 qs[gr * qs_stride + q_off]
@@ -736,22 +736,11 @@ pub fn gemm_q4k_soa(
     cols: usize,
 ) {
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
-    if !compact
-        && super::super::cmma_xmx::try_gemm_q4k_soa_xmx(
-            dev,
-            qs,
-            scales_mins,
-            x,
-            out,
-            batch,
-            rows,
-            cols,
-        )
+    if super::super::cmma_xmx::try_gemm_q4k_soa_xmx(dev, qs, scales_mins, x, out, batch, rows, cols)
     {
         return;
     }
     if dev.supports_cmma_f16_f32
-        && !compact
         && dev.profile.plane_dim == 32
         && batch >= 16
         && cols.is_multiple_of(256)
@@ -765,12 +754,13 @@ pub fn gemm_q4k_soa(
                     count,
                     CubeDim::new_1d(256),
                     qs.as_arg(),
-                    scales_mins.as_f16_arg(),
+                    scales_mins.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
                     batch as u32,
                     rows as u32,
                     cols as u32,
+                    compact,
                 );
             } else {
                 gemm_q4k_wmma_64x128_w32_kernel::launch_unchecked(
@@ -778,12 +768,13 @@ pub fn gemm_q4k_soa(
                     count,
                     CubeDim::new_1d(256),
                     qs.as_arg(),
-                    scales_mins.as_f16_arg(),
+                    scales_mins.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
                     batch as u32,
                     rows as u32,
                     cols as u32,
+                    compact,
                 );
             }
         }

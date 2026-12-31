@@ -85,7 +85,7 @@ pub fn try_gemm_q8_0_t1(
     };
     if !hiprtc_gemm_enabled()
         || !can_use_hiprtc(dev)
-        || batch < 16
+        || batch < 32
         || rows < 32
         || !cols.is_multiple_of(64)
         || !qs_row_stride_u32.is_multiple_of(4)
