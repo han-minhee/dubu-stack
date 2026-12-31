@@ -526,7 +526,7 @@ pub fn prewarm_layer_weights_bounded_timed(
     let max_bytes = session
         .config
         .max_npu_ram_bytes
-        .unwrap_or(2 * 1024 * 1024 * 1024);
+        .unwrap_or(512 * 1024 * 1024);
     if max_bytes == 0 {
         return 0;
     }
@@ -776,7 +776,7 @@ pub(crate) fn get_cached_quant_payload(
     let max_bytes = session
         .config
         .max_npu_ram_bytes
-        .unwrap_or(2 * 1024 * 1024 * 1024);
+        .unwrap_or(512 * 1024 * 1024);
     let key = weight_cache_key(weight);
     let cache = QUANT_CACHE.get_or_init(|| {
         Mutex::new(QuantWeightCache {
