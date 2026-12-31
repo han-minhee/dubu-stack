@@ -29,24 +29,7 @@ pub const ANE_MAX_M_TILE: usize = 256;
 /// Using balanced splits ensures common LLM dimensions such as `21504` (`2 × 10752`) or `28672`
 /// (`2 × 14336`) reuse a single compiled `.mlmodelc` plan rather than compiling two distinct shapes.
 pub fn ane_tile_ranges(dim: usize, max_tile: usize) -> Vec<(usize, usize)> {
-    let max_t = max_tile.max(1);
-    if dim == 0 {
-        return Vec::new();
-    }
-    if dim <= max_t {
-        return vec![(0, dim)];
-    }
-    let n_tiles = dim.div_ceil(max_t);
-    let base = dim / n_tiles;
-    let rem = dim % n_tiles;
-    let mut out = Vec::with_capacity(n_tiles);
-    let mut off = 0usize;
-    for i in 0..n_tiles {
-        let len = base + usize::from(i < rem);
-        out.push((off, len));
-        off += len;
-    }
-    out
+    crate::npu::backend::balanced_tile_ranges(dim, max_tile)
 }
 
 /// CoreML `ArrayFeatureType.ArrayDataType.FLOAT16`.
@@ -842,6 +825,7 @@ pub mod macos_coreml {
                 .lock()
                 .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
             let mut err_buf = [0 as core::ffi::c_char; 512];
+            let t_ane = std::time::Instant::now();
             // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
             let rc = unsafe {
                 dubu_ane_plan_run_f32_f16(
@@ -858,6 +842,15 @@ pub mod macos_coreml {
                     "ANE gemm_f32_with_f16_weights failed: {}",
                     err_buf_to_string(&err_buf)
                 )));
+            }
+            if crate::npu::backend::npu_profile_enabled() {
+                let us = t_ane.elapsed().as_micros() as u64;
+                let gf = (2.0 * (batch as f64) * (cols as f64) * (rows as f64))
+                    / ((us.max(1) as f64) * 1.0e3);
+                eprintln!(
+                    "[dubu-npu-profile] apple_ane op=single [{batch}x{cols}x{rows}] exec={us}us tflops={:.2}",
+                    gf / 1000.0
+                );
             }
             Ok(())
         }

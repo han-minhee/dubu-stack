@@ -1385,12 +1385,9 @@ pub mod linux_xrt {
     };
 
     #[cfg(feature = "hip")]
+    #[inline]
     fn npu_profile_enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var("DUBU_NPU_PROFILE")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        })
+        crate::npu::backend::npu_profile_enabled()
     }
 
     type FnOpen = unsafe extern "C" fn(c_uint, *const c_char, *const c_char) -> *mut c_void;
@@ -1528,8 +1525,12 @@ pub mod linux_xrt {
         }
 
         fn log_once(flag: &AtomicBool, msg: impl FnOnce() -> String) {
-            if npu_profile_enabled() && !flag.swap(true, Ordering::Relaxed) {
-                eprintln!("[dubu-npu-profile] xdna2 {}", msg());
+            if !flag.swap(true, Ordering::Relaxed) {
+                let text = msg();
+                tracing::debug!(target: "dubu::npu::xdna2", "{text}");
+                if npu_profile_enabled() {
+                    eprintln!("[dubu-npu-profile] xdna2 {text}");
+                }
             }
         }
 
@@ -1930,11 +1931,97 @@ pub mod linux_xrt {
         outlier_stats: Option<PersistentOutlierStats>,
         #[cfg(feature = "hip")]
         outlier_stats_init_attempted: bool,
-        // Bounded LRU cache of pre-packed bfp16ebs8 weight BOs (<= 16 entries, <= 512 MiB).
+        // Bounded LRU cache of pre-packed bfp16ebs8 weight BOs sized from `max_npu_ram_bytes`.
         w_cache: Vec<(u64, BoSlot)>,
         w_cache_bytes: usize,
+        art_cache: crate::npu::ArtifactCache,
+        art_cache_misses: std::collections::HashSet<u64>,
         // Cached instruction sequences keyed by (rounds, kc, nb, ldy).
         instr_cache: std::collections::HashMap<u64, Vec<u32>>,
+    }
+
+    impl XrtExecState {
+        fn get_or_pack_weight_bo(
+            &mut self,
+            w_kn_f16: &[u16],
+            cols: usize,
+            rows: usize,
+            k_pad: usize,
+            n_pad: usize,
+            w_bytes: usize,
+            w_key: u64,
+        ) -> Result<*mut c_void> {
+            let fns = Arc::clone(&self.fns);
+            let ctx = self.ctx;
+            let grp_w = self.grp_w;
+            const MAX_CACHE_ENTRIES: usize = 512;
+            let max_cache_bytes = crate::npu::backend::max_npu_ram_bytes_hint();
+
+            if let Some(pos) = self.w_cache.iter().position(|(k, _)| *k == w_key) {
+                let entry = self.w_cache.remove(pos);
+                let h = entry.1.handle;
+                self.w_cache.push(entry);
+                return Ok(h);
+            }
+            if w_bytes <= max_cache_bytes {
+                while !self.w_cache.is_empty()
+                    && (self.w_cache.len() >= MAX_CACHE_ENTRIES
+                        || self.w_cache_bytes + w_bytes > max_cache_bytes)
+                {
+                    let (_, mut ev) = self.w_cache.remove(0);
+                    self.w_cache_bytes = self.w_cache_bytes.saturating_sub(ev.cap);
+                    ev.clear(&fns);
+                }
+                let mut slot = BoSlot::empty();
+                slot.ensure(&fns, ctx, grp_w, w_bytes)?;
+                let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
+                let art_key = AmdXrtGemmExecutor::packed_w_cache_key(w_key, k_pad, n_pad);
+                let loaded_from_disk = if self.art_cache_misses.contains(&w_key) {
+                    false
+                } else if let Ok(Some(hit)) = self.art_cache.get(&art_key)
+                    && hit.payload.len() == w_bytes
+                {
+                    w_slice.copy_from_slice(&hit.payload);
+                    true
+                } else {
+                    self.art_cache_misses.insert(w_key);
+                    false
+                };
+                if !loaded_from_disk {
+                    pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                    // Avoid synchronous disk `put` (`sync_all` + dir scan) under the executor mutex
+                    // on large hot prefill matrices; keep disk persistence only for small <= 16 MiB weights.
+                    if w_bytes <= 16 * 1024 * 1024 {
+                        let _ = self.art_cache.put(&crate::npu::CompiledArtifact {
+                            key: art_key,
+                            payload: w_slice.to_vec(),
+                        });
+                        self.art_cache_misses.remove(&w_key);
+                    }
+                }
+                let rc_w = unsafe { (fns.bo_sync)(slot.handle, 1) };
+                if rc_w != 0 {
+                    slot.clear(&fns);
+                    return Err(NpuError::ExecutionFailed(format!(
+                        "XDNA2 W sync_to_device failed ({rc_w})"
+                    )));
+                }
+                let h = slot.handle;
+                self.w_cache_bytes += slot.cap;
+                self.w_cache.push((w_key, slot));
+                return Ok(h);
+            }
+            self.bo_w.ensure(&fns, ctx, grp_w, w_bytes)?;
+            let w_slice = unsafe { core::slice::from_raw_parts_mut(self.bo_w.ptr, w_bytes) };
+            pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+            let rc_w = unsafe { (fns.bo_sync)(self.bo_w.handle, 1) };
+            if rc_w != 0 {
+                return Err(NpuError::ExecutionFailed(format!(
+                    "XDNA2 W sync_to_device failed ({rc_w})"
+                )));
+            }
+            Ok(self.bo_w.handle)
+        }
     }
 
     // SAFETY: Protected exclusively by Mutex inside AmdXrtGemmExecutor.
@@ -2014,6 +2101,10 @@ pub mod linux_xrt {
                     outlier_stats_init_attempted: false,
                     w_cache: Vec::new(),
                     w_cache_bytes: 0,
+                    art_cache: crate::npu::ArtifactCache::new(
+                        crate::npu::ArtifactCache::default_cache_dir(),
+                    ),
+                    art_cache_misses: std::collections::HashSet::new(),
                     instr_cache: std::collections::HashMap::new(),
                 }),
                 xclbin_path: xclbin_path.to_path_buf(),
@@ -2181,70 +2272,13 @@ pub mod linux_xrt {
                 .map_err(|_| NpuError::ExecutionFailed("XRT executor mutex poisoned".into()))?;
             let fns = Arc::clone(&st.fns);
             let ctx = st.ctx;
-            let grp_w = st.grp_w;
             let grp_x = st.grp_x;
             let grp_y = st.grp_y;
 
             let w_bytes = bfp16_w_bytes(n_pad, k_pad);
             let w_key = Self::weight_key(w_kn_f16, cols, rows);
-            const MAX_CACHE_ENTRIES: usize = 256;
-            const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
-            let w_handle = if let Some(pos) = st.w_cache.iter().position(|(k, _)| *k == w_key) {
-                let entry = st.w_cache.remove(pos);
-                let h = entry.1.handle;
-                st.w_cache.push(entry);
-                h
-            } else if w_bytes <= MAX_CACHE_BYTES {
-                while !st.w_cache.is_empty()
-                    && (st.w_cache.len() >= MAX_CACHE_ENTRIES
-                        || st.w_cache_bytes + w_bytes > MAX_CACHE_BYTES)
-                {
-                    let (_, mut ev) = st.w_cache.remove(0);
-                    st.w_cache_bytes = st.w_cache_bytes.saturating_sub(ev.cap);
-                    ev.clear(&fns);
-                }
-                let mut slot = BoSlot::empty();
-                slot.ensure(&fns, ctx, grp_w, w_bytes)?;
-                let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
-                let art_cache =
-                    crate::npu::ArtifactCache::new(crate::npu::ArtifactCache::default_cache_dir());
-                let art_key = Self::packed_w_cache_key(w_key, k_pad, n_pad);
-                if let Ok(Some(hit)) = art_cache.get(&art_key)
-                    && hit.payload.len() == w_bytes
-                {
-                    w_slice.copy_from_slice(&hit.payload);
-                } else {
-                    pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
-                    if w_bytes <= 64 * 1024 * 1024 {
-                        let _ = art_cache.put(&crate::npu::CompiledArtifact {
-                            key: art_key,
-                            payload: w_slice.to_vec(),
-                        });
-                    }
-                }
-                let rc_w = unsafe { (fns.bo_sync)(slot.handle, 1) };
-                if rc_w != 0 {
-                    slot.clear(&fns);
-                    return Err(NpuError::ExecutionFailed(format!(
-                        "XDNA2 W sync_to_device failed ({rc_w})"
-                    )));
-                }
-                let h = slot.handle;
-                st.w_cache_bytes += slot.cap;
-                st.w_cache.push((w_key, slot));
-                h
-            } else {
-                st.bo_w.ensure(&fns, ctx, grp_w, w_bytes)?;
-                let w_slice = unsafe { core::slice::from_raw_parts_mut(st.bo_w.ptr, w_bytes) };
-                pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
-                let rc_w = unsafe { (fns.bo_sync)(st.bo_w.handle, 1) };
-                if rc_w != 0 {
-                    return Err(NpuError::ExecutionFailed(format!(
-                        "XDNA2 W sync_to_device failed ({rc_w})"
-                    )));
-                }
-                st.bo_w.handle
-            };
+            let w_handle =
+                st.get_or_pack_weight_bo(w_kn_f16, cols, rows, k_pad, n_pad, w_bytes, w_key)?;
 
             let mut out = vec![0.0f32; batch * rows];
             let mut m_off = 0usize;
@@ -2379,7 +2413,7 @@ pub mod linux_xrt {
                 .map_err(|_| NpuError::ExecutionFailed("XRT executor mutex poisoned".into()))?;
             let fns = Arc::clone(&st.fns);
             let ctx = st.ctx;
-            let (grp_w, grp_x, grp_y) = (st.grp_w, st.grp_x, st.grp_y);
+            let (grp_x, grp_y) = (st.grp_x, st.grp_y);
 
             st.bo_x.ensure(&fns, ctx, grp_x, x_bytes)?;
             st.bo_y.ensure(&fns, ctx, grp_y, y_bytes)?;
@@ -2491,59 +2525,10 @@ pub mod linux_xrt {
                 let cur_w_handle = if let Some(h) = w_handle {
                     h
                 } else {
-                    const MAX_CACHE_ENTRIES: usize = 256;
-                    const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
-                    let h = if let Some(pos) = st.w_cache.iter().position(|(k, _)| *k == w_key) {
-                        let entry = st.w_cache.remove(pos);
-                        let h = entry.1.handle;
-                        st.w_cache.push(entry);
-                        h
-                    } else if w_bytes <= MAX_CACHE_BYTES {
-                        while !st.w_cache.is_empty()
-                            && (st.w_cache.len() >= MAX_CACHE_ENTRIES
-                                || st.w_cache_bytes + w_bytes > MAX_CACHE_BYTES)
-                        {
-                            let (_, mut ev) = st.w_cache.remove(0);
-                            st.w_cache_bytes = st.w_cache_bytes.saturating_sub(ev.cap);
-                            ev.clear(&fns);
-                        }
-                        let mut slot = BoSlot::empty();
-                        slot.ensure(&fns, ctx, grp_w, w_bytes)?;
-                        let w_slice = unsafe { core::slice::from_raw_parts_mut(slot.ptr, w_bytes) };
-                        let art_cache = crate::npu::ArtifactCache::new(
-                            crate::npu::ArtifactCache::default_cache_dir(),
-                        );
-                        let art_key = Self::packed_w_cache_key(w_key, k_pad, n_pad);
-                        if let Ok(Some(hit)) = art_cache.get(&art_key)
-                            && hit.payload.len() == w_bytes
-                        {
-                            w_slice.copy_from_slice(&hit.payload);
-                        } else {
-                            pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
-                            if w_bytes <= 64 * 1024 * 1024 {
-                                let _ = art_cache.put(&crate::npu::CompiledArtifact {
-                                    key: art_key,
-                                    payload: w_slice.to_vec(),
-                                });
-                            }
-                        }
-                        if unsafe { (fns.bo_sync)(slot.handle, 1) } != 0 {
-                            slot.clear(&fns);
-                            return Ok(false);
-                        }
-                        let h = slot.handle;
-                        st.w_cache_bytes += slot.cap;
-                        st.w_cache.push((w_key, slot));
-                        h
-                    } else {
-                        st.bo_w.ensure(&fns, ctx, grp_w, w_bytes)?;
-                        let w_slice =
-                            unsafe { core::slice::from_raw_parts_mut(st.bo_w.ptr, w_bytes) };
-                        pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
-                        if unsafe { (fns.bo_sync)(st.bo_w.handle, 1) } != 0 {
-                            return Ok(false);
-                        }
-                        st.bo_w.handle
+                    let Ok(h) = st
+                        .get_or_pack_weight_bo(w_kn_f16, cols, rows, k_pad, n_pad, w_bytes, w_key)
+                    else {
+                        return Ok(false);
                     };
                     w_handle = Some(h);
                     h

@@ -32,90 +32,121 @@ pub(super) fn gpu_forward_hy4_ffn(
     match ffn {
         Hy4FlashFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
-            if npu_prefill.is_some_and(|n| {
+            let fused_dense_done = npu_prefill.is_some_and(|n| {
                 n.should_parallel_split_gemm(
                     crate::core::DType::F16,
                     batch,
                     gate.rows(),
                     gate.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    gate.rows(),
-                    gate.cols(),
-                )
-            }) {
-                crate::models::npu_bridge::linear_pair_gpu_npu(
+                ) && crate::models::npu_bridge::try_ffn_npu_fused_with_act(
                     dev,
-                    npu_prefill,
+                    n,
                     gate,
                     up,
+                    down,
                     &scratch.normed,
+                    &scratch.hy4_block_out,
+                    batch,
+                    false,
+                    false,
+                )
+            });
+            if !fused_dense_done {
+                if npu_prefill.is_some_and(|n| {
+                    n.should_parallel_split_gemm(
+                        crate::core::DType::F16,
+                        batch,
+                        gate.rows(),
+                        gate.cols(),
+                    ) || n.should_offload_prefill_gemm(
+                        crate::core::DType::F16,
+                        batch,
+                        gate.rows(),
+                        gate.cols(),
+                    )
+                }) {
+                    crate::models::npu_bridge::linear_pair_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        gate,
+                        up,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    );
+                } else {
+                    let dense_q8_ready = linear_can_q8_1(gate);
+                    if dense_q8_ready
+                        || (batch == 1
+                            && gate.supports_fwht_q8_1_dp4a(dev)
+                            && up.supports_fwht_q8_1_dp4a(dev))
+                    {
+                        gate.linear_with_q8_1_blocksum(
+                            dev,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            batch,
+                        );
+                        up.linear_with_q8_1_reuse_x_blocksum(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            &scratch.x_q8_qs_alt,
+                            &scratch.x_q8_scales_alt,
+                            &scratch.x_q8_sums_alt,
+                            batch,
+                        );
+                    } else {
+                        gate.linear(
+                            dev,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        up.linear(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    }
+                }
+                activation::fused_swiglu(
+                    dev,
                     &scratch.gate,
                     &scratch.up,
+                    &scratch.gate,
+                    batch * inter,
+                );
+                if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                    dev,
+                    npu_prefill,
+                    down,
+                    &scratch.gate,
+                    &scratch.hy4_block_out,
                     &scratch.partial_scratch,
                     batch,
                     false,
-                );
-            } else {
-                let dense_q8_ready = linear_can_q8_1(gate);
-                if dense_q8_ready
-                    || (batch == 1
-                        && gate.supports_fwht_q8_1_dp4a(dev)
-                        && up.supports_fwht_q8_1_dp4a(dev))
-                {
-                    gate.linear_with_q8_1_blocksum(
+                ) {
+                    down.linear(
                         dev,
-                        &scratch.normed,
                         &scratch.gate,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        batch,
-                    );
-                    up.linear_with_q8_1_reuse_x_blocksum(
-                        dev,
-                        &scratch.normed,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        &scratch.x_q8_qs_alt,
-                        &scratch.x_q8_scales_alt,
-                        &scratch.x_q8_sums_alt,
-                        batch,
-                    );
-                } else {
-                    gate.linear(
-                        dev,
-                        &scratch.normed,
-                        &scratch.gate,
-                        &scratch.partial_scratch,
-                        batch,
-                    );
-                    up.linear(
-                        dev,
-                        &scratch.normed,
-                        &scratch.up,
+                        &scratch.hy4_block_out,
                         &scratch.partial_scratch,
                         batch,
                     );
                 }
             }
-            activation::fused_swiglu(
-                dev,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.gate,
-                batch * inter,
-            );
-            down.linear_maybe_npu(
-                dev,
-                npu_prefill,
-                &scratch.gate,
-                &scratch.hy4_block_out,
-                &scratch.partial_scratch,
-                batch,
-            );
             if let Some(p) = prof.as_deref_mut() {
                 let _ = dev.sync();
                 p.ffn_ms += t_ffn_start.elapsed().as_secs_f64() * 1e3;
@@ -821,43 +852,65 @@ pub(super) fn gpu_forward_hy4_ffn(
                     batch,
                     shexp_gate.rows(),
                     shexp_gate.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    shexp_gate.rows(),
-                    shexp_gate.cols(),
                 )
             }) {
+                let mut fused_shexp_done = false;
                 if let Some(n) = npu_prefill {
-                    n.record_shared_expert_op();
+                    fused_shexp_done = crate::models::npu_bridge::try_ffn_npu_fused_with_act(
+                        dev,
+                        n,
+                        shexp_gate,
+                        shexp_up,
+                        shexp_down,
+                        &scratch.normed,
+                        &scratch.hy4_shexp_out,
+                        batch,
+                        false,
+                        false,
+                    );
+                    if fused_shexp_done {
+                        n.record_shared_expert_op();
+                    }
                 }
-                crate::models::npu_bridge::linear_pair_gpu_npu(
-                    dev,
-                    npu_prefill,
-                    shexp_gate,
-                    shexp_up,
-                    &scratch.normed,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.partial_scratch,
-                    batch,
-                    false,
-                );
-                activation::fused_swiglu(
-                    dev,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    batch * sh_inter,
-                );
-                shexp_down.linear_maybe_npu(
-                    dev,
-                    npu_prefill,
-                    &scratch.gate,
-                    &scratch.hy4_shexp_out,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                if !fused_shexp_done {
+                    crate::models::npu_bridge::linear_pair_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        shexp_gate,
+                        shexp_up,
+                        &scratch.normed,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    );
+                    activation::fused_swiglu(
+                        dev,
+                        &scratch.gate,
+                        &scratch.up,
+                        &scratch.gate,
+                        batch * sh_inter,
+                    );
+                    if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        shexp_down,
+                        &scratch.gate,
+                        &scratch.hy4_shexp_out,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ) {
+                        shexp_down.linear(
+                            dev,
+                            &scratch.gate,
+                            &scratch.hy4_shexp_out,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                    }
+                }
             } else {
                 if ffn_q8_ready {
                     shexp_gate.linear_with_q8_1_reuse_x(

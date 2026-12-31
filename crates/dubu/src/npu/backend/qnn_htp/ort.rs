@@ -24,7 +24,7 @@ pub(crate) fn quant_graphs_enabled_from_val(val: Option<&str>) -> bool {
 
 #[allow(dead_code)]
 pub(crate) fn quant_graphs_enabled() -> bool {
-    quant_graphs_enabled_from_val(std::env::var("DUBU_NPU_QUANT_GRAPHS").ok().as_deref())
+    crate::npu::backend::quant_graphs_enabled()
 }
 
 #[allow(dead_code)]
@@ -652,7 +652,6 @@ pub mod windows_ort_qnn {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     struct WeightTileCacheKey {
-        ptr: usize,
         k: usize,
         n: usize,
         tile_k: usize,
@@ -976,15 +975,20 @@ pub mod windows_ort_qnn {
         }
 
         fn context_cache_path(&self, key: SessionKey) -> PathBuf {
+            let ptag = crate::npu::backend::active_power_profile_tag();
             let name = match key.kind {
-                SessionKind::Single => format!("qnn_mm_m{}_k{}_n{}.onnx", key.m, key.k, key.n),
-                SessionKind::Dual => format!("qnn_dual_m{}_k{}_n{}.onnx", key.m, key.k, key.n),
+                SessionKind::Single => {
+                    format!("qnn_mm_{ptag}_m{}_k{}_n{}.onnx", key.m, key.k, key.n)
+                }
+                SessionKind::Dual => {
+                    format!("qnn_dual_{ptag}_m{}_k{}_n{}.onnx", key.m, key.k, key.n)
+                }
                 SessionKind::Q4Nbits { block_size } => format!(
-                    "qnn_q4nbits_bs{block_size}_m{}_k{}_n{}.onnx",
+                    "qnn_q4nbits_{ptag}_bs{block_size}_m{}_k{}_n{}.onnx",
                     key.m, key.k, key.n
                 ),
                 SessionKind::Q8W8a8 => {
-                    format!("qnn_q8w8a8_m{}_k{}_n{}.onnx", key.m, key.k, key.n)
+                    format!("qnn_q8w8a8_{ptag}_m{}_k{}_n{}.onnx", key.m, key.k, key.n)
                 }
             };
             self.cache_dir.join(name)
@@ -1290,7 +1294,6 @@ pub mod windows_ort_qnn {
             tile_n: usize,
         ) -> Result<Arc<CachedWeightTiles>> {
             let key = WeightTileCacheKey {
-                ptr: w_kn_f16.as_ptr() as usize,
                 k,
                 n,
                 tile_k,
@@ -1634,8 +1637,15 @@ pub mod windows_ort_qnn {
             let mut tmp_row = vec![0.0f32; tile_n];
 
             if let Some(pool) = pool_opt {
+                let t_pack = std::time::Instant::now();
                 let w_cached =
                     self.get_or_pack_shared_weight_tiles(&pool, w_kn_f16, k, n, tile_k, tile_n)?;
+                let pack_us = t_pack.elapsed().as_micros() as u64;
+                if crate::npu::backend::npu_profile_enabled() {
+                    eprintln!(
+                        "[dubu-npu-profile] qnn_htp shape=[{m}x{k}x{n}] tiles={k_tiles}x{n_tiles} w_pack={pack_us}us"
+                    );
+                }
                 let mut m0 = 0;
                 while m0 < m {
                     let cm = (m - m0).min(QNN_MAX_M_BUCKET);

@@ -1158,14 +1158,24 @@ pub(super) fn gpu_forward_ernie55_core(
                     e55.situ_beta,
                     e55.situ_linear_beta,
                 );
-                down.linear_maybe_npu(
+                if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
                     dev,
                     npu_prefill,
+                    down,
                     &scratch.gate,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
                     batch,
-                );
+                    false,
+                ) {
+                    down.linear(
+                        dev,
+                        &scratch.gate,
+                        &scratch.hy4_block_out,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
                 ernie55_allreduce_f32_inplace(
                     dev,
                     tp_dist,
@@ -1248,14 +1258,24 @@ pub(super) fn gpu_forward_ernie55_core(
                     lat_dim,
                     eps,
                 );
-                routed_up.linear_maybe_npu(
+                if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
                     dev,
                     npu_prefill,
+                    routed_up,
                     &scratch.hy4_latent_in,
                     &scratch.hy4_block_out,
                     &scratch.partial_scratch,
                     batch,
-                );
+                    false,
+                ) {
+                    routed_up.linear(
+                        dev,
+                        &scratch.hy4_latent_in,
+                        &scratch.hy4_block_out,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
 
                 // Replicated shared expert SiTU
                 let sh_inter = shexp_gate.rows();
@@ -1283,14 +1303,24 @@ pub(super) fn gpu_forward_ernie55_core(
                     e55.situ_beta,
                     e55.situ_linear_beta,
                 );
-                shexp_down.linear_maybe_npu(
+                if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
                     dev,
                     npu_prefill,
+                    shexp_down,
                     &scratch.gate,
                     &scratch.hy4_shexp_out,
                     &scratch.partial_scratch,
                     batch,
-                );
+                    false,
+                ) {
+                    shexp_down.linear(
+                        dev,
+                        &scratch.gate,
+                        &scratch.hy4_shexp_out,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
                 add_inplace(
                     dev,
                     &scratch.hy4_block_out,

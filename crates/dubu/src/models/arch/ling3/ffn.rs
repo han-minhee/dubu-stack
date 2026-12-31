@@ -342,21 +342,52 @@ pub(super) fn gpu_forward_ling3_ffn(
 
                 // Compute optional shared expert first so `gpu_forward_packed_moe_exec` can fuse
                 // its addition into stage 2 when supported.
-                let has_shared =
-                    if let (Some(sg), Some(su), Some(sd)) = (shexp_gate, shexp_up, shexp_down) {
-                        let sh_inter = sg.rows();
-                        let g_buf = scratch.gate.clone();
-                        let u_buf = scratch.up.clone();
-                        let sh_out = scratch.hy4_block_out.clone();
-                        ling3_linear_group(
-                            dev,
-                            scratch,
-                            normed_in,
-                            batch,
-                            h,
-                            use_q8,
-                            &[(sg, &g_buf), (su, &u_buf)],
-                        );
+                let has_shared = if let (Some(sg), Some(su), Some(sd)) =
+                    (shexp_gate, shexp_up, shexp_down)
+                {
+                    let sh_inter = sg.rows();
+                    let g_buf = scratch.gate.clone();
+                    let u_buf = scratch.up.clone();
+                    let sh_out = scratch.hy4_block_out.clone();
+                    let fused_ok = shared_limit <= 0.0
+                        && npu_prefill.is_some_and(|n| {
+                            let ok = crate::models::npu_bridge::try_ffn_npu_fused_with_act(
+                                dev, n, sg, su, sd, normed_in, &sh_out, batch, false, false,
+                            );
+                            if ok {
+                                n.record_shared_expert_op();
+                            }
+                            ok
+                        });
+                    if !fused_ok {
+                        if crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, su, batch)
+                        {
+                            if let Some(n) = npu_prefill {
+                                n.record_shared_expert_op();
+                            }
+                            crate::models::npu_bridge::linear_pair_gpu_npu(
+                                dev,
+                                npu_prefill,
+                                sg,
+                                su,
+                                normed_in,
+                                &g_buf,
+                                &u_buf,
+                                &scratch.partial_scratch,
+                                batch,
+                                false,
+                            );
+                        } else {
+                            ling3_linear_group(
+                                dev,
+                                scratch,
+                                normed_in,
+                                batch,
+                                h,
+                                use_q8,
+                                &[(sg, &g_buf), (su, &u_buf)],
+                            );
+                        }
                         if shared_limit > 0.0 {
                             activation::fused_swiglu_post_clamped(
                                 dev,
@@ -369,11 +400,23 @@ pub(super) fn gpu_forward_ling3_ffn(
                         } else {
                             activation::fused_swiglu(dev, &g_buf, &u_buf, &g_buf, batch * sh_inter);
                         }
-                        ling3_linear(dev, scratch, sd, &g_buf, &sh_out, batch, use_q8);
-                        true
-                    } else {
-                        false
-                    };
+                        if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                            dev,
+                            npu_prefill,
+                            sd,
+                            &g_buf,
+                            &sh_out,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) {
+                            ling3_linear(dev, scratch, sd, &g_buf, &sh_out, batch, use_q8);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
                 let sh_buf = scratch.hy4_block_out.clone();
                 let shared_opt = has_shared.then_some(&sh_buf);
                 let shared_fused = gpu_forward_packed_moe_exec(

@@ -2195,8 +2195,34 @@ impl GpuGroupedLinear {
         rows: usize,
         sizes: &[usize; NUM_MODALITIES],
     ) {
+        self.forward_with_npu(dev, x, out, scratch, rows, sizes, None);
+    }
+
+    /// Unified GPU||NPU variant of [`Self::forward`] routing eligible dense projections through
+    /// [`crate::models::npu_bridge::try_diffusion_gpu_linear_npu`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_npu(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        scratch: &GpuGemmScratch,
+        rows: usize,
+        sizes: &[usize; NUM_MODALITIES],
+        npu: Option<&crate::npu::NpuSession>,
+    ) {
         if self.mats.len() == 1 {
-            self.mats[0].forward(dev, x, out, scratch, rows);
+            if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                dev,
+                npu,
+                &self.mats[0],
+                x,
+                out,
+                &scratch.partial,
+                rows,
+            ) {
+                self.mats[0].forward(dev, x, out, scratch, rows);
+            }
             return;
         }
         let mut row_off = 0usize;

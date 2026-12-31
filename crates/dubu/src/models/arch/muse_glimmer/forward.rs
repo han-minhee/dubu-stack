@@ -1049,26 +1049,16 @@ fn gpu_forward_muse_glimmer_core(
                     }
                 } else if !(batch > 1
                     && !hook_wo
-                    && npu_prefill.is_some_and(|n| {
-                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
-                            dev,
-                            Some(n),
-                            &layer.wo,
-                            &attn_out_buf,
-                            &x_buf,
-                            &scratch.partial_scratch,
-                            batch,
-                            false,
-                        ) || crate::models::npu_bridge::try_linear_npu(
-                            dev,
-                            n,
-                            &layer.wo,
-                            &attn_out_buf,
-                            &x_buf,
-                            batch,
-                            false,
-                        )
-                    }))
+                    && crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        &layer.wo,
+                        &attn_out_buf,
+                        &x_buf,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ))
                 {
                     linear_blocksum(dev, scratch, &layer.wo, &attn_out_buf, &x_buf, batch);
                 }
@@ -1948,6 +1938,7 @@ fn gpu_forward_muse_glimmer_core(
                             );
                         }
                     } else {
+                        let mut ffn_swiglu_down_done = false;
                         if fuse_ffn_norm_fwht {
                             if !try_muse_hiprtc_fp16_linear_pre_fwht(
                                 dev,
@@ -1979,19 +1970,43 @@ fn gpu_forward_muse_glimmer_core(
                                     batch,
                                 );
                             }
-                        } else if batch > 1 && npu_prefill.is_some() {
-                            crate::models::npu_bridge::linear_pair_gpu_npu(
-                                dev,
+                        } else if batch > 1
+                            && crate::models::npu_bridge::will_dispatch_pair_npu(
                                 npu_prefill,
-                                &layer.ffn_gate,
                                 &layer.ffn_up,
-                                &normed_ffn,
-                                &ffn_gate_buf,
-                                &ffn_up_buf,
-                                &scratch.partial_scratch,
                                 batch,
-                                false,
-                            );
+                            )
+                        {
+                            ffn_swiglu_down_done = !hook_down
+                                && !layer.ffn_down.expects_fwht_input()
+                                && npu_prefill.is_some_and(|n| {
+                                    crate::models::npu_bridge::try_ffn_npu_fused_with_act(
+                                        dev,
+                                        n,
+                                        &layer.ffn_gate,
+                                        &layer.ffn_up,
+                                        &layer.ffn_down,
+                                        &normed_ffn,
+                                        &x_out_buf,
+                                        batch,
+                                        false,
+                                        false,
+                                    )
+                                });
+                            if !ffn_swiglu_down_done {
+                                crate::models::npu_bridge::linear_pair_gpu_npu(
+                                    dev,
+                                    npu_prefill,
+                                    &layer.ffn_gate,
+                                    &layer.ffn_up,
+                                    &normed_ffn,
+                                    &ffn_gate_buf,
+                                    &ffn_up_buf,
+                                    &scratch.partial_scratch,
+                                    batch,
+                                    false,
+                                );
+                            }
                         } else {
                             linear_normed_group(
                                 dev,
@@ -2005,49 +2020,64 @@ fn gpu_forward_muse_glimmer_core(
                                 ],
                             );
                         }
-                        let fuse_down_fwht = !hook_down
-                            && inter_local.is_multiple_of(32)
-                            && dev.profile.plane_dim >= 32
-                            && layer.ffn_down.expects_fwht_input();
-                        if fuse_down_fwht {
-                            activation::fused_swiglu_fwht(
-                                dev,
-                                &scratch.gate,
-                                &scratch.up,
-                                &scratch.gate,
-                                batch * inter_local,
-                            );
-                            if !try_muse_hiprtc_fp16_linear_pre_fwht(
-                                dev,
-                                &layer.ffn_down,
-                                &ffn_gate_buf,
-                                &x_out_buf,
-                                batch,
-                            ) {
-                                layer.ffn_down.linear_pre_fwht(
+                        if !ffn_swiglu_down_done {
+                            let fuse_down_fwht = !hook_down
+                                && inter_local.is_multiple_of(32)
+                                && dev.profile.plane_dim >= 32
+                                && layer.ffn_down.expects_fwht_input();
+                            if fuse_down_fwht {
+                                activation::fused_swiglu_fwht(
                                     dev,
+                                    &scratch.gate,
+                                    &scratch.up,
+                                    &scratch.gate,
+                                    batch * inter_local,
+                                );
+                                if !try_muse_hiprtc_fp16_linear_pre_fwht(
+                                    dev,
+                                    &layer.ffn_down,
                                     &ffn_gate_buf,
                                     &x_out_buf,
-                                    &scratch.partial_scratch,
                                     batch,
+                                ) {
+                                    layer.ffn_down.linear_pre_fwht(
+                                        dev,
+                                        &ffn_gate_buf,
+                                        &x_out_buf,
+                                        &scratch.partial_scratch,
+                                        batch,
+                                    );
+                                }
+                            } else {
+                                activation::fused_swiglu(
+                                    dev,
+                                    &scratch.gate,
+                                    &scratch.up,
+                                    &scratch.gate,
+                                    batch * inter_local,
                                 );
+                                if !(!hook_down
+                                    && crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                                        dev,
+                                        npu_prefill,
+                                        &layer.ffn_down,
+                                        &ffn_gate_buf,
+                                        &x_out_buf,
+                                        &scratch.partial_scratch,
+                                        batch,
+                                        false,
+                                    ))
+                                {
+                                    linear_blocksum(
+                                        dev,
+                                        scratch,
+                                        &layer.ffn_down,
+                                        &ffn_gate_buf,
+                                        &x_out_buf,
+                                        batch,
+                                    );
+                                }
                             }
-                        } else {
-                            activation::fused_swiglu(
-                                dev,
-                                &scratch.gate,
-                                &scratch.up,
-                                &scratch.gate,
-                                batch * inter_local,
-                            );
-                            linear_blocksum(
-                                dev,
-                                scratch,
-                                &layer.ffn_down,
-                                &ffn_gate_buf,
-                                &x_out_buf,
-                                batch,
-                            );
                         }
                     }
                 }

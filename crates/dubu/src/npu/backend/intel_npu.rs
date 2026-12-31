@@ -641,7 +641,27 @@ mod openvino_npu {
 
     const INTEL_MATMUL_BUCKETS: &[usize] = &[32, 64, 128, 256];
     const INTEL_TILE_DIM: usize = 4096;
-    const INTEL_MAX_DIRECT_DIM: usize = 5376;
+    /// Cap direct OpenVINO NPU dispatches at 4096 per dim (and 4096*4096 weights) to prevent
+    /// `ZE_RESULT_ERROR_DEVICE_LOST` on oversized shapes such as `[M, 5376, 5376]`.
+    const INTEL_MAX_DIRECT_DIM: usize = 4096;
+    const INTEL_MAX_DIRECT_WEIGHT_ELEMS: usize = INTEL_TILE_DIM * INTEL_TILE_DIM;
+
+    #[inline]
+    fn can_run_direct(k: usize, n: usize) -> bool {
+        k <= INTEL_MAX_DIRECT_DIM
+            && n <= INTEL_MAX_DIRECT_DIM
+            && k.saturating_mul(n) <= INTEL_MAX_DIRECT_WEIGHT_ELEMS
+    }
+
+    #[inline]
+    fn current_power_profile_id() -> u8 {
+        match crate::npu::backend::active_npu_power_profile() {
+            crate::core::NpuPowerProfile::Eco => 0,
+            crate::core::NpuPowerProfile::MaxEfficiency => 1,
+            crate::core::NpuPowerProfile::Balanced => 2,
+            crate::core::NpuPowerProfile::MaxPerf => 3,
+        }
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1172,6 +1192,7 @@ mod openvino_npu {
         m: usize,
         k: usize,
         n: usize,
+        perf_profile: u8,
     }
 
     static SHARED_OV_FNS: OnceLock<Arc<OvFns>> = OnceLock::new();
@@ -1332,24 +1353,30 @@ mod openvino_npu {
         }
 
         fn artifact_key(&self, key: SessionKey) -> ArtifactKey {
+            let ptag = match key.perf_profile {
+                0 => "eco",
+                1 => "maxeff",
+                3 => "maxperf",
+                _ => "balanced",
+            };
             let (model_sha256, quant_tag) = match key.kind {
                 SessionKind::Single => (
-                    format!("intel_ov_mm_m{}_k{}_n{}", key.m, key.k, key.n),
+                    format!("intel_ov_mm_{ptag}_m{}_k{}_n{}", key.m, key.k, key.n),
                     "f16",
                 ),
                 SessionKind::Dual => (
-                    format!("intel_ov_dual_m{}_k{}_n{}", key.m, key.k, key.n),
+                    format!("intel_ov_dual_{ptag}_m{}_k{}_n{}", key.m, key.k, key.n),
                     "f16",
                 ),
                 SessionKind::Q4A16 { block_size } => (
                     format!(
-                        "intel_ov_q4a16_bs{block_size}_m{}_k{}_n{}",
+                        "intel_ov_q4a16_{ptag}_bs{block_size}_m{}_k{}_n{}",
                         key.m, key.k, key.n
                     ),
                     "q4a16",
                 ),
                 SessionKind::W8A8 => (
-                    format!("intel_ov_w8a8_m{}_k{}_n{}", key.m, key.k, key.n),
+                    format!("intel_ov_w8a8_{ptag}_m{}_k{}_n{}", key.m, key.k, key.n),
                     "w8a8",
                 ),
             };
@@ -1700,6 +1727,7 @@ mod openvino_npu {
                 m: bucket_m,
                 k,
                 n,
+                perf_profile: current_power_profile_id(),
             })?;
 
             let mut state = sess
@@ -1713,9 +1741,19 @@ mod openvino_npu {
                     bufs.x.backing[m * k..].fill(0);
                 }
                 bufs.w0.backing[..k * n].copy_from_slice(&w_kn_f16[..k * n]);
+                let t_ov = std::time::Instant::now();
                 let rc_run = unsafe { (self.fns.infer)(req_ptr) };
                 self.fns
                     .check(rc_run, "ov_infer_request_infer(NPU MatMul)")?;
+                if crate::npu::backend::npu_profile_enabled() {
+                    let us = t_ov.elapsed().as_micros() as u64;
+                    let gf =
+                        (2.0 * (m as f64) * (k as f64) * (n as f64)) / ((us.max(1) as f64) * 1.0e3);
+                    eprintln!(
+                        "[dubu-npu-profile] intel_npu op=single bucket_m={bucket_m} [{m}x{k}x{n}] exec={us}us tflops={:.2}",
+                        gf / 1000.0
+                    );
+                }
                 if let Some(ref y0) = bufs.y0 {
                     return Ok(consume(&y0.backing[..m * n]));
                 }
@@ -1786,6 +1824,7 @@ mod openvino_npu {
                 m: bucket_m,
                 k,
                 n,
+                perf_profile: current_power_profile_id(),
             })?;
 
             let mut state = sess
@@ -1878,6 +1917,7 @@ mod openvino_npu {
                     m: bucket_m,
                     k,
                     n,
+                    perf_profile: current_power_profile_id(),
                 })?;
 
                 let mut scratch = self
@@ -1972,6 +2012,7 @@ mod openvino_npu {
                     m: bucket_m,
                     k,
                     n,
+                    perf_profile: current_power_profile_id(),
                 })?;
                 let (x_q, x_scale) = quantize_activations_per_row_i8(
                     &x_f32[row * k..(row + cm) * k],
@@ -2065,7 +2106,7 @@ mod openvino_npu {
                 return Ok(Vec::new());
             }
 
-            if k <= INTEL_MAX_DIRECT_DIM && n <= INTEL_MAX_DIRECT_DIM {
+            if can_run_direct(k, n) {
                 if m <= 256 {
                     return self.run_single_bucket_f16(x_f16, w_kn_f16, m, k, n, x_padded_buf);
                 }
@@ -2087,16 +2128,20 @@ mod openvino_npu {
                 return Ok(out);
             }
 
-            let k_tile = if k <= INTEL_MAX_DIRECT_DIM {
-                k
-            } else {
-                INTEL_TILE_DIM
-            };
-            let n_tile = if n <= INTEL_MAX_DIRECT_DIM {
-                n
-            } else {
-                INTEL_TILE_DIM
-            };
+            // Balanced tiling avoids compiling asymmetric tail shapes (e.g. 5376 -> 2 x 2688
+            // instead of 4096 + 1280), preventing `ZE_RESULT_ERROR_DEVICE_LOST` and reducing blobs.
+            let k_tiles = crate::npu::backend::balanced_tile_ranges(k, INTEL_TILE_DIM);
+            let n_tiles = crate::npu::backend::balanced_tile_ranges(n, INTEL_TILE_DIM);
+            let k_tile = k_tiles
+                .iter()
+                .map(|&(_, l)| l)
+                .max()
+                .unwrap_or(INTEL_TILE_DIM);
+            let n_tile = n_tiles
+                .iter()
+                .map(|&(_, l)| l)
+                .max()
+                .unwrap_or(INTEL_TILE_DIM);
             let mut acc_f32 = vec![0.0f32; m * n];
             let mut x_tile_buf = vec![0u16; 256 * k_tile];
             let mut w_tile_buf = vec![0u16; k_tile * n_tile];
@@ -2104,12 +2149,8 @@ mod openvino_npu {
             let mut m0 = 0;
             while m0 < m {
                 let cm = (m - m0).min(256);
-                let mut n0 = 0;
-                while n0 < n {
-                    let cn = (n - n0).min(n_tile);
-                    let mut k0 = 0;
-                    while k0 < k {
-                        let ck = (k - k0).min(k_tile);
+                for &(n0, cn) in &n_tiles {
+                    for &(k0, ck) in &k_tiles {
                         if ck == k_tile && k0 == 0 && k == k_tile {
                             x_tile_buf[..cm * k_tile]
                                 .copy_from_slice(&x_f16[m0 * k..(m0 + cm) * k]);
@@ -2144,9 +2185,7 @@ mod openvino_npu {
                                 *d += f16_bits_to_f32(s);
                             }
                         }
-                        k0 += ck;
                     }
-                    n0 += cn;
                 }
                 m0 += cm;
             }
@@ -2154,7 +2193,7 @@ mod openvino_npu {
         }
 
         /// Execute `out_f16[m, n] = x_f16[m, k] * w_kn_f16[k, n]`, tiling `M > 256` and
-        /// `K/N > 5376` onto canonical static Intel NPU tiles.
+        /// `K/N > 4096` (balanced tiling) onto canonical static Intel NPU tiles.
         pub fn execute_f16(
             &self,
             x_f16: &[u16],
@@ -2338,7 +2377,7 @@ mod openvino_npu {
                 }
             }
 
-            if batch <= 256 && cols <= INTEL_MAX_DIRECT_DIM && rows <= INTEL_MAX_DIRECT_DIM {
+            if batch <= 256 && can_run_direct(cols, rows) {
                 return self.run_single_bucket_f16_with(
                     x_f16,
                     w_kn_f16,
@@ -2363,7 +2402,7 @@ mod openvino_npu {
             cols: usize,
             rows: usize,
         ) -> Result<(Vec<f32>, Vec<f32>)> {
-            if batch <= 256 && cols <= INTEL_MAX_DIRECT_DIM && rows <= INTEL_MAX_DIRECT_DIM {
+            if batch <= 256 && can_run_direct(cols, rows) {
                 let need = batch * cols;
                 if x_f32.len() < need
                     || w0_kn_f16.len() < cols * rows

@@ -1341,7 +1341,39 @@ impl GpuFlux3KleinDitModel {
         ref_timestep: Option<f32>,
         step_idx: usize,
         total_steps: usize,
+        cache: Option<&mut TeaCacheGpuState>,
+    ) -> Result<Vec<f32>> {
+        self.forward_step_gpu_cached_with_npu(
+            img_tokens,
+            grid_h,
+            grid_w,
+            txt_tokens,
+            txt_len,
+            timestep,
+            ref_timestep,
+            step_idx,
+            total_steps,
+            cache,
+            None,
+        )
+    }
+
+    /// Execute one flow-matching / flow-map denoising step on GPU with optional TeaCache reuse
+    /// and unified GPU||NPU linear offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_gpu_cached_with_npu(
+        &self,
+        img_tokens: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        timestep: f32,
+        ref_timestep: Option<f32>,
+        step_idx: usize,
+        total_steps: usize,
         mut cache: Option<&mut TeaCacheGpuState>,
+        npu: Option<&crate::npu::NpuSession>,
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
@@ -1635,16 +1667,56 @@ impl GpuFlux3KleinDitModel {
                     true,
                 );
 
-                tblk.mlp_in
-                    .forward(dev, &txt_norm, &j_mlp_in, &gemm, txt_len);
+                if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                    dev,
+                    npu,
+                    &tblk.mlp_in,
+                    &txt_norm,
+                    &j_mlp_in,
+                    &gemm.partial,
+                    txt_len,
+                ) {
+                    tblk.mlp_in
+                        .forward(dev, &txt_norm, &j_mlp_in, &gemm, txt_len);
+                }
                 split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, txt_len, mlp);
-                tblk.mlp_out.forward(dev, &j_mlp_act, &tk, &gemm, txt_len);
+                if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                    dev,
+                    npu,
+                    &tblk.mlp_out,
+                    &j_mlp_act,
+                    &tk,
+                    &gemm.partial,
+                    txt_len,
+                ) {
+                    tblk.mlp_out.forward(dev, &j_mlp_act, &tk, &gemm, txt_len);
+                }
                 norm::residual_gated_add(dev, &txt, &e_txt_gate, &tk, txt_len, d, true);
 
-                iblk.mlp_in
-                    .forward(dev, &img_norm, &j_mlp_in, &gemm, img_len);
+                if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                    dev,
+                    npu,
+                    &iblk.mlp_in,
+                    &img_norm,
+                    &j_mlp_in,
+                    &gemm.partial,
+                    img_len,
+                ) {
+                    iblk.mlp_in
+                        .forward(dev, &img_norm, &j_mlp_in, &gemm, img_len);
+                }
                 split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, img_len, mlp);
-                iblk.mlp_out.forward(dev, &j_mlp_act, &ik, &gemm, img_len);
+                if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                    dev,
+                    npu,
+                    &iblk.mlp_out,
+                    &j_mlp_act,
+                    &ik,
+                    &gemm.partial,
+                    img_len,
+                ) {
+                    iblk.mlp_out.forward(dev, &j_mlp_act, &ik, &gemm, img_len);
+                }
                 norm::residual_gated_add(dev, &img, &e_img_gate, &ik, img_len, d, true);
             }
 
@@ -1725,8 +1797,18 @@ impl GpuFlux3KleinDitModel {
                     .forward(dev, &j_attn, &j_proj, &gemm, total_len);
 
                 split_gate_up_swiglu_gpu(dev, &j_mlp_in, &j_mlp_act, total_len, mlp);
-                sblk.mlp_out
-                    .forward(dev, &j_mlp_act, &j_mlp_out, &gemm, total_len);
+                if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                    dev,
+                    npu,
+                    &sblk.mlp_out,
+                    &j_mlp_act,
+                    &j_mlp_out,
+                    &gemm.partial,
+                    total_len,
+                ) {
+                    sblk.mlp_out
+                        .forward(dev, &j_mlp_act, &j_mlp_out, &gemm, total_len);
+                }
                 crate::models::diffusion::gpu_ops::add_inplace_gpu(
                     dev,
                     &j_proj,
