@@ -32,15 +32,6 @@ const paretoCases: { name: string; peer: string; cells: ParetoCell[] }[] = [
       { label: 'Decode', headline: '1.19×', detail: '7.7 vs 6.5 tok/s' },
     ],
   },
-  {
-    name: 'Gemma 4 31B (4-bit)',
-    peer: '20gb vs Q4_K_M GGUF',
-    cells: [
-      { label: 'Quality', headline: '−19.3% PPL', detail: '22.9 vs 28.3' },
-      { label: 'RAM', headline: '−7.3%', detail: '16.1 vs 17.3 GiB' },
-      { label: 'Decode', headline: '10.51 tok/s', detail: 'vs 10.47 tok/s' },
-    ],
-  },
 ];
 ---
 
