@@ -6,8 +6,8 @@
 
 | Layer | Module | Responsibility |
 | --- | --- | --- |
-| **Inference** | `crate::engine`, `crate::models`, `crate::kernels` | Runtime loop, model graphs, CubeCL kernels, GGUF/tokenizer, KV cache |
-| **Topology** | `crate::topo` | N-tier resource graph, alias deduplication, contention groups, TOML validation |
+| **Inference** | `crate::engine`, `crate::models`, `crate::kernels` | Runtime loop, model graphs (`models/npu_bridge/`, `models/model/forward/prefill_decode/`, `models/diffusion/{gpu_ops,magi2_turbovae,magi2_earvae}/`), CubeCL kernels (`kernels/hiprtc/{cache,rdma}.rs`, `kernels/cuda/wmma_cp_async/`), GGUF/tokenizer, KV cache |
+| **Topology** | `crate::topo` | N-tier resource graph, alias deduplication, contention groups, hardware detection (`core/profile/detect/`), TOML validation |
 | **Budgets** | `crate::ledger` | Dual quotas, atomic reservations, cgroup v2 page-cache limit, NVMe TBW guards |
 | **Objects** | `crate::objects` | Logical objects, progressive quant planes, CoW KV states, recurrent checkpoints |
 | **HAL** | `crate::hal` | Queues, fences, compiled subgraphs, storage/transport traits, `.dubu` backing |

@@ -32,7 +32,7 @@ Modules:
 - `minimax_h3_ops.rs`: host-executable `MiniMaxH3DitModel` (`LinearLayer`, `rms_norm`, `lookup_adaln_embedding`, `apply_3d_rope`, `single_stream_attention`, `swiglu_mlp`, token refiner, AdaLN-Zero blocks, patchify/unpatchify, and `DiffusionBackend` impl).
 - `minimax_h3_vae.rs`: `MiniMaxH3ImageVae` safetensors header validator, `F32`/`F16`/`BF16` loader, and 2D ViT RGB decoder.
 - **Native CubeCL GPU engines** (zero-PyTorch, verified on ROCm HIP & WGPU):
-  - `gpu_ops.rs`: shared GPU AdaLN / LayerNorm / RMSNorm modulation, 3D/2D RoPE, and DiT attention kernels.
-  - `minimax_h3_gpu.rs`: native GPU MiniMax-H3 DiT denoiser.
-  - `flux3_klein.rs`: native GPU `FLUX.3-Klein` dual-stream + single-stream DiT engine.
-  - `krea2_turbo.rs`: native GPU `Krea 2 Turbo` GQA DiT engine.
+  - `gpu_ops/`: shared GPU AdaLN / LayerNorm / RMSNorm modulation, 3D/2D RoPE, FP8/W8A8, safetensors I/O, HIPRTC, and DiT attention kernels.
+  - `minimax_h3_gpu.rs`: native GPU MiniMax-H3 DiT denoiser (wired into `models/npu_bridge/diffusion.rs`).
+  - `flux3_klein.rs`: native GPU `FLUX.3-Klein` dual-stream + single-stream DiT engine (wired into `models/npu_bridge/diffusion.rs`).
+  - `krea2_turbo.rs`: native GPU `Krea 2 Turbo` GQA DiT engine (wired into `models/npu_bridge/diffusion.rs`).

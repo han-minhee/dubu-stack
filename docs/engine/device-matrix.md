@@ -29,10 +29,10 @@ No mandatory compile-time SDK links are required. Run `dubu bench hardware npu -
 
 | Hardware | NPU | Runtime | Zero-Copy Path | Verified Result |
 | --- | --- | --- | --- | --- |
-| **Apple M4** (24 GiB UMA) | ANE (`38 TOPS`) | CoreML (MILSpec v7) | `IOSurface` (64 B) | **`4.17 TF/s`** concurrent (`32/32` exact) |
-| **AMD Strix / Gorgon Halo** | XDNA 2 (`58 TOPS`) | XRT (`bfp16ebs8`) | `dma-buf` / pinned stage | **`19.66 TF/s`** pre-packed · **`8.27 TF/s`** zero-copy · **`7.52 TF/s`** concurrent |
-| **Snapdragon X2 Elite** | Hexagon V81 (`80 TOPS`) | QNN HTP (Dual-HMX) | FastRPC shared mem | **`3.08 TF/s`** Dual-HMX · **`2.64 TF/s`** concurrent |
-| **Intel Core Ultra 7 356H** | NPU 5000 (`50 TOPS`) | OpenVINO C runtime | Level Zero USM / `dma-buf` | **`1.41 TF/s`** concurrent (`24/24` exact) |
+| **Apple M4** (24 GiB UMA) | ANE (`38 TOPS`) | CoreML (MILSpec v7) | `IOSurface` (64 B) | `3.71 TF/s` NPU · **`4.09 TF/s`** concurrent (`18/18` exact) |
+| **AMD Strix / Gorgon Halo** | XDNA 2 (`58 TOPS`) | XRT (`bfp16ebs8`) | `dma-buf` / pinned stage | `19.66 TF/s` pre-packed · `9.70 TF/s` zero-copy · **`10.06 TF/s`** concurrent (`120W`) |
+| **Snapdragon X2 Elite** | Hexagon V81 (`80 TOPS`) | QNN HTP (Dual-HMX) | FastRPC shared mem | `2.49 TF/s` Dual-HMX · **`3.24 TF/s`** concurrent (`24/24` exact) |
+| **Intel Core Ultra 7 356H** | NPU 5000 (`50 TOPS`) | OpenVINO C runtime | Level Zero USM / `dma-buf` | **`1.03 TF/s`** (`256×4096²`) · `1.24×` (`256×5376²`, zero `DEVICE_LOST`) |
 
 ## 2. Multi-Node Cluster Support (`2`, `4`, and `8` Nodes)
 
