@@ -1,6 +1,8 @@
 use super::*;
 
-use crate::kernels::{Device, GpuBuffer, quant};
+use crate::kernels::{Device, GpuBuffer, quant, sampling};
+use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::config::{ModelConfig, Result};
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use cubecl::prelude::*;
 
@@ -455,6 +457,82 @@ pub(crate) fn linear_normed_group_prequant_fwht(
         return;
     }
     linear_normed_group(dev, scratch, inp, batch, cols, proj);
+}
+
+/// Run row-wise FWHT-32 into `scratch.partial_scratch` when it fits, otherwise into a fresh buffer.
+/// Returns `Some` only for the owned fallback so callers keep the scratch path allocation-free.
+pub(crate) fn fwht_rows_partial_or_owned(
+    dev: &Device,
+    scratch: &ExecutionScratch,
+    src: &GpuBuffer,
+    len: usize,
+) -> Option<GpuBuffer> {
+    if scratch.partial_scratch.len >= len {
+        quant::fwht_rows_block32(dev, src, &scratch.partial_scratch, len);
+        None
+    } else {
+        let buf = dev.empty_f32(len);
+        quant::fwht_rows_block32(dev, src, &buf, len);
+        Some(buf)
+    }
+}
+
+/// Upload batched-decode KV metadata (`block_tables`, `positions`, `seq_lens`) for independent
+/// sequences and return cloned device buffers plus the widest block-table row.
+pub(crate) fn upload_batched_decode_tables(
+    dev: &Device,
+    kv: &mut PagedKvCache,
+    scratch: &mut ExecutionScratch,
+    seqs: &mut [&mut SequenceKv],
+) -> Result<(GpuBuffer, GpuBuffer, GpuBuffer, usize)> {
+    let batch = seqs.len();
+    let mut positions = Vec::with_capacity(batch);
+    let mut seq_lens = Vec::with_capacity(batch);
+    let mut max_blocks = 1usize;
+    for s in seqs.iter_mut() {
+        kv.ensure_capacity(dev, s, s.seq_len + 1)?;
+        positions.push(s.seq_len as u32);
+        seq_lens.push((s.seq_len + 1) as u32);
+        max_blocks = max_blocks.max(s.block_table.len());
+    }
+    let mut flat_tables = vec![0u32; batch * max_blocks];
+    for (b, s) in seqs.iter().enumerate() {
+        let len = s.block_table.len();
+        flat_tables[b * max_blocks..b * max_blocks + len].copy_from_slice(&s.block_table);
+    }
+    scratch.upload_batch_decode_tables(dev, &flat_tables, &positions, &seq_lens);
+    Ok((
+        scratch.batch_block_tables.clone(),
+        scratch.batch_positions.clone(),
+        scratch.batch_seq_lens.clone(),
+        max_blocks,
+    ))
+}
+
+/// Argmax the per-token logits buffer (single-token `logits` or batched `verify_logits`) and
+/// copy the leading `batch` token IDs back to host.
+pub(crate) fn batch_argmax_logits(
+    dev: &Device,
+    cfg: &ModelConfig,
+    scratch: &ExecutionScratch,
+    batch: usize,
+) -> Result<Vec<u32>> {
+    let logits_buf = if batch == 1 {
+        &scratch.logits
+    } else {
+        &scratch.verify_logits
+    };
+    sampling::argmax_f32_batch_with_scratch(
+        dev,
+        logits_buf,
+        &scratch.argmax_stage1_vals,
+        &scratch.argmax_stage1_idxs,
+        &scratch.batch_argmax_out,
+        batch,
+        cfg.vocab_size,
+    );
+    let ids = dev.read_u32(&scratch.batch_argmax_out)?;
+    Ok(ids[..batch].to_vec())
 }
 
 // ---------- Zero-Drain GPU Tensor Utility Kernels (UMA iGPU Optimization) ----------

@@ -49,6 +49,40 @@ pub struct CpuGemma4Model {
     pub layers: Vec<CpuGemma4Layer>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cpu_gemma4_dense_mlp(
+    x: &[f32],
+    norm_w: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    down: &[f32],
+    inter: usize,
+    post_norm: Option<&[f32]>,
+    batch: usize,
+    h: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let mut fn1 = vec![0.0f32; batch * h];
+    for b in 0..batch {
+        fn1[b * h..(b + 1) * h].copy_from_slice(&cpu_rms_norm(&x[b * h..(b + 1) * h], norm_w, eps));
+    }
+    let g = cpu_matmul(&fn1, gate, batch, inter, h);
+    let u = cpu_matmul(&fn1, up, batch, inter, h);
+    let act: Vec<f32> = g
+        .iter()
+        .zip(u.iter())
+        .map(|(&a, &b)| cpu_gelu_tanh(a) * b)
+        .collect();
+    let mut out = cpu_matmul(&act, down, batch, h, inter);
+    if let Some(pn) = post_norm {
+        for b in 0..batch {
+            let n = cpu_rms_norm(&out[b * h..(b + 1) * h], pn, eps);
+            out[b * h..(b + 1) * h].copy_from_slice(&n);
+        }
+    }
+    out
+}
+
 impl CpuGemma4Model {
     pub fn from_gguf(gguf: &GgufFile, cfg: ModelConfig) -> Result<Self> {
         let g4 = &cfg.frontier.gemma4;
@@ -403,33 +437,20 @@ impl CpuGemma4Model {
             }
 
             let ffn_res = if let Some(ref moe) = layer.ffn_moe {
-                let mlp_part = if let Some((ref dg, ref du, ref dd, inter)) = layer.ffn_dense_mlp {
-                    let mut fn1 = vec![0.0f32; batch * h];
-                    for b in 0..batch {
-                        fn1[b * h..(b + 1) * h].copy_from_slice(&cpu_rms_norm(
-                            &x[b * h..(b + 1) * h],
-                            &layer.ffn_norm,
-                            eps,
-                        ));
-                    }
-                    let g = cpu_matmul(&fn1, dg, batch, inter, h);
-                    let u = cpu_matmul(&fn1, du, batch, inter, h);
-                    let act: Vec<f32> = g
-                        .iter()
-                        .zip(u.iter())
-                        .map(|(&a, &b)| cpu_gelu_tanh(a) * b)
-                        .collect();
-                    let mut out = cpu_matmul(&act, dd, batch, h, inter);
-                    if let Some(ref pn1) = layer.ffn_post_norm_1 {
-                        for b in 0..batch {
-                            let n = cpu_rms_norm(&out[b * h..(b + 1) * h], pn1, eps);
-                            out[b * h..(b + 1) * h].copy_from_slice(&n);
-                        }
-                    }
-                    Some(out)
-                } else {
-                    None
-                };
+                let mlp_part = layer.ffn_dense_mlp.as_ref().map(|(dg, du, dd, inter)| {
+                    cpu_gemma4_dense_mlp(
+                        &x,
+                        &layer.ffn_norm,
+                        dg,
+                        du,
+                        dd,
+                        *inter,
+                        layer.ffn_post_norm_1.as_deref(),
+                        batch,
+                        h,
+                        eps,
+                    )
+                });
 
                 let mut router_in = vec![0.0f32; batch * h];
                 let mut moe_in = vec![0.0f32; batch * h];
@@ -459,23 +480,8 @@ impl CpuGemma4Model {
                     }
                 }
                 mout
-            } else if let Some((ref dg, ref du, ref dd, inter)) = layer.ffn_dense_mlp {
-                let mut fn1 = vec![0.0f32; batch * h];
-                for b in 0..batch {
-                    fn1[b * h..(b + 1) * h].copy_from_slice(&cpu_rms_norm(
-                        &x[b * h..(b + 1) * h],
-                        &layer.ffn_norm,
-                        eps,
-                    ));
-                }
-                let g = cpu_matmul(&fn1, dg, batch, inter, h);
-                let u = cpu_matmul(&fn1, du, batch, inter, h);
-                let act: Vec<f32> = g
-                    .iter()
-                    .zip(u.iter())
-                    .map(|(&a, &b)| cpu_gelu_tanh(a) * b)
-                    .collect();
-                cpu_matmul(&act, dd, batch, h, inter)
+            } else if let Some((dg, du, dd, inter)) = layer.ffn_dense_mlp.as_ref() {
+                cpu_gemma4_dense_mlp(&x, &layer.ffn_norm, dg, du, dd, *inter, None, batch, h, eps)
             } else {
                 vec![0.0f32; batch * h]
             };

@@ -4,6 +4,7 @@ use crate::kernels::{
     Device, GpuBuffer, activation, attention, gemv, hyperconn, moe, norm, quant, rope, shortconv,
 };
 use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::arch::ops::fwht_rows_partial_or_owned;
 use crate::models::arch::{PackedMoeProj, add_inplace, copy_slice, dist_tp_allreduce_gpu_inplace};
 use crate::models::config::{ModelConfig, ModelError, Result};
 use crate::models::dist::DistContext;
@@ -246,15 +247,7 @@ pub(super) fn gpu_loop_control_into(
     }
 
     if ctrl_gain.expects_fwht_input() && ctrl_forget.expects_fwht_input() {
-        let needed = batch * cols_rank;
-        let rot = if scratch.partial_scratch.len >= needed {
-            quant::fwht_rows_block32(dev, lc_gate, &scratch.partial_scratch, needed);
-            None
-        } else {
-            let b = dev.empty_f32(needed);
-            quant::fwht_rows_block32(dev, lc_gate, &b, needed);
-            Some(b)
-        };
+        let rot = fwht_rows_partial_or_owned(dev, scratch, lc_gate, batch * cols_rank);
         let rot_ref = rot.as_ref().unwrap_or(&scratch.partial_scratch);
         ctrl_gain.linear_pre_fwht(dev, rot_ref, lc_gain, &scratch.partial_scratch, batch);
         ctrl_forget.linear_pre_fwht(dev, rot_ref, lc_forget, &scratch.partial_scratch, batch);
@@ -1357,20 +1350,8 @@ pub(super) fn gpu_inkling2_visit(
                     1,
                 );
             } else if layer.wk.expects_fwht_input() && kp.expects_fwht_input() {
-                let needed = batch * h;
-                let n1 = if scratch.partial_scratch.len >= needed {
-                    quant::fwht_rows_block32(
-                        dev,
-                        &normed_inputs[k_in_idx],
-                        &scratch.partial_scratch,
-                        needed,
-                    );
-                    None
-                } else {
-                    let b1 = dev.empty_f32(needed);
-                    quant::fwht_rows_block32(dev, &normed_inputs[k_in_idx], &b1, needed);
-                    Some(b1)
-                };
+                let n1 =
+                    fwht_rows_partial_or_owned(dev, scratch, &normed_inputs[k_in_idx], batch * h);
                 let n1_ref = n1.as_ref().unwrap_or(&scratch.partial_scratch);
                 layer
                     .wk
@@ -1462,20 +1443,8 @@ pub(super) fn gpu_inkling2_visit(
                     1,
                 );
             } else if layer.wv.expects_fwht_input() && vp.expects_fwht_input() {
-                let needed = batch * h;
-                let n2 = if scratch.partial_scratch.len >= needed {
-                    quant::fwht_rows_block32(
-                        dev,
-                        &normed_inputs[v_in_idx],
-                        &scratch.partial_scratch,
-                        needed,
-                    );
-                    None
-                } else {
-                    let b2 = dev.empty_f32(needed);
-                    quant::fwht_rows_block32(dev, &normed_inputs[v_in_idx], &b2, needed);
-                    Some(b2)
-                };
+                let n2 =
+                    fwht_rows_partial_or_owned(dev, scratch, &normed_inputs[v_in_idx], batch * h);
                 let n2_ref = n2.as_ref().unwrap_or(&scratch.partial_scratch);
                 layer
                     .wv

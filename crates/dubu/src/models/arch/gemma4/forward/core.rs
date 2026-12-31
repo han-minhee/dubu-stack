@@ -2,6 +2,7 @@ use super::super::*;
 use super::BatchedDecodeInfo;
 use crate::kernels::{Device, GpuBuffer, activation, attention, gemv, norm, quant, rope};
 use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::arch::ops::fwht_rows_partial_or_owned;
 use crate::models::arch::{
     add_into, copy_slice, dist_pp_recv_residual, dist_pp_send_residual, mul_broadcast_row,
 };
@@ -716,20 +717,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                 let qkv_fp16_ready = false;
 
                 let qkv_rot_owned = if qkv_fwht && !qkv_fp16_ready {
-                    let needed = cur_batch * h;
-                    if scratch.partial_scratch.len >= needed {
-                        quant::fwht_rows_block32(
-                            dev,
-                            &scratch.normed,
-                            &scratch.partial_scratch,
-                            needed,
-                        );
-                        None
-                    } else {
-                        let buf = dev.empty_f32(needed);
-                        quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
-                        Some(buf)
-                    }
+                    fwht_rows_partial_or_owned(dev, scratch, &scratch.normed, cur_batch * h)
                 } else {
                     None
                 };
@@ -1355,19 +1343,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                             let ffn_fp16_ready = false;
                             let needed = cur_batch * h;
                             let owned = if !ffn_fp16_ready {
-                                if scratch.partial_scratch.len >= needed {
-                                    quant::fwht_rows_block32(
-                                        dev,
-                                        &scratch.normed,
-                                        &scratch.partial_scratch,
-                                        needed,
-                                    );
-                                    None
-                                } else {
-                                    let buf = dev.empty_f32(needed);
-                                    quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
-                                    Some(buf)
-                                }
+                                fwht_rows_partial_or_owned(dev, scratch, &scratch.normed, needed)
                             } else {
                                 None
                             };
@@ -2343,19 +2319,7 @@ pub(crate) fn gpu_forward_gemma4_core(
                     let ffn_fp16_ready = false;
                     let needed = cur_batch * h;
                     let owned = if !ffn_fp16_ready {
-                        if scratch.partial_scratch.len >= needed {
-                            quant::fwht_rows_block32(
-                                dev,
-                                &scratch.normed,
-                                &scratch.partial_scratch,
-                                needed,
-                            );
-                            None
-                        } else {
-                            let buf = dev.empty_f32(needed);
-                            quant::fwht_rows_block32(dev, &scratch.normed, &buf, needed);
-                            Some(buf)
-                        }
+                        fwht_rows_partial_or_owned(dev, scratch, &scratch.normed, needed)
                     } else {
                         None
                     };

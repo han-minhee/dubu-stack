@@ -662,9 +662,12 @@ pub(super) fn linear_qkv_sep_blocksum(
     } else {
         false
     };
+    #[cfg(not(all(feature = "hip", target_os = "linux")))]
+    let qkv_preq_i8_ready = false;
 
-    if !fused_qk && let Some(wq) = &layer.wq {
-        if cur_batch == 1
+    if !fused_qk
+        && let Some(wq) = &layer.wq
+        && !(cur_batch == 1
             && pre_fwht_q8_1_ready
             && wq.linear_prequantized_fwht_q8_1_blocksum(
                 dev,
@@ -672,137 +675,38 @@ pub(super) fn linear_qkv_sep_blocksum(
                 &scratch.x_q8_scales,
                 &scratch.x_q8_sums,
                 &scratch.q,
-            )
-        {
-        } else if exact_verify
-            && cur_batch > 1
-            && wq.expects_fwht_input()
-            && wq.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
-        {
-            wq.linear_with_q8_1_blocksum_verify(
-                dev,
-                &scratch.normed,
-                &scratch.q,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                cur_batch,
-            );
-        } else if qkv_fwht && wq.expects_fwht_input() {
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            let did_fp16 = qkv_f16.is_some_and(|f16| {
-                try_linear_pre_fwht_fp16_128(dev, wq, Some(qkv_rot), f16, &scratch.q, cur_batch)
-            });
-            #[cfg(not(all(feature = "hip", target_os = "linux")))]
-            let did_fp16 = false;
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            let did_preq = !did_fp16
-                && qkv_preq_i8_ready
-                && try_linear_pre_fwht_preq_i8(
-                    dev,
-                    wq,
-                    qkv_rot,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.q,
-                    cur_batch,
-                );
-            #[cfg(not(all(feature = "hip", target_os = "linux")))]
-            let did_preq = false;
-            if !did_fp16 && !did_preq {
-                wq.linear_pre_fwht(
-                    dev,
-                    qkv_rot,
-                    &scratch.q,
-                    &scratch.partial_scratch,
-                    cur_batch,
-                );
-            }
-        } else {
-            wq.linear_with_q8_1_blocksum(
-                dev,
-                &scratch.normed,
-                &scratch.q,
-                &scratch.partial_scratch,
-                &scratch.x_q8_qs,
-                &scratch.x_q8_scales,
-                &scratch.x_q8_sums,
-                cur_batch,
-            );
-        }
+            ))
+    {
+        linear_qkv_proj_blocksum(
+            dev,
+            wq,
+            &scratch.q,
+            scratch,
+            exact_verify,
+            qkv_fwht,
+            qkv_rot,
+            qkv_f16,
+            qkv_preq_i8_ready,
+            cur_batch,
+            false,
+        );
     }
     if layer.has_kv_write {
         let wq_fwht = layer.wq.as_ref().map(|w| w.expects_fwht_input());
         if !fused_qk && let Some(wk) = &layer.wk {
-            if exact_verify
-                && cur_batch > 1
-                && wk.expects_fwht_input()
-                && wk.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
-            {
-                wk.linear_with_q8_1_blocksum_verify(
-                    dev,
-                    &scratch.normed,
-                    &scratch.k,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-            } else if qkv_fwht && wk.expects_fwht_input() {
-                #[cfg(all(feature = "hip", target_os = "linux"))]
-                let did_fp16 = qkv_f16.is_some_and(|f16| {
-                    try_linear_pre_fwht_fp16_128(dev, wk, Some(qkv_rot), f16, &scratch.k, cur_batch)
-                });
-                #[cfg(not(all(feature = "hip", target_os = "linux")))]
-                let did_fp16 = false;
-                #[cfg(all(feature = "hip", target_os = "linux"))]
-                let did_preq = !did_fp16
-                    && qkv_preq_i8_ready
-                    && try_linear_pre_fwht_preq_i8(
-                        dev,
-                        wk,
-                        qkv_rot,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.k,
-                        cur_batch,
-                    );
-                #[cfg(not(all(feature = "hip", target_os = "linux")))]
-                let did_preq = false;
-                if !did_fp16 && !did_preq {
-                    wk.linear_pre_fwht(
-                        dev,
-                        qkv_rot,
-                        &scratch.k,
-                        &scratch.partial_scratch,
-                        cur_batch,
-                    );
-                }
-            } else if !fused_qk && wq_fwht == Some(wk.expects_fwht_input()) {
-                wk.linear_with_q8_1_reuse_x_blocksum(
-                    dev,
-                    &scratch.normed,
-                    &scratch.k,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-            } else {
-                wk.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.normed,
-                    &scratch.k,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-            }
+            linear_qkv_proj_blocksum(
+                dev,
+                wk,
+                &scratch.k,
+                scratch,
+                exact_verify,
+                qkv_fwht,
+                qkv_rot,
+                qkv_f16,
+                qkv_preq_i8_ready,
+                cur_batch,
+                wq_fwht == Some(wk.expects_fwht_input()),
+            );
         }
         if let Some(wv) = &layer.wv {
             let can_reuse = (!fused_qk && wq_fwht == Some(wv.expects_fwht_input()))
@@ -812,75 +716,106 @@ pub(super) fn linear_qkv_sep_blocksum(
                         .wk
                         .as_ref()
                         .is_some_and(|w| w.expects_fwht_input() == wv.expects_fwht_input()));
-            if exact_verify
-                && cur_batch > 1
-                && wv.expects_fwht_input()
-                && wv.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
-            {
-                wv.linear_with_q8_1_blocksum_verify(
-                    dev,
-                    &scratch.normed,
-                    &scratch.v,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-            } else if qkv_fwht && wv.expects_fwht_input() {
-                #[cfg(all(feature = "hip", target_os = "linux"))]
-                let did_fp16 = qkv_f16.is_some_and(|f16| {
-                    try_linear_pre_fwht_fp16_128(dev, wv, Some(qkv_rot), f16, &scratch.v, cur_batch)
-                });
-                #[cfg(not(all(feature = "hip", target_os = "linux")))]
-                let did_fp16 = false;
-                #[cfg(all(feature = "hip", target_os = "linux"))]
-                let did_preq = !did_fp16
-                    && qkv_preq_i8_ready
-                    && try_linear_pre_fwht_preq_i8(
-                        dev,
-                        wv,
-                        qkv_rot,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.v,
-                        cur_batch,
-                    );
-                #[cfg(not(all(feature = "hip", target_os = "linux")))]
-                let did_preq = false;
-                if !did_fp16 && !did_preq {
-                    wv.linear_pre_fwht(
-                        dev,
-                        qkv_rot,
-                        &scratch.v,
-                        &scratch.partial_scratch,
-                        cur_batch,
-                    );
-                }
-            } else if can_reuse {
-                wv.linear_with_q8_1_reuse_x_blocksum(
-                    dev,
-                    &scratch.normed,
-                    &scratch.v,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-            } else {
-                wv.linear_with_q8_1_blocksum(
-                    dev,
-                    &scratch.normed,
-                    &scratch.v,
-                    &scratch.partial_scratch,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    &scratch.x_q8_sums,
-                    cur_batch,
-                );
-            }
+            linear_qkv_proj_blocksum(
+                dev,
+                wv,
+                &scratch.v,
+                scratch,
+                exact_verify,
+                qkv_fwht,
+                qkv_rot,
+                qkv_f16,
+                qkv_preq_i8_ready,
+                cur_batch,
+                can_reuse,
+            );
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_qkv_proj_blocksum(
+    dev: &Device,
+    w: &WeightMatrix,
+    out: &GpuBuffer,
+    scratch: &ExecutionScratch,
+    exact_verify: bool,
+    qkv_fwht: bool,
+    qkv_rot: &GpuBuffer,
+    #[cfg_attr(
+        not(all(feature = "hip", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    qkv_f16: Option<&GpuBuffer>,
+    #[cfg_attr(
+        not(all(feature = "hip", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    qkv_preq_i8_ready: bool,
+    cur_batch: usize,
+    allow_reuse: bool,
+) {
+    if exact_verify
+        && cur_batch > 1
+        && w.expects_fwht_input()
+        && w.supports_batched_fwht_q8_1_blocksum(dev, cur_batch)
+    {
+        w.linear_with_q8_1_blocksum_verify(
+            dev,
+            &scratch.normed,
+            out,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            cur_batch,
+        );
+    } else if qkv_fwht && w.expects_fwht_input() {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let did_fp16 = qkv_f16.is_some_and(|f16| {
+            try_linear_pre_fwht_fp16_128(dev, w, Some(qkv_rot), f16, out, cur_batch)
+        });
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let did_fp16 = false;
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let did_preq = !did_fp16
+            && qkv_preq_i8_ready
+            && try_linear_pre_fwht_preq_i8(
+                dev,
+                w,
+                qkv_rot,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                out,
+                cur_batch,
+            );
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let did_preq = false;
+        if !did_fp16 && !did_preq {
+            w.linear_pre_fwht(dev, qkv_rot, out, &scratch.partial_scratch, cur_batch);
+        }
+    } else if allow_reuse {
+        w.linear_with_q8_1_reuse_x_blocksum(
+            dev,
+            &scratch.normed,
+            out,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            cur_batch,
+        );
+    } else {
+        w.linear_with_q8_1_blocksum(
+            dev,
+            &scratch.normed,
+            out,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            cur_batch,
+        );
     }
 }
 
