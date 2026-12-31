@@ -269,7 +269,9 @@ pub fn discover_catalog(paths: &Paths, dir: Option<&Path>, hub: &HubConfig) -> C
 
 pub fn refresh_remote_catalog(paths: &Paths, hub: &HubConfig) -> Result<CatalogSnapshot> {
     let entries = fetch_remote_catalog(hub)?;
-    let _ = save_cached_remote_catalog(paths, hub, &entries);
+    if let Err(err) = save_cached_remote_catalog(paths, hub, &entries) {
+        tracing::warn!("failed to cache remote catalog for {}: {err}", hub.repo);
+    }
     Ok(CatalogSnapshot {
         label: hub.repo.clone(),
         entries,
@@ -285,29 +287,59 @@ pub fn load_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry
         .or_else(find_checkout_catalog_dir);
     if let Some(dir) = resolved {
         let models_dir = dir.join("models");
-        if let Ok(docs) = load_model_docs(&models_dir) {
-            return entries_from_model_docs(&docs, &dir.display().to_string(), false);
+        if models_dir.is_dir() {
+            match load_model_docs(&models_dir) {
+                Ok(docs) => {
+                    return entries_from_model_docs(&docs, &dir.display().to_string(), false);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "failed to load model docs from {}: {err}",
+                        models_dir.display()
+                    );
+                }
+            }
         }
         let mut by_id: BTreeMap<String, CatalogModelEntry> = BTreeMap::new();
         let profiles_dir = dir.join("profiles");
-        if let Ok(read_dir) = fs::read_dir(&profiles_dir) {
-            let mut files: Vec<PathBuf> = read_dir
-                .filter_map(|e| e.ok().map(|item| item.path()))
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-                .collect();
-            files.sort();
-            for path in files {
-                if let Ok(raw) = fs::read(&path) {
-                    let label = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("profile")
-                        .to_owned();
-                    for entry in parse_catalog_manifest_bytes(&raw, &label) {
-                        merge_catalog_entry(&mut by_id, entry);
+        match fs::read_dir(&profiles_dir) {
+            Ok(read_dir) => {
+                let mut files: Vec<PathBuf> = read_dir
+                    .filter_map(|e| match e {
+                        Ok(item) => Some(item.path()),
+                        Err(err) => {
+                            tracing::warn!(
+                                "failed reading entry in {}: {err}",
+                                profiles_dir.display()
+                            );
+                            None
+                        }
+                    })
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                    .collect();
+                files.sort();
+                for path in files {
+                    match fs::read(&path) {
+                        Ok(raw) => {
+                            let label = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("profile")
+                                .to_owned();
+                            for entry in parse_catalog_manifest_bytes(&raw, &label) {
+                                merge_catalog_entry(&mut by_id, entry);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!("failed to read profile {}: {err}", path.display());
+                        }
                     }
                 }
             }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!("failed to read {}: {err}", profiles_dir.display());
+            }
+            Err(_) => {}
         }
         return by_id.into_values().collect();
     }
@@ -326,8 +358,14 @@ pub(super) fn merge_catalog_entry(
         Some(existing) => {
             let existing_has_upstream = existing.files.iter().any(|f| f.repo.is_some());
             let new_has_upstream = entry.files.iter().any(|f| f.repo.is_some());
-            let existing_bytes: u64 = existing.files.iter().filter_map(|f| f.bytes).sum();
-            let new_bytes: u64 = entry.files.iter().filter_map(|f| f.bytes).sum();
+            let existing_bytes = crate::catalog::profile::checked_byte_sum(
+                existing.files.iter().filter_map(|f| f.bytes),
+            )
+            .unwrap_or(u64::MAX);
+            let new_bytes = crate::catalog::profile::checked_byte_sum(
+                entry.files.iter().filter_map(|f| f.bytes),
+            )
+            .unwrap_or(u64::MAX);
             if (!existing_has_upstream && new_has_upstream)
                 || (existing_has_upstream == new_has_upstream
                     && new_bytes > 0
@@ -369,7 +407,10 @@ pub fn parse_catalog_manifest_bytes(raw: &[u8], source_label: &str) -> Vec<Catal
             .into_iter()
             .filter(|m| !m.id.is_empty() && !m.files.is_empty())
             .map(|m| {
-                let total_bytes: u64 = m.files.iter().filter_map(|f| f.bytes).sum();
+                let total_bytes = crate::catalog::profile::checked_byte_sum(
+                    m.files.iter().filter_map(|f| f.bytes),
+                )
+                .unwrap_or(u64::MAX);
                 CatalogModelEntry {
                     id: m.id,
                     kind: m.kind,
@@ -471,15 +512,27 @@ impl ModelRegistry {
         };
         if delete_files {
             for f in &removed.files {
-                if f.path.exists() {
-                    let _ = fs::remove_file(&f.path);
+                match fs::remove_file(&f.path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("remove model file {}", f.path.display()));
+                    }
                 }
             }
             if let Some(dir) = removed.primary_path.parent()
                 && dir.file_name().and_then(|s| s.to_str()) == Some(id)
                 && fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
             {
-                let _ = fs::remove_dir(dir);
+                match fs::remove_dir(dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("remove model dir {}", dir.display()));
+                    }
+                }
             }
         }
         Ok(Some(removed))

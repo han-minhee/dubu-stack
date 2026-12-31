@@ -187,9 +187,7 @@ pub const RECIPE_HIPRTC_GEMV_SHIFT: u32 = 12;
 pub const RECIPE_SYNC_STRIDE_SHIFT: u32 = 14;
 pub const RECIPE_SYNC_STRIDE_MASK: u64 = 0xFF;
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack.contains(n))
-}
+use super::detect::contains_any;
 
 fn is_valid_kv_hint(raw: &str) -> bool {
     matches!(
