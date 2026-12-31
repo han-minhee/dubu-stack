@@ -47,7 +47,13 @@ pub fn verify_catalog(root: &Path) -> Result<CatalogReport> {
             if variant.files.is_empty() {
                 errors.push(format!("model '{id}/{vname}' has no files"));
             }
-            let total_bytes = variant.total_bytes();
+            let total_bytes = match variant.checked_total_bytes() {
+                Ok(total) => total,
+                Err(_) => {
+                    errors.push(format!("model '{id}/{vname}': byte total overflow"));
+                    continue;
+                }
+            };
             let lazy_ok = match variant.lazy_table_bytes {
                 Some(size) => variant.lazy_table && size > 0 && size < total_bytes,
                 None => !variant.lazy_table,

@@ -130,6 +130,13 @@ pub struct ModelVariant {
 }
 
 impl ModelVariant {
+    /// Checked sum of all file byte sizes for this variant.
+    pub(crate) fn checked_total_bytes(&self) -> Result<u64> {
+        checked_byte_sum(self.files.iter().map(|f| f.bytes))
+            .context("model variant byte total overflow")
+    }
+
+    /// Total byte size of all files in this variant (saturates to `u64::MAX` on overflow).
     pub fn total_bytes(&self) -> u64 {
         checked_byte_sum(self.files.iter().map(|f| f.bytes)).unwrap_or(u64::MAX)
     }

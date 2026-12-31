@@ -243,7 +243,9 @@ pub(super) fn download_catalog_entry(
         .first()
         .map(|f| f.path.clone())
         .context("model entry had no files")?;
-    let total_bytes: u64 = installed_files.iter().map(|f| f.bytes).sum();
+    let total_bytes =
+        crate::catalog::profile::checked_byte_sum(installed_files.iter().map(|f| f.bytes))
+            .context("installed model byte total overflow")?;
 
     let installed = InstalledModel {
         id: id.to_owned(),
@@ -353,11 +355,16 @@ pub(super) fn download_single_artifact(
         resume_offset = 0;
     }
 
-    let content_length = resp
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+    let content_length = match resp.headers().get(header::CONTENT_LENGTH) {
+        Some(v) => Some(
+            v.to_str()
+                .context("invalid Content-Length header")?
+                .trim()
+                .parse::<u64>()
+                .context("invalid Content-Length value")?,
+        ),
+        None => None,
+    };
     let total_expected = match expected_bytes {
         Some(v) => Some(v),
         None => match content_length {
@@ -371,17 +378,19 @@ pub(super) fn download_single_artifact(
     };
 
     if resume_offset > 0 {
-        let range = resp
-            .headers()
-            .get(header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .context("missing Content-Range on resume")?;
+        let range = match resp.headers().get(header::CONTENT_RANGE) {
+            Some(v) => v.to_str().context("invalid Content-Range header")?,
+            None => bail!("missing Content-Range on resume"),
+        };
         verify_resume(range, resume_offset, total_expected)?;
     }
     if let Some(total) = total_expected {
         let dir = dest.parent().context("missing download directory")?;
         let free = fs2::available_space(dir).context("check model cache free space")?;
-        check_space(total.saturating_sub(resume_offset), free)?;
+        let needed = total
+            .checked_sub(resume_offset)
+            .context("download resume offset exceeds total length")?;
+        check_space(needed, free)?;
     }
     let mut file = if resume_offset > 0 {
         let mut f = OpenOptions::new()
@@ -424,12 +433,20 @@ pub(super) fn download_single_artifact(
             break;
         }
         file.write_all(&buf[..n])?;
-        downloaded += n as u64;
+        downloaded = downloaded
+            .checked_add(n as u64)
+            .context("downloaded byte count overflow")?;
         if let Some(limit) = expected_bytes
             && downloaded > limit
         {
             drop(file);
-            let _ = fs::remove_file(&part_path);
+            if let Err(cleanup_err) = fs::remove_file(&part_path) {
+                tracing::warn!(
+                    path = %part_path.display(),
+                    error = %cleanup_err,
+                    "failed to remove oversized partial download"
+                );
+            }
             bail!("download exceeded expected byte length ({limit} bytes)");
         }
         if !quiet && last_report.elapsed() >= Duration::from_millis(750) {
@@ -458,7 +475,13 @@ pub(super) fn download_single_artifact(
     if let Some(exp_bytes) = expected_bytes
         && actual_bytes != exp_bytes
     {
-        let _ = fs::remove_file(&part_path);
+        if let Err(cleanup_err) = fs::remove_file(&part_path) {
+            tracing::warn!(
+                path = %part_path.display(),
+                error = %cleanup_err,
+                "failed to remove mismatched-size partial download"
+            );
+        }
         bail!(
             "size mismatch for {}: expected {exp_bytes} bytes, got {actual_bytes}",
             dest.display()
@@ -467,7 +490,13 @@ pub(super) fn download_single_artifact(
     if let Some(exp_sha) = expected_sha256
         && !actual_sha.eq_ignore_ascii_case(exp_sha)
     {
-        let _ = fs::remove_file(&part_path);
+        if let Err(cleanup_err) = fs::remove_file(&part_path) {
+            tracing::warn!(
+                path = %part_path.display(),
+                error = %cleanup_err,
+                "failed to remove bad-SHA partial download"
+            );
+        }
         bail!(
             "SHA-256 mismatch for {}: expected {exp_sha}, got {actual_sha}",
             dest.display()

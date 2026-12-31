@@ -712,3 +712,174 @@ fn explicit_hub_request_never_substitutes_the_builtin_starter() -> Result<()> {
     assert!(err.to_string().contains("fetch requested Hub catalog"));
     Ok(())
 }
+
+#[test]
+fn merge_catalog_entry_rejects_overflowing_totals() {
+    let mut by_id = std::collections::BTreeMap::new();
+    let valid = CatalogModelEntry {
+        id: "demo".to_owned(),
+        kind: "generation".to_owned(),
+        context: None,
+        approx_gib: Some(1.0),
+        source: "valid".to_owned(),
+        files: vec![CatalogFileSpec {
+            path: "a.gguf".to_owned(),
+            bytes: Some(100),
+            sha256: None,
+            repo: Some("org/repo".to_owned()),
+            revision: None,
+            source_path: None,
+        }],
+    };
+    let overflow = CatalogModelEntry {
+        id: "demo".to_owned(),
+        kind: "generation".to_owned(),
+        context: None,
+        approx_gib: None,
+        source: "overflow".to_owned(),
+        files: vec![
+            CatalogFileSpec {
+                path: "a.gguf".to_owned(),
+                bytes: Some(u64::MAX),
+                sha256: None,
+                repo: Some("org/repo".to_owned()),
+                revision: None,
+                source_path: None,
+            },
+            CatalogFileSpec {
+                path: "b.gguf".to_owned(),
+                bytes: Some(1),
+                sha256: None,
+                repo: Some("org/repo".to_owned()),
+                revision: None,
+                source_path: None,
+            },
+        ],
+    };
+
+    catalog::merge_catalog_entry(&mut by_id, valid.clone());
+    catalog::merge_catalog_entry(&mut by_id, overflow.clone());
+    assert_eq!(by_id["demo"].source, "valid");
+
+    by_id.clear();
+    catalog::merge_catalog_entry(&mut by_id, overflow);
+    catalog::merge_catalog_entry(&mut by_id, valid);
+    assert_eq!(by_id["demo"].source, "valid");
+}
+
+#[test]
+fn try_parse_catalog_manifest_bytes_reports_malformed_and_overflow() {
+    let err = catalog::try_parse_catalog_manifest_bytes(b"{", "broken.json").unwrap_err();
+    assert!(
+        err.to_string().contains("broken.json"),
+        "expected source label in error: {err:#}"
+    );
+
+    let overflow_json = format!(
+        r#"{{"models":[{{"id":"big","files":[{{"path":"a.gguf","bytes":{}}},{{"path":"b.gguf","bytes":1}}]}}]}}"#,
+        u64::MAX
+    );
+    let err = catalog::try_parse_catalog_manifest_bytes(overflow_json.as_bytes(), "overflow.json")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("overflow"),
+        "expected overflow error: {err:#}"
+    );
+}
+
+#[test]
+fn registry_remove_keeps_entry_on_partial_failure() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let model_dir = tmp.path().join("demo");
+    fs::create_dir_all(&model_dir)?;
+    let ok_file = model_dir.join("part1.gguf");
+    fs::write(&ok_file, b"ok")?;
+    // A directory path cannot be removed with `fs::remove_file`, simulating a
+    // deterministic deletion failure on the second entry.
+    let bad_file = model_dir.join("part2-dir");
+    fs::create_dir_all(&bad_file)?;
+
+    let mut reg = ModelRegistry::default();
+    reg.upsert(InstalledModel {
+        id: "demo".to_owned(),
+        repo: "org/repo".to_owned(),
+        revision: "main".to_owned(),
+        files: vec![
+            InstalledFile {
+                name: "part1.gguf".to_owned(),
+                path: ok_file.clone(),
+                bytes: 2,
+                sha256: "00".to_owned(),
+            },
+            InstalledFile {
+                name: "part2-dir".to_owned(),
+                path: bad_file.clone(),
+                bytes: 0,
+                sha256: "00".to_owned(),
+            },
+        ],
+        primary_path: ok_file.clone(),
+        total_bytes: 2,
+        context: None,
+        installed_at_unix: 0,
+    });
+
+    let err = reg.remove("demo", true).unwrap_err();
+    assert!(err.to_string().contains("failed to remove model 'demo'"));
+    assert!(reg.get("demo").is_some(), "entry must remain for retry");
+    assert!(!ok_file.exists(), "removable files should still be deleted");
+
+    fs::remove_dir(&bad_file)?;
+    assert!(reg.remove("demo", true)?.is_some());
+    assert!(reg.get("demo").is_none());
+    Ok(())
+}
+
+#[test]
+fn verify_catalog_rejects_overflowing_variant_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let models = tmp.path().join("catalog/models");
+    fs::create_dir_all(&models)?;
+    let doc = serde_json::json!({
+        "schema": 2,
+        "id": "overflow-model",
+        "kind": "generation",
+        "context": 4096,
+        "default_variant": "v1",
+        "variants": {
+            "v1": {
+                "files": [
+                    {
+                        "path": "a.gguf",
+                        "bytes": u64::MAX,
+                        "sha256": "a".repeat(64),
+                        "repo": "dubu-stack/overflow-model",
+                        "revision": "b".repeat(40)
+                    },
+                    {
+                        "path": "b.gguf",
+                        "bytes": 1,
+                        "sha256": "c".repeat(64),
+                        "repo": "dubu-stack/overflow-model",
+                        "revision": "b".repeat(40)
+                    }
+                ]
+            }
+        }
+    });
+    fs::write(
+        models.join("overflow-model.json"),
+        serde_json::to_vec(&doc)?,
+    )?;
+    let report = crate::catalog::verification::verify_catalog(tmp.path())?;
+    assert!(!report.ok);
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("byte total overflow")),
+        "expected overflow error, got: {:?}",
+        report.errors
+    );
+    Ok(())
+}

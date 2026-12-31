@@ -57,6 +57,8 @@ pub(crate) fn unregister_rdma_mr(
     }
 }
 
+const MAX_RDMA_NEGATIVE_CACHE: usize = 64;
+
 fn get_or_register_rdma_mrs_inner(
     api: &HipApi,
     owner: Option<Weak<dyn crate::dist::CommBackend>>,
@@ -133,7 +135,7 @@ fn get_or_register_rdma_mrs_inner(
     {
         let _ = unsafe { unreg(send_hptr.cast::<c_void>()) };
     }
-    let out = match (send_dptr, recv_dptr) {
+    match (send_dptr, recv_dptr) {
         (Some(s), Some(r)) => {
             tracing::info!(
                 "hiprtc zero-copy UMA RDMA MRs registered (send={send_len}B, recv={recv_len}B)"
@@ -151,9 +153,29 @@ fn get_or_register_rdma_mrs_inner(
             });
             Some((s, r))
         }
-        _ => None,
-    };
-    out
+        _ => {
+            // Cache failed registrations (bounded) so hot collectives do not retry
+            // `hipHostRegister` syscalls on every step when pinning is unavailable.
+            let neg_count = entries.iter().filter(|e| e.send_dptr.is_none()).count();
+            if neg_count >= MAX_RDMA_NEGATIVE_CACHE
+                && let Some(pos) = entries.iter().position(|e| e.send_dptr.is_none())
+            {
+                entries.remove(pos);
+            }
+            entries.push(RegisteredMrEntry {
+                owner,
+                explicit_unreg,
+                unreg_fn: None,
+                send_hptr: sk,
+                send_len,
+                recv_hptr: rk,
+                recv_len,
+                send_dptr: None,
+                recv_dptr: None,
+            });
+            None
+        }
+    }
 }
 
 pub(super) fn get_or_register_rdma_mrs(
