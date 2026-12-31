@@ -457,7 +457,13 @@ pub(super) fn gpu_q4_hc_mix_from_xn_inner(
                             ..
                         } => {
                             #[cfg(all(feature = "hip", target_os = "linux"))]
-                            let hip_hc_ok = std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                            let hip_hc_ok = {
+                                static ENABLED: std::sync::OnceLock<bool> =
+                                    std::sync::OnceLock::new();
+                                *ENABLED.get_or_init(|| {
+                                    std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                                })
+                            }
                                 && crate::kernels::hiprtc::try_gemv_uprog24_hc_up_collapse_b1_w32(
                                     dev,
                                     plane_hi,

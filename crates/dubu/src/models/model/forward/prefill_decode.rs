@@ -29,6 +29,12 @@ impl TransformerModel {
             .token_embd
             .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
 
+        if kv.config.dtype.uses_fwht() {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "Standard architecture does not support rotated KV dtype {:?}; use f16 or q8",
+                kv.config.dtype
+            )));
+        }
         let h = self.config.hidden_size;
         let eps = self.config.rms_norm_eps;
         let q_dim = self.config.q_dim();
@@ -36,6 +42,11 @@ impl TransformerModel {
         let kv_q8 = kv.config.dtype.is_q8();
         let block_size = kv.config.block_size;
         let row_stride_u32 = kv.row_stride_u32;
+        let npu_ref = self
+            .npu
+            .as_deref()
+            .filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch());
+        let batch_sync_stride = self.dev.effective_periodic_batch_sync_stride();
         let mut attn_norm_ready = false;
 
         for (local_l_idx, layer) in self.weights.layers.iter().enumerate() {
@@ -55,7 +66,6 @@ impl TransformerModel {
             attn_norm_ready = false;
 
             // 2. Q, K, V projections
-            let npu_ref = self.npu.as_deref();
             if !try_fused_qk_proj(
                 &self.dev,
                 &layer.q_proj,
@@ -352,6 +362,12 @@ impl TransformerModel {
                         }
                     }
                 }
+            }
+            if batch > 1
+                && let Some(stride) = batch_sync_stride
+                && (local_l_idx + 1).is_multiple_of(stride)
+            {
+                let _ = self.dev.sync();
             }
         }
 
@@ -724,7 +740,6 @@ impl TransformerModel {
         let can_graph_standard = batch == 1
             && self.dev.supports_graph_capture()
             && !seq.gpu_graph_disabled
-            && self.npu.as_deref().is_none_or(|n| !n.has_gemm_executor())
             && self.dist.is_none()
             && standard_graph_on
             && matches!(self.config.head_dim, 64 | 128 | 256)
@@ -1376,12 +1391,16 @@ impl TransformerModel {
                     );
                 }
                 scratch.ensure_verify_logits(&self.dev, verify_k, vocab);
-                lm_head.linear(
+                lm_head.linear_q4k_dp4a_prefill(
                     &self.dev,
                     &scratch.normed,
                     &scratch.verify_logits,
                     &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
                     verify_k,
+                    Q4kPrefillSite::lm_head(self.config.n_layers),
                 );
             }
             ModelWeightsVariant::Gemma4(w) => {
@@ -1524,7 +1543,24 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
-            ModelWeightsVariant::Ernie55(_) | ModelWeightsVariant::Ling3(_) => {
+            ModelWeightsVariant::Ling3(w) => {
+                crate::models::arch::ling3::gpu_forward_ling3_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::Ernie55(_) => {
                 return Err(crate::models::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
                         .into(),

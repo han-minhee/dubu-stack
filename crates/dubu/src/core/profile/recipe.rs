@@ -595,16 +595,31 @@ impl ExecutionRecipe {
             // --- Workload overlays ---
             "max-throughput" => {
                 r.name = "max-throughput".to_owned();
-                r.summary = "Aggressive throughput recipe enabling HIPRTC GEMV across all supported formats and all safe fusions".to_owned();
-                r.gpu_graph = true;
-                r.rq_wmma = RqWmmaPolicy::Hybrid;
-                r.q8_0_i8_wmma = true;
-                r.hiprtc_gemv = HiprtcGemvPolicy::ForceOn;
+                r.summary = "Aggressive throughput recipe enabling supported fusions and backend-safe fast paths".to_owned();
+                let is_cdna = gpu.arch_gen.is_some_and(ArchGen::is_amd_cdna);
+                let is_hip_rdna = gpu.backend_name == "rocm-hip"
+                    && matches!(
+                        gpu.family,
+                        TargetFamily::AmdRdnaUma | TargetFamily::AmdDiscrete
+                    )
+                    && !is_cdna;
+                r.gpu_graph = matches!(gpu.backend_name.as_str(), "cuda" | "rocm-hip");
+                r.rq_wmma = if is_hip_rdna {
+                    RqWmmaPolicy::Hybrid
+                } else {
+                    RqWmmaPolicy::Fp16Only
+                };
+                r.q8_0_i8_wmma = is_hip_rdna;
+                r.hiprtc_gemv = if is_hip_rdna {
+                    HiprtcGemvPolicy::ForceOn
+                } else {
+                    HiprtcGemvPolicy::Off
+                };
                 r.fused_gate_up_b1 = true;
-                r.coalesced_dq3x_outlier = true;
-                r.kquant_dp4a = true;
-                r.moe_supertile_wmma = true;
-                r.reusable_hiprtc_scratch = true;
+                r.coalesced_dq3x_outlier = is_hip_rdna;
+                r.kquant_dp4a = gpu.backend_name != "cpu";
+                r.moe_supertile_wmma = is_hip_rdna;
+                r.reusable_hiprtc_scratch = is_hip_rdna;
             }
             "low-memory" => {
                 r.name = "low-memory".to_owned();

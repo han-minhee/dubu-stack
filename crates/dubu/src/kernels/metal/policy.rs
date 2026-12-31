@@ -30,8 +30,13 @@ impl MetalHardwareTier {
     /// (bandwidth, SLC size, `is_apple_m5_plus`) so future M6/M7+ silicon classifies cleanly.
     #[inline]
     pub fn from_profile(profile: &DeviceProfile, supports_metal4_tensor_ops: bool) -> Self {
-        let lower = profile.name.to_ascii_lowercase();
-        let is_ultra = lower.contains("ultra")
+        let name_has_ultra = profile.name.len() >= 5
+            && profile
+                .name
+                .as_bytes()
+                .windows(5)
+                .any(|w| w.eq_ignore_ascii_case(b"ultra"));
+        let is_ultra = name_has_ultra
             || profile.estimated_bandwidth_gbs >= 750.0
             || profile.last_level_cache_bytes >= 64 * 1024 * 1024;
         if supports_metal4_tensor_ops || profile.is_apple_m5_plus() {

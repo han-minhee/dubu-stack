@@ -41,9 +41,7 @@ pub(crate) fn dequant_q4_packed_to_f16_kn(
     rows: usize,
     block_size: usize,
 ) -> crate::npu::error::Result<Vec<u16>> {
-    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
     use crate::npu::error::NpuError;
-    use rayon::prelude::*;
 
     let bs = block_size.max(16);
     let n_blocks = cols.div_ceil(bs);
@@ -63,22 +61,13 @@ pub(crate) fn dequant_q4_packed_to_f16_kn(
         )));
     }
 
-    let mut w_kn = vec![0u16; cols * rows];
-    w_kn.par_chunks_mut(rows)
-        .enumerate()
-        .for_each(|(c, dst_row)| {
-            let blk = c / bs;
-            let within = c % bs;
-            let byte_idx = within / 2;
-            let hi = (within & 1) == 1;
-            for (r, dst) in dst_row.iter_mut().enumerate() {
-                let s_bits = w_scales_f16[r * n_blocks + blk];
-                let d = f16_bits_to_f32(s_bits);
-                let byte = w_q4_packed[(r * n_blocks + blk) * block_bytes + byte_idx];
-                let nib = if hi { byte >> 4 } else { byte & 0x0F };
-                *dst = f32_to_f16_bits(d * ((nib as i32 - 8) as f32));
-            }
-        });
+    let w_kn = crate::npu::backend::dequant_q4_packed_to_f16_kn_tiled(
+        w_q4_packed,
+        w_scales_f16,
+        cols,
+        rows,
+        bs,
+    );
     Ok(w_kn)
 }
 
@@ -90,9 +79,7 @@ pub(crate) fn dequant_q8_to_f16_kn(
     rows: usize,
     block_size: usize,
 ) -> crate::npu::error::Result<Vec<u16>> {
-    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
     use crate::npu::error::NpuError;
-    use rayon::prelude::*;
 
     let bs = block_size.max(16);
     let n_blocks = cols.div_ceil(bs);
@@ -110,17 +97,7 @@ pub(crate) fn dequant_q8_to_f16_kn(
         )));
     }
 
-    let mut w_kn = vec![0u16; cols * rows];
-    w_kn.par_chunks_mut(rows)
-        .enumerate()
-        .for_each(|(c, dst_row)| {
-            let blk = c / bs;
-            for (r, dst) in dst_row.iter_mut().enumerate() {
-                let d = f16_bits_to_f32(w_scales_f16[r * n_blocks + blk]);
-                let q = w_q8[r * cols + c] as f32;
-                *dst = f32_to_f16_bits(d * q);
-            }
-        });
+    let w_kn = crate::npu::backend::dequant_q8_to_f16_kn_tiled(w_q8, w_scales_f16, cols, rows, bs);
     Ok(w_kn)
 }
 

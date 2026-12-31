@@ -1816,9 +1816,179 @@ impl NpuSession {
     }
 }
 
+/// Cache-tiled (32x32) Rayon-parallel Q4-packed (`[rows, n_blocks * block_bytes]`) -> FP16 `[cols, rows]`
+/// dequantization + transpose. Reads contiguous weight blocks, decodes each scale once per block,
+/// transposes in an L1 stack tile, and writes contiguous output rows.
+#[allow(dead_code)]
+pub(crate) fn dequant_q4_packed_to_f16_kn_tiled(
+    w_q4_packed: &[u8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> Vec<u16> {
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+    use rayon::prelude::*;
+
+    const TILE: usize = 32;
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let block_bytes = (bs * 4).div_ceil(8);
+    let mut w_kn = vec![0u16; cols * rows];
+    let n_rt = rows.div_ceil(TILE);
+    let n_ct = cols.div_ceil(TILE);
+    let w_kn_addr = w_kn.as_mut_ptr() as usize;
+
+    (0..n_rt).into_par_iter().for_each(|rt| {
+        let r0 = rt * TILE;
+        let r_len = (rows - r0).min(TILE);
+        let mut tile = [0u16; TILE * TILE];
+        for ct in 0..n_ct {
+            let c0 = ct * TILE;
+            let c_len = (cols - c0).min(TILE);
+            for rr in 0..r_len {
+                let r = r0 + rr;
+                let s_row = r * n_blocks;
+                let mut prev_blk = usize::MAX;
+                let mut d = 0.0f32;
+                let mut blk_off = 0usize;
+                for cc in 0..c_len {
+                    let c = c0 + cc;
+                    let blk = c / bs;
+                    if blk != prev_blk {
+                        prev_blk = blk;
+                        d = f16_bits_to_f32(w_scales_f16[s_row + blk]);
+                        blk_off = (s_row + blk) * block_bytes;
+                    }
+                    let within = c - blk * bs;
+                    let byte = w_q4_packed[blk_off + within / 2];
+                    let nib = if (within & 1) == 1 {
+                        byte >> 4
+                    } else {
+                        byte & 0x0F
+                    };
+                    tile[cc * TILE + rr] = f32_to_f16_bits(d * ((nib as i32 - 8) as f32));
+                }
+            }
+            // SAFETY: distinct `rt` own disjoint column ranges `[r0..r0+r_len]` inside every row `c`.
+            let base = w_kn_addr as *mut u16;
+            for cc in 0..c_len {
+                let dst_off = (c0 + cc) * rows + r0;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tile[cc * TILE..].as_ptr(),
+                        base.add(dst_off),
+                        r_len,
+                    );
+                }
+            }
+        }
+    });
+    w_kn
+}
+
+/// Cache-tiled (32x32) Rayon-parallel Q8 (`[rows, cols]`) -> FP16 `[cols, rows]`
+/// dequantization + transpose.
+#[allow(dead_code)]
+pub(crate) fn dequant_q8_to_f16_kn_tiled(
+    w_q8: &[i8],
+    w_scales_f16: &[u16],
+    cols: usize,
+    rows: usize,
+    block_size: usize,
+) -> Vec<u16> {
+    use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+    use rayon::prelude::*;
+
+    const TILE: usize = 32;
+    let bs = block_size.max(16);
+    let n_blocks = cols.div_ceil(bs);
+    let mut w_kn = vec![0u16; cols * rows];
+    let n_rt = rows.div_ceil(TILE);
+    let n_ct = cols.div_ceil(TILE);
+    let w_kn_addr = w_kn.as_mut_ptr() as usize;
+
+    (0..n_rt).into_par_iter().for_each(|rt| {
+        let r0 = rt * TILE;
+        let r_len = (rows - r0).min(TILE);
+        let mut tile = [0u16; TILE * TILE];
+        for ct in 0..n_ct {
+            let c0 = ct * TILE;
+            let c_len = (cols - c0).min(TILE);
+            for rr in 0..r_len {
+                let r = r0 + rr;
+                let s_row = r * n_blocks;
+                let w_row = r * cols;
+                let mut prev_blk = usize::MAX;
+                let mut d = 0.0f32;
+                for cc in 0..c_len {
+                    let c = c0 + cc;
+                    let blk = c / bs;
+                    if blk != prev_blk {
+                        prev_blk = blk;
+                        d = f16_bits_to_f32(w_scales_f16[s_row + blk]);
+                    }
+                    tile[cc * TILE + rr] = f32_to_f16_bits(d * (w_q8[w_row + c] as f32));
+                }
+            }
+            // SAFETY: distinct `rt` own disjoint column ranges `[r0..r0+r_len]` inside every row `c`.
+            let base = w_kn_addr as *mut u16;
+            for cc in 0..c_len {
+                let dst_off = (c0 + cc) * rows + r0;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tile[cc * TILE..].as_ptr(),
+                        base.add(dst_off),
+                        r_len,
+                    );
+                }
+            }
+        }
+    });
+    w_kn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiled_dequant_q4_and_q8_match_naive_reference_bit_exact() {
+        use crate::core::{f16_bits_to_f32, f32_to_f16_bits};
+        let (rows, cols, bs) = (37usize, 70usize, 32usize);
+        let n_blocks = cols.div_ceil(bs);
+        let block_bytes = (bs * 4).div_ceil(8);
+        let scales: Vec<u16> = (0..rows * n_blocks)
+            .map(|i| f32_to_f16_bits(((i % 13) as f32 + 1.0) * 0.03125))
+            .collect();
+        let q8: Vec<i8> = (0..rows * cols).map(|i| ((i * 37) % 251) as i8).collect();
+        let got_q8 = dequant_q8_to_f16_kn_tiled(&q8, &scales, cols, rows, bs);
+        for c in 0..cols {
+            let blk = c / bs;
+            for r in 0..rows {
+                let d = f16_bits_to_f32(scales[r * n_blocks + blk]);
+                let want = f32_to_f16_bits(d * (q8[r * cols + c] as f32));
+                assert_eq!(got_q8[c * rows + r], want, "q8 mismatch at ({c},{r})");
+            }
+        }
+        let q4: Vec<u8> = (0..rows * n_blocks * block_bytes)
+            .map(|i| ((i * 53 + 17) & 0xff) as u8)
+            .collect();
+        let got_q4 = dequant_q4_packed_to_f16_kn_tiled(&q4, &scales, cols, rows, bs);
+        for c in 0..cols {
+            let blk = c / bs;
+            let within = c % bs;
+            let byte_idx = within / 2;
+            let hi = (within & 1) == 1;
+            for r in 0..rows {
+                let d = f16_bits_to_f32(scales[r * n_blocks + blk]);
+                let byte = q4[(r * n_blocks + blk) * block_bytes + byte_idx];
+                let nib = if hi { byte >> 4 } else { byte & 0x0F };
+                let want = f32_to_f16_bits(d * ((nib as i32 - 8) as f32));
+                assert_eq!(got_q4[c * rows + r], want, "q4 mismatch at ({c},{r})");
+            }
+        }
+    }
 
     #[test]
     fn should_skip_warmup_calibration_when_cached_or_off() {

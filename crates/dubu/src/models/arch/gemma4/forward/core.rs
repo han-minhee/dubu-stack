@@ -3060,8 +3060,7 @@ pub(crate) fn gpu_forward_gemma4_core(
         if batch > 1
             && !sync_prof
             && dev
-                .profile
-                .periodic_batch_sync_stride()
+                .effective_periodic_batch_sync_stride()
                 .is_some_and(|n| (l_idx + 1).is_multiple_of(n))
         {
             let _ = dev.sync();

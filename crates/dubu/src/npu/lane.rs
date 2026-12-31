@@ -92,6 +92,7 @@ impl NpuLaneTelemetry {
         self.prefill_ops.store(0, Ordering::Relaxed);
         self.embedding_ops.store(0, Ordering::Relaxed);
         self.vision_ops.store(0, Ordering::Relaxed);
+        self.diffusion_ops.store(0, Ordering::Relaxed);
         self.audio_ops.store(0, Ordering::Relaxed);
         self.draft_ops.store(0, Ordering::Relaxed);
     }

@@ -611,6 +611,13 @@ pub(super) fn gpu_forward_hy4_flash_core(
         .filter(|d| d.vocab_sharded)
         .map_or(cfg.vocab_size, |d| d.local_vocab);
     let batch = tokens.len();
+    if kv.config.dtype.uses_fwht() {
+        return Err(ModelError::Unsupported(format!(
+            "Hy4Flash does not yet support rotated KV dtype {:?}; use f16 or q8",
+            kv.config.dtype
+        )));
+    }
+    let batch_sync_stride = dev.effective_periodic_batch_sync_stride();
     let h = cfg.hidden_size;
     let hy = &cfg.frontier.hy4;
     let hc = hy.hc_mult.max(1);
@@ -869,6 +876,12 @@ pub(super) fn gpu_forward_hy4_flash_core(
                     .push((l, host[last_off..last_off + h].to_vec()));
             }
         }
+        if batch > 1
+            && let Some(stride) = batch_sync_stride
+            && (l + 1).is_multiple_of(stride)
+        {
+            let _ = dev.sync();
+        }
     }
 
     if run_lm_head {
@@ -926,13 +939,27 @@ pub(super) fn gpu_forward_hy4_flash_core(
                     vk * h,
                 );
             }
-            output_head.linear(
-                dev,
-                &scratch.hy4_mtp_h,
-                &scratch.verify_logits,
-                &scratch.partial_scratch,
-                vk,
-            );
+            if output_head.supports_fwht_q8_1_dp4a(dev) && h.is_multiple_of(32) {
+                scratch.ensure_x_q8_1(dev, vk, h);
+                output_head.linear_with_q8_1_blocksum(
+                    dev,
+                    &scratch.hy4_mtp_h,
+                    &scratch.verify_logits,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    vk,
+                );
+            } else {
+                output_head.linear(
+                    dev,
+                    &scratch.hy4_mtp_h,
+                    &scratch.verify_logits,
+                    &scratch.partial_scratch,
+                    vk,
+                );
+            }
         } else {
             let last_src_off = (batch - 1) * h;
             copy_slice(
@@ -946,13 +973,27 @@ pub(super) fn gpu_forward_hy4_flash_core(
             if last_src_off > 0 {
                 copy_slice(dev, &scratch.hy4_cur, &scratch.hy4_mtp_h, 0, 0, h);
             }
-            output_head.linear(
-                dev,
-                &scratch.hy4_cur,
-                &scratch.logits,
-                &scratch.partial_scratch,
-                1,
-            );
+            if output_head.supports_fwht_q8_1_dp4a(dev) && h.is_multiple_of(32) {
+                scratch.ensure_x_q8_1(dev, 1, h);
+                output_head.linear_with_q8_1_blocksum(
+                    dev,
+                    &scratch.hy4_cur,
+                    &scratch.logits,
+                    &scratch.partial_scratch,
+                    &scratch.x_q8_qs,
+                    &scratch.x_q8_scales,
+                    &scratch.x_q8_sums,
+                    1,
+                );
+            } else {
+                output_head.linear(
+                    dev,
+                    &scratch.hy4_cur,
+                    &scratch.logits,
+                    &scratch.partial_scratch,
+                    1,
+                );
+            }
         }
         if let Some(p) = prof.as_deref_mut() {
             let _ = dev.sync();
@@ -1073,13 +1114,27 @@ pub fn gpu_forward_hy4_flash_mtp_token_gpu(
         h,
         eps,
     );
-    output_head.linear(
-        dev,
-        &scratch.hy4_mtp_h,
-        &scratch.logits,
-        &scratch.partial_scratch,
-        1,
-    );
+    if output_head.supports_fwht_q8_1_dp4a(dev) && h.is_multiple_of(32) {
+        scratch.ensure_x_q8_1(dev, 1, h);
+        output_head.linear_with_q8_1_blocksum(
+            dev,
+            &scratch.hy4_mtp_h,
+            &scratch.logits,
+            &scratch.partial_scratch,
+            &scratch.x_q8_qs,
+            &scratch.x_q8_scales,
+            &scratch.x_q8_sums,
+            1,
+        );
+    } else {
+        output_head.linear(
+            dev,
+            &scratch.hy4_mtp_h,
+            &scratch.logits,
+            &scratch.partial_scratch,
+            1,
+        );
+    }
 
     if let Some(d) = tp_dist.filter(|d| d.vocab_sharded) {
         sampling::argmax_f32_val_idx(

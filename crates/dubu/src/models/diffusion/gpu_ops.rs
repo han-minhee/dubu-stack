@@ -4076,6 +4076,20 @@ pub fn gemm_fp8_e4m3_gpu(
     if batch == 0 || rows == 0 || cols == 0 {
         return;
     }
+    if dev.profile.backend_name == "cuda"
+        && crate::kernels::cuda::gemm_f8_e4m3_cp_async_wmma_cuda(
+            dev,
+            w_packed,
+            per_row_scale.then_some(scales),
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+        )
+    {
+        return;
+    }
     if batch >= 16
         && cols.is_multiple_of(32)
         && x.len.is_multiple_of(4)

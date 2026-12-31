@@ -1036,8 +1036,15 @@ pub fn try_linear_m_split_gpu_npu(
             MSplitOutcome::Host(res_npu) => {
                 crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
                 let t_up = Instant::now();
-                let tmp_npu = dev.create_f32(&res_npu);
-                crate::models::arch::copy_slice(dev, &tmp_npu, out, 0, m_gpu * rows, res_npu.len());
+                dev.write_f32_inplace(&out_npu_slice, &res_npu);
+                crate::models::arch::copy_slice(
+                    dev,
+                    &out_npu_slice,
+                    out,
+                    0,
+                    m_gpu * rows,
+                    res_npu.len(),
+                );
                 session.record_handoff_us(t_up.elapsed().as_micros() as u64);
                 session.record_concurrent_branch_op();
                 true
@@ -1109,8 +1116,8 @@ pub fn try_linear_m_split_gpu_npu(
     };
     crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
     let t_up = Instant::now();
-    let tmp_npu = dev.create_f32(&res_npu);
-    crate::models::arch::copy_slice(dev, &tmp_npu, out, 0, m_gpu * rows, res_npu.len());
+    dev.write_f32_inplace(&out_npu_slice, &res_npu);
+    crate::models::arch::copy_slice(dev, &out_npu_slice, out, 0, m_gpu * rows, res_npu.len());
     session.record_handoff_us(t_up.elapsed().as_micros() as u64);
     session.record_concurrent_branch_op();
     true
@@ -1406,8 +1413,7 @@ pub fn linear_pair_gpu_npu(
                         }
                         BranchOutcome::Host(res_b) => {
                             let t_up = Instant::now();
-                            let tmp_b = dev.create_f32(&res_b);
-                            crate::models::arch::copy_slice(dev, &tmp_b, out_b, 0, 0, res_b.len());
+                            dev.write_f32_inplace(out_b, &res_b);
                             session.record_handoff_us(t_up.elapsed().as_micros() as u64);
                             session.record_concurrent_branch_op();
                             return;
@@ -1455,8 +1461,7 @@ pub fn linear_pair_gpu_npu(
                     });
                     if let Some(res_b) = npu_res {
                         let t_up = Instant::now();
-                        let tmp_b = dev.create_f32(&res_b);
-                        crate::models::arch::copy_slice(dev, &tmp_b, out_b, 0, 0, res_b.len());
+                        dev.write_f32_inplace(out_b, &res_b);
                         session.record_handoff_us(t_up.elapsed().as_micros() as u64);
                         session.record_concurrent_branch_op();
                         return;

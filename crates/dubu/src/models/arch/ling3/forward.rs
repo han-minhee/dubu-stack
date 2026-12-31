@@ -203,10 +203,19 @@ fn gpu_forward_ling3_core(
     npu: Option<&crate::npu::NpuSession>,
 ) -> Result<()> {
     let batch = tokens.len();
-    let npu_prefill = npu.filter(|n| batch > 1 && n.supports_f16_gemm());
+    let npu_prefill = npu.filter(|n| {
+        batch > 1 && batch >= n.config.effective_prefill_min_batch() && n.supports_f16_gemm()
+    });
     if batch == 0 {
         return Ok(());
     }
+    if kv.config.dtype.uses_fwht() {
+        return Err(crate::models::config::ModelError::Unsupported(format!(
+            "Ling3 does not yet support rotated KV dtype {:?}; use f16 or q8",
+            kv.config.dtype
+        )));
+    }
+    let batch_sync_stride = dev.effective_periodic_batch_sync_stride();
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let tp_dist = dist.filter(|d| d.is_tp());
@@ -419,6 +428,12 @@ fn gpu_forward_ling3_core(
             )?;
             add_inplace(dev, &hidden_buf, &block_out, batch * h);
             normed_ready = false;
+        }
+        if batch > 1
+            && let Some(stride) = batch_sync_stride
+            && (local_i + 1).is_multiple_of(stride)
+        {
+            let _ = dev.sync();
         }
 
         if let Some(sc) = scoped.as_deref_mut() {

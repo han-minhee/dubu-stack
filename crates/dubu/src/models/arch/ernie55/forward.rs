@@ -159,6 +159,12 @@ pub(super) fn gpu_forward_ernie55_core(
 ) -> Result<()> {
     let batch = tokens.len();
     assert!(batch > 0 && batch <= scratch.max_batch);
+    if kv.config.dtype.uses_fwht() {
+        return Err(crate::models::config::ModelError::Unsupported(format!(
+            "Ernie55 does not yet support rotated KV dtype {:?}; use f16 or q8",
+            kv.config.dtype
+        )));
+    }
     let npu_prefill = npu.filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch());
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
 
@@ -1309,7 +1315,7 @@ pub(super) fn gpu_forward_ernie55_core(
         copy_slice(dev, &scratch.x, &scratch.residual, 0, 0, batch * hc_dim);
 
         if batch > 1
-            && let Some(stride) = dev.profile.periodic_batch_sync_stride()
+            && let Some(stride) = dev.effective_periodic_batch_sync_stride()
             && stride > 0
             && (l + 1).is_multiple_of(stride)
         {

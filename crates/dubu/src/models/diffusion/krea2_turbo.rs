@@ -23,8 +23,8 @@ use crate::models::diffusion::RectifiedFlowSchedule;
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, add_inplace_gpu,
     apply_rotary_tables_cpu, bidirectional_attention_gpu, build_joint_2d_rope_tables,
-    concat_rows_gpu, copy_gpu, forward_shared_input, forward_swiglu_pair, fused_swiglu_chunked,
-    read_gguf_f32_vec, read_safetensors_header, read_st_f32, rms_norm_modulate_gpu,
+    concat_rows_gpu, copy_gpu, forward_shared_input, forward_swiglu_pair, read_gguf_f32_vec,
+    read_safetensors_header, read_st_f32, rms_norm_modulate_gpu,
     rms_norm_rotary_tables_inplace_gpu, sigmoid_mul_chunked, sinusoidal_timestep_embedding,
 };
 use crate::models::diffusion::minimax_h3_ops::{LinearLayer, rms_norm};
@@ -1353,10 +1353,18 @@ impl GpuKrea2TurboDitModel {
 
         for rblk in &self.txt_refiner_blocks {
             norm::rms_norm(dev, &txt, &rblk.prenorm, &t_norm, txt_len, td, eps);
-            rblk.wq.forward(dev, &t_norm, &tq, &gemm, txt_len);
-            rblk.wk.forward(dev, &t_norm, &tk, &gemm, txt_len);
-            rblk.wv.forward(dev, &t_norm, &tv, &gemm, txt_len);
-            rblk.attn_gate.forward(dev, &t_norm, &tg, &gemm, txt_len);
+            forward_shared_input(
+                dev,
+                &t_norm,
+                &[
+                    (&rblk.wq, &tq),
+                    (&rblk.wk, &tk),
+                    (&rblk.wv, &tv),
+                    (&rblk.attn_gate, &tg),
+                ],
+                &gemm,
+                txt_len,
+            );
             norm::rms_norm(
                 dev,
                 &tq,
@@ -1393,9 +1401,17 @@ impl GpuKrea2TurboDitModel {
             add_inplace_gpu(dev, &txt, &t_proj, txt_len * td);
 
             norm::rms_norm(dev, &txt, &rblk.postnorm, &t_norm, txt_len, td, eps);
-            rblk.mlp_gate.forward(dev, &t_norm, &t_mg, &gemm, txt_len);
-            rblk.mlp_up.forward(dev, &t_norm, &t_mu, &gemm, txt_len);
-            fused_swiglu_chunked(dev, &t_mg, &t_mu, &t_act, txt_len * t_mlp);
+            forward_swiglu_pair(
+                dev,
+                &t_norm,
+                &rblk.mlp_gate,
+                &rblk.mlp_up,
+                &t_mg,
+                &t_mu,
+                &t_act,
+                &gemm,
+                txt_len,
+            );
             rblk.mlp_down.forward(dev, &t_act, &t_proj, &gemm, txt_len);
             add_inplace_gpu(dev, &txt, &t_proj, txt_len * td);
         }

@@ -73,6 +73,12 @@ impl TransformerModel {
             }
         }
 
+        if kv.config.dtype.uses_fwht() {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "Standard architecture does not support rotated KV dtype {:?}; use f16 or q8",
+                kv.config.dtype
+            )));
+        }
         let eps = self.config.rms_norm_eps;
         let local_n_heads = self.config.n_heads / tp_ws;
         let local_n_kv_heads = self.config.n_kv_heads / tp_ws;
@@ -81,6 +87,13 @@ impl TransformerModel {
         let kv_q8 = kv.config.dtype.is_q8();
         let block_size = kv.config.block_size;
         let row_stride_u32 = kv.row_stride_u32;
+        let npu_prefill = self.npu.as_deref().filter(|n| {
+            batch > 1
+                && batch >= n.config.effective_prefill_min_batch()
+                && lora.is_none()
+                && n.supports_f16_gemm()
+        });
+        let batch_sync_stride = self.dev.effective_periodic_batch_sync_stride();
         let mut attn_norm_ready = false;
 
         for (local_l_idx, layer) in self.weights.layers.iter().enumerate() {
@@ -105,10 +118,6 @@ impl TransformerModel {
                 );
             }
             attn_norm_ready = false;
-            let npu_prefill = self
-                .npu
-                .as_deref()
-                .filter(|n| batch > 1 && lora.is_none() && n.supports_f16_gemm());
             if npu_prefill.is_some() {
                 layer.q_proj.linear_q4k_dp4a_prefill_maybe_npu(
                     &self.dev,
@@ -357,28 +366,34 @@ impl TransformerModel {
                 batch,
                 Q4kPrefillSite::layer(l_idx, self.config.n_layers, Q4kPrefillProj::AttnO),
             );
-            let wo_key = format!("blk.{l_idx}.attn_output.weight");
-            if lora.is_some() {
-                apply_lora_2d(
-                    &self.dev,
-                    lora,
-                    &wo_key,
-                    &scratch.attn_out,
-                    &scratch.x,
-                    &scratch.lora_h,
-                    batch,
-                    h,
-                );
+            let capture_io = ctrl.opts.capture_module_io;
+            let wo_key =
+                (capture_io || lora.is_some()).then(|| format!("blk.{l_idx}.attn_output.weight"));
+            if let Some(wo_key) = wo_key.as_deref() {
+                if lora.is_some() {
+                    apply_lora_2d(
+                        &self.dev,
+                        lora,
+                        wo_key,
+                        &scratch.attn_out,
+                        &scratch.x,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if capture_io {
+                    ctrl.record_last_row_io(
+                        &self.dev,
+                        wo_key.to_owned(),
+                        &scratch.attn_out,
+                        q_dim,
+                        &scratch.x,
+                        h,
+                        batch,
+                    )?;
+                }
             }
-            ctrl.record_last_row_io(
-                &self.dev,
-                wo_key,
-                &scratch.attn_out,
-                q_dim,
-                &scratch.x,
-                h,
-                batch,
-            )?;
             let x_buf = scratch.x.clone();
             #[cfg(all(feature = "hip", target_os = "linux"))]
             let fused_o_ar = if let Some(d) = tp_dist {
@@ -425,11 +440,18 @@ impl TransformerModel {
             let t_ffn = Instant::now();
             let (kind, ffn_active) = match &layer.ffn {
                 FfnWeights::Dense { gate, up, down } => {
-                    let g_key = format!("blk.{l_idx}.ffn_gate.weight");
-                    let u_key = format!("blk.{l_idx}.ffn_up.weight");
-                    let d_key = format!("blk.{l_idx}.ffn_down.weight");
-                    let has_gu_lora = crate::models::lora::has_lora_target(lora, &g_key)
-                        || crate::models::lora::has_lora_target(lora, &u_key);
+                    let g_key = (capture_io || lora.is_some())
+                        .then(|| format!("blk.{l_idx}.ffn_gate.weight"));
+                    let u_key = (capture_io || lora.is_some())
+                        .then(|| format!("blk.{l_idx}.ffn_up.weight"));
+                    let d_key = (capture_io || lora.is_some())
+                        .then(|| format!("blk.{l_idx}.ffn_down.weight"));
+                    let has_gu_lora = g_key
+                        .as_deref()
+                        .is_some_and(|k| crate::models::lora::has_lora_target(lora, k))
+                        || u_key
+                            .as_deref()
+                            .is_some_and(|k| crate::models::lora::has_lora_target(lora, k));
                     let run_std_dense_ffn = |sc: &mut ExecutionScratch| -> Result<()> {
                         if npu_prefill.is_some()
                             && crate::models::npu_bridge::try_ffn_npu_fused(
@@ -504,20 +526,24 @@ impl TransformerModel {
                             );
                             if has_gu_lora {
                                 let inter_d = gate.rows();
-                                apply_lora_2d(
-                                    &self.dev, lora, &g_key, &sc.normed, &sc.gate, &sc.lora_h,
-                                    batch, inter_d,
-                                );
-                                apply_lora_2d(
-                                    &self.dev,
-                                    lora,
-                                    &u_key,
-                                    &sc.normed,
-                                    &sc.up,
-                                    &sc.lora_h,
-                                    batch,
-                                    up.rows(),
-                                );
+                                if let Some(gk) = g_key.as_deref() {
+                                    apply_lora_2d(
+                                        &self.dev, lora, gk, &sc.normed, &sc.gate, &sc.lora_h,
+                                        batch, inter_d,
+                                    );
+                                }
+                                if let Some(uk) = u_key.as_deref() {
+                                    apply_lora_2d(
+                                        &self.dev,
+                                        lora,
+                                        uk,
+                                        &sc.normed,
+                                        &sc.up,
+                                        &sc.lora_h,
+                                        batch,
+                                        up.rows(),
+                                    );
+                                }
                             }
                             activation::fused_swiglu(
                                 &self.dev,
@@ -546,27 +572,31 @@ impl TransformerModel {
                         Ok(())
                     };
                     run_std_dense_ffn(scratch)?;
-                    if lora.is_some() {
-                        apply_lora_2d(
-                            &self.dev,
-                            lora,
-                            &d_key,
-                            &scratch.gate,
-                            &scratch.ffn_out,
-                            &scratch.lora_h,
-                            batch,
-                            h,
-                        );
+                    if let Some(dk) = d_key.as_deref() {
+                        if lora.is_some() {
+                            apply_lora_2d(
+                                &self.dev,
+                                lora,
+                                dk,
+                                &scratch.gate,
+                                &scratch.ffn_out,
+                                &scratch.lora_h,
+                                batch,
+                                h,
+                            );
+                        }
+                        if capture_io {
+                            ctrl.record_last_row_io(
+                                &self.dev,
+                                dk.to_owned(),
+                                &scratch.gate,
+                                down.cols(),
+                                &scratch.ffn_out,
+                                h,
+                                batch,
+                            )?;
+                        }
                     }
-                    ctrl.record_last_row_io(
-                        &self.dev,
-                        d_key,
-                        &scratch.gate,
-                        down.cols(),
-                        &scratch.ffn_out,
-                        h,
-                        batch,
-                    )?;
                     let next_runs = local_l_idx + 1 < self.weights.layers.len()
                         && ctrl.should_run_layer(l_idx + 1);
                     let next_norm = if next_runs && !ctrl.opts.capture_layer_hidden {
@@ -695,12 +725,8 @@ impl TransformerModel {
                         if batch == 1 {
                             add_residual(&self.dev, &scratch.residual, &scratch.moe_accum, h);
                         } else {
-                            let mut res_host = self.dev.read_f32(&scratch.residual)?;
-                            let acc_host = self.dev.read_f32(&scratch.moe_accum)?;
-                            for i in 0..h {
-                                res_host[t * h + i] += acc_host[i];
-                            }
-                            scratch.residual = self.dev.create_f32(&res_host);
+                            let res_slice = scratch.residual.slice_elems(t * h, h);
+                            add_residual(&self.dev, &res_slice, &scratch.moe_accum, h);
                         }
                     }
                     let exp_b = experts.first().map_or(0, |ex| {
@@ -741,6 +767,12 @@ impl TransformerModel {
                     kernel_launches: self.dev.launch_count().saturating_sub(layer_l0),
                     active_bytes: layer_active,
                 });
+            }
+            if batch > 1
+                && let Some(stride) = batch_sync_stride
+                && (local_l_idx + 1).is_multiple_of(stride)
+            {
+                let _ = self.dev.sync();
             }
             if ctrl.opts.capture_layer_hidden {
                 let full = self.dev.read_f32(&scratch.residual)?;

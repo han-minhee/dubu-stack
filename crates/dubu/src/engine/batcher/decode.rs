@@ -607,6 +607,11 @@ fn supports_verify_logits_readback(arch: ModelArch) -> bool {
             | ModelArch::MiniMaxM3
             | ModelArch::Hy4Flash
             | ModelArch::Inkling2
+            | ModelArch::DeepSeekV41
+            | ModelArch::NemoChonk
+            | ModelArch::MuseGlimmer
+            | ModelArch::Ling3
+            | ModelArch::Qwen4
     )
 }
 
