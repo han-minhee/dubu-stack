@@ -51,7 +51,7 @@ const paretoCases: { name: string; peer: string; cells: ParetoCell[] }[] = [
         <div>
           <h2 id="quant-heading" class="dk-heading">Quantization</h2>
           <p class="dk-section-lead">
-            Sets a dynamic quantization range to fit your target total RAM — mixing precisions instead of one uniform format for the ideal combination.
+            Dynamic quantization to fit the target total RAM, achieving the ideal combination instead of using one uniform format.
           </p>
         </div>
 
@@ -69,8 +69,8 @@ const paretoCases: { name: string; peer: string; cells: ParetoCell[] }[] = [
 
       <div class="dk-quant-col">
         <div class="dk-quant-proof" role="list" data-reveal>
-          {paretoCases.map((m, mi) => (
-            <div class={mi === 0 ? 'dk-q-row is-in-focus' : 'dk-q-row'} role="listitem" data-focus-row>
+          {paretoCases.map((m) => (
+            <div class="dk-q-row" role="listitem">
               <div class="dk-q-row-head">
                 <strong class="dk-q-model">{m.name}</strong>
                 <span class="dk-q-peer">{m.peer}</span>

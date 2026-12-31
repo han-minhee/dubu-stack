@@ -1454,35 +1454,18 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
 }
 
 .dk-q-row {
-  position: relative;
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  padding: clamp(1rem, 1.8vw, 1.3rem) 0.65rem clamp(1rem, 1.8vw, 1.3rem) 1rem;
+  padding: clamp(1rem, 1.8vw, 1.3rem) 0.65rem;
   border-block-end: 1px solid var(--dk-line);
   transition: background-color var(--dk-dur-micro) var(--dk-ease-out);
-}
-
-.dk-q-row::before {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 0;
-  inline-size: 2.5px;
-  background: var(--dk-accent);
-  transform-origin: center;
-  transform: scaleY(0);
-  transition: transform var(--dk-dur-short) var(--dk-ease-out);
 }
 
 @media (hover: hover) {
   .dk-q-row:hover {
     background-color: var(--dk-surface-hover);
   }
-}
-
-.dk-q-row.is-in-focus::before {
-  transform: scaleY(1);
 }
 
 .dk-q-row:last-child {
@@ -1909,7 +1892,6 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   .dk-tab-indicator,
   .dk-tab-panel,
   .dk-meter-row::before,
-  .dk-q-row::before,
   .dk-nav-links a::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
