@@ -2,6 +2,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 
+use dubu::tooling::bench::external::{ExternalHarnessKind, ExternalHarnessResult};
+use dubu::tooling::bench::gate::{
+    ComparisonReport, GateCheckResult, GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs,
+};
+use dubu::tooling::bench::layer_bench::{EvalScope, LayerBenchSuiteResult};
+use dubu::tooling::bench::perf::{PerfCellResult, PerfSuiteResult};
+use dubu::tooling::bench::quant_metrics::{QuantFidelityResult, ReferenceLogitComparison};
+use dubu::tooling::bench::schema::{BenchmarkRun, RunProvenance, SloConfig};
+use dubu::tooling::bench::stats::LatencySummary;
 use dubu::tooling::core::WorkloadClass;
 use dubu::tooling::gguf::{GgmlType, GgufFile, GgufMetadata, GgufValue, GgufWriter};
 use dubu::tooling::kernels::{BackendPreference, Device};
@@ -761,4 +770,316 @@ fn write_gemma4_shared_kv_gguf(path: &std::path::Path) {
         &ones16,
     );
     gw.write_to(path).unwrap();
+}
+
+fn gate_provenance() -> RunProvenance {
+    RunProvenance {
+        engine_kind: "dubu-engine-native".to_owned(),
+        engine_version: "test".to_owned(),
+        model_id: "wave3-gate-model".to_owned(),
+        model_path: None,
+        model_sha256: None,
+        model_file_bytes: Some(1024),
+        arch: Some("Llama".to_owned()),
+        quant_recipe: None,
+        effective_bpw: Some(4.25),
+        kv_dtype: Some("Q8".to_owned()),
+        max_context_len: Some(4096),
+        repack_soa: Some(true),
+        tokenizer_sha256: Some("tok".to_owned()),
+        vocab_size: Some(64),
+        chat_template_sha256: Some("chat".to_owned()),
+        backend: "cpu".to_owned(),
+        device_name: "test".to_owned(),
+        device_fingerprint: None,
+        peak_bandwidth_gbs: None,
+        dist_mode: "None".to_owned(),
+        world_size: 1,
+        transport: None,
+        corpus_sha256: BTreeMap::new(),
+    }
+}
+
+fn gate_run(label: &str) -> BenchmarkRun {
+    BenchmarkRun::new(label, gate_provenance())
+}
+
+fn quant_fidelity(ppl: f64) -> QuantFidelityResult {
+    QuantFidelityResult {
+        ref_logits_path: None,
+        ref_model_id: None,
+        total_tokens_scored: 16,
+        overall_ppl: ppl,
+        overall_ppl_se: 0.01,
+        overall_mean_nll: 1.0,
+        overall_nll_se: 0.01,
+        overall_entropy_nats: 1.0,
+        all_chunk_nlls: Vec::new(),
+        overall_ref_cmp: None,
+        domains: BTreeMap::new(),
+        greedy_trajectories: Vec::new(),
+    }
+}
+
+fn reference_logit_comparison() -> ReferenceLogitComparison {
+    ReferenceLogitComparison {
+        kld_mean: 0.001,
+        kld_se: 0.001,
+        kld_p50: 0.001,
+        kld_p95: 0.01,
+        kld_p99: 0.01,
+        kld_max: 0.1,
+        reverse_kld_mean: 0.001,
+        jsd_mean: 0.001,
+        jsd_p95: 0.01,
+        tvd_mean: 0.001,
+        top1_flip_rate: 0.0,
+        top1_agreement: 1.0,
+        top5_rank_overlap: 1.0,
+        top10_rank_overlap: 1.0,
+        target_prob_abs_drift: 0.0,
+        target_prob_signed_delta: 0.0,
+        chunk_klds: Vec::new(),
+    }
+}
+
+fn quant_with_reference_comparison() -> QuantFidelityResult {
+    let mut quant = quant_fidelity(5.0);
+    quant.overall_ref_cmp = Some(reference_logit_comparison());
+    quant
+}
+
+fn perf_suite(slo_attainment_pct: f64) -> PerfSuiteResult {
+    PerfSuiteResult {
+        slo: SloConfig::default(),
+        cells: vec![PerfCellResult {
+            prompt_tokens: 16,
+            decode_tokens: 4,
+            concurrency: 1,
+            repeats: 1,
+            ttft_ms: LatencySummary::default(),
+            tpot_ms: LatencySummary::default(),
+            itl_ms: LatencySummary::default(),
+            prefill_tok_s_median: 10.0,
+            decode_tok_s_per_req_median: 10.0,
+            aggregate_decode_tok_s: 10.0,
+            goodput_req_s: 1.0,
+            goodput_tok_s: 10.0,
+            slo_attainment_pct,
+            effective_bandwidth_gbs_median: None,
+            peak_bandwidth_pct_median: None,
+            avg_kernel_launches: None,
+            avg_comm_ms: None,
+        }],
+        skipped_lengths: Vec::new(),
+        headline_ttft_p50_ms: 1.0,
+        headline_itl_p95_ms: 1.0,
+        headline_decode_tok_s: 10.0,
+        headline_prefill_tok_s: 10.0,
+        headline_goodput_req_s: 1.0,
+        headline_peak_bw_pct: None,
+        headline_avg_power_watts: None,
+        headline_energy_j_per_tok: None,
+        headline_tok_per_s_per_watt: None,
+    }
+}
+
+fn layer_suite(
+    worst_layer_rel_l2: Option<f64>,
+    min_layer_sqnr_db: Option<f64>,
+) -> LayerBenchSuiteResult {
+    LayerBenchSuiteResult {
+        scope: EvalScope::Full,
+        original_n_layers: 1,
+        loaded_n_layers: 1,
+        selected_layers: vec![0],
+        layer_specs: Vec::new(),
+        cells: Vec::new(),
+        projected_full_model: Vec::new(),
+        layer_drift: Vec::new(),
+        ref_acts_path: None,
+        saved_acts_path: None,
+        worst_layer_rel_l2,
+        min_layer_sqnr_db,
+    }
+}
+
+fn external_result(metrics: BTreeMap<String, f64>) -> ExternalHarnessResult {
+    ExternalHarnessResult {
+        kind: ExternalHarnessKind::LmEval,
+        source_path: "test.json".to_owned(),
+        source_sha256: "sha".to_owned(),
+        suite_name: "lm-eval".to_owned(),
+        headline_metrics: metrics,
+        task_outcomes: BTreeMap::new(),
+    }
+}
+
+fn gate_check<'a>(report: &'a ComparisonReport, name: &str) -> &'a GateCheckResult {
+    report
+        .gate_checks
+        .iter()
+        .find(|g| g.name == name)
+        .unwrap_or_else(|| panic!("missing gate check {name}: {:?}", report.gate_checks))
+}
+
+#[test]
+fn gate_nonfinite_kld_flip_greedy_slo_fail_closed() {
+    let mut policy = GatePolicy::from_preset(GatePreset::StrictQuant);
+    policy.max_kld_p95 = Some(0.15);
+    let opts = ProvenanceCheckOptions::default();
+    let bad_values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+    type RefSetter = fn(&mut ReferenceLogitComparison, f64);
+    let kld_fields: [(&str, RefSetter); 5] = [
+        ("quant_kld_mean", |r, v| r.kld_mean = v),
+        ("quant_kld_p95", |r, v| r.kld_p95 = v),
+        ("quant_kld_p99", |r, v| r.kld_p99 = v),
+        ("quant_kld_max", |r, v| r.kld_max = v),
+        ("quant_top1_flip_rate", |r, v| r.top1_flip_rate = v),
+    ];
+    for (check_name, set_field) in kld_fields {
+        for bad in bad_values {
+            let mut baseline = gate_run("base");
+            baseline.quant = Some(quant_with_reference_comparison());
+            let mut candidate = gate_run("cand");
+            let mut quant = quant_with_reference_comparison();
+            set_field(quant.overall_ref_cmp.as_mut().unwrap(), bad);
+            candidate.quant = Some(quant);
+
+            let report = compare_runs(&baseline, &candidate, &policy, &opts);
+            assert!(!report.passed, "{check_name} bad={bad} must fail");
+            let check = gate_check(&report, check_name);
+            assert!(!check.passed, "{check_name} bad={bad}: {check:?}");
+            assert_eq!(
+                check.measured, "non-finite",
+                "{check_name} bad={bad}: {check:?}"
+            );
+        }
+    }
+
+    // compare_greedy_trajectories sanitizes exact_match_rate via finite_or_zero, so the
+    // public compare_runs path fails closed with a missing check when the rate is absent.
+    {
+        let mut baseline = gate_run("base");
+        baseline.quant = Some(quant_with_reference_comparison());
+        let mut candidate = gate_run("cand");
+        candidate.quant = Some(quant_with_reference_comparison());
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed);
+        let check = gate_check(&report, "quant_greedy_exact_match");
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.measured, "missing");
+    }
+
+    for bad in bad_values {
+        let mut baseline = gate_run("base");
+        baseline.perf = Some(perf_suite(100.0));
+        let mut candidate = gate_run("cand");
+        candidate.perf = Some(perf_suite(bad));
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed, "perf slo bad={bad} must fail");
+        let check = gate_check(&report, "perf_slo_attainment");
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.measured, "non-finite", "{check:?}");
+    }
+
+    for bad in bad_values {
+        let mut baseline = gate_run("base");
+        baseline.external = vec![external_result(BTreeMap::from([("acc".to_owned(), 0.5)]))];
+        let mut candidate = gate_run("cand");
+        candidate.external = vec![external_result(BTreeMap::from([("acc".to_owned(), bad)]))];
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed, "external acc bad={bad} must fail");
+        let check = gate_check(&report, "ext_lm-eval_acc");
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.measured, "non-finite", "{check:?}");
+    }
+
+    for bad in bad_values {
+        let mut baseline = gate_run("base");
+        baseline.external = vec![external_result(BTreeMap::from([(
+            "ppl_c4".to_owned(),
+            2.0,
+        )]))];
+        let mut candidate = gate_run("cand");
+        candidate.external = vec![external_result(BTreeMap::from([(
+            "ppl_c4".to_owned(),
+            bad,
+        )]))];
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed, "external ppl bad={bad} must fail");
+        let check = gate_check(&report, "ext_lm-eval_ppl_c4");
+        assert!(!check.passed, "{check:?}");
+        assert!(matches!(check.measured.as_str(), "invalid" | "non-finite"));
+    }
+    {
+        let mut baseline = gate_run("base");
+        baseline.external = vec![external_result(BTreeMap::from([(
+            "ppl_c4".to_owned(),
+            1e-300,
+        )]))];
+        let mut candidate = gate_run("cand");
+        candidate.external = vec![external_result(BTreeMap::from([(
+            "ppl_c4".to_owned(),
+            1e300,
+        )]))];
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed);
+        let check = gate_check(&report, "ext_lm-eval_ppl_c4");
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.measured, "non-finite", "{check:?}");
+    }
+
+    for bad in bad_values {
+        let mut baseline = gate_run("base");
+        let mut candidate = gate_run("cand");
+        candidate.layers = Some(layer_suite(Some(bad), Some(30.0)));
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed, "layer worst_rel_l2 bad={bad} must fail");
+        let check = gate_check(&report, "layer_worst_rel_l2");
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.measured, "non-finite", "{check:?}");
+
+        baseline = gate_run("base");
+        candidate = gate_run("cand");
+        candidate.layers = Some(layer_suite(Some(0.0), Some(bad)));
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed, "layer min_sqnr_db bad={bad} must fail");
+        let check = gate_check(&report, "layer_min_sqnr_db");
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.measured, "non-finite", "{check:?}");
+    }
+}
+
+#[test]
+fn gate_missing_metrics_fail_closed_not_vacuous() {
+    let opts = ProvenanceCheckOptions::default();
+    for preset in [GatePreset::StrictQuant, GatePreset::KvQuant] {
+        let mut policy = GatePolicy::from_preset(preset);
+        policy.max_kld_p95 = Some(0.15);
+
+        let mut baseline = gate_run("base");
+        baseline.quant = Some(quant_fidelity(5.0));
+        let mut candidate = gate_run("cand");
+        candidate.quant = Some(quant_fidelity(5.0));
+
+        let report = compare_runs(&baseline, &candidate, &policy, &opts);
+        assert!(!report.passed, "{preset:?} missing metrics must fail");
+        for name in [
+            "quant_kld_mean",
+            "quant_kld_p95",
+            "quant_kld_p99",
+            "quant_kld_max",
+            "quant_top1_flip_rate",
+            "quant_greedy_exact_match",
+            "layer_worst_rel_l2",
+            "layer_min_sqnr_db",
+            "perf_slo_attainment",
+        ] {
+            let check = gate_check(&report, name);
+            assert!(!check.passed, "{preset:?} {name} must fail: {check:?}");
+            assert_eq!(check.measured, "missing", "{preset:?} {name}: {check:?}");
+        }
+    }
 }
