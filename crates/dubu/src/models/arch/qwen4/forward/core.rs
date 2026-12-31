@@ -325,7 +325,10 @@ pub(crate) fn gpu_forward_qwen4_core(
         && scratch.batch_positions.len >= 1
         && scratch.batch_seq_lens.len >= 1
         && scratch.attn_split_out.len >= cfg.n_heads * (cfg.head_dim + 2)
-        && crate::kernels::env::env_bool("DUBU_QWEN4_QSA_GPU_POS", true)
+        && {
+            static QSA_GPU_POS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            crate::kernels::env::cached_env_bool(&QSA_GPU_POS, "DUBU_QWEN4_QSA_GPU_POS", true)
+        }
         && weights.layers.iter().enumerate().all(|(local_il, layer)| {
             if let Qwen4AttnWeights::Qsa {
                 index_q_proj: Some(_),
@@ -376,14 +379,18 @@ pub(crate) fn gpu_forward_qwen4_core(
         None
     };
 
-    let qwen4_graph_enabled = crate::kernels::env::env_bool(
-        "DUBU_QWEN4_GPU_GRAPH",
-        dev.recipe_gpu_graph()
-            && cfg!(any(
-                all(feature = "hip", target_os = "linux"),
-                feature = "cuda"
-            )),
-    );
+    let qwen4_graph_enabled = {
+        static GPU_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::kernels::env::cached_env_bool(
+            &GPU_GRAPH,
+            "DUBU_QWEN4_GPU_GRAPH",
+            dev.recipe_gpu_graph()
+                && cfg!(any(
+                    all(feature = "hip", target_os = "linux"),
+                    feature = "cuda"
+                )),
+        )
+    };
     let qwen4_graph_base_ok = batch == 1
         && !is_batched
         && qwen4_graph_enabled
@@ -1389,9 +1396,12 @@ pub(crate) fn gpu_forward_qwen4_core(
                 } else {
                     (&scratch.q4_q_gate, 0, v_dim)
                 };
-                let ssm_out_name = format!("blk.{il}.ssm_out.weight");
                 let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
-                let has_ssm_out_lora = has_lora_target(lora, &ssm_out_name);
+                let ssm_out_name =
+                    (lora.is_some() || capture_io).then(|| format!("blk.{il}.ssm_out.weight"));
+                let has_ssm_out_lora = ssm_out_name
+                    .as_deref()
+                    .is_some_and(|n| has_lora_target(lora, n));
                 let hook_ssm_out = has_ssm_out_lora || capture_io;
                 let mut did_fused_dn_norm_q8_1 = false;
                 let mut did_fused_dn_norm_fwht_q8_1 = false;
@@ -2032,7 +2042,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                     apply_lora_2d(
                         dev,
                         lora,
-                        &ssm_out_name,
+                        ssm_out_name.as_deref().unwrap(),
                         &scratch.attn_out,
                         &scratch.q4_block_out,
                         &scratch.lora_h,
@@ -2045,7 +2055,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                 {
                     let _ = sc.record_last_row_io(
                         dev,
-                        ssm_out_name,
+                        ssm_out_name.unwrap(),
                         &scratch.attn_out,
                         ssm_out.cols(),
                         &scratch.q4_block_out,
@@ -2871,7 +2881,10 @@ pub(crate) fn gpu_forward_qwen4_core(
         && pp_dist.is_none()
         && verify_k == 1
         && !weights.layers.is_empty()
-        && crate::kernels::env::env_bool("DUBU_QWEN4_SINGLE_GRAPH", true)
+        && {
+            static SINGLE_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            crate::kernels::env::cached_env_bool(&SINGLE_GRAPH, "DUBU_QWEN4_SINGLE_GRAPH", true)
+        }
         && (0..weights.layers.len()).all(&layer_graph_eligible);
     let mut ran_whole_graph = false;
 

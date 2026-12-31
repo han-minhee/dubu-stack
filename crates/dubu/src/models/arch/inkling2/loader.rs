@@ -466,7 +466,10 @@ pub fn load_inkling2_weights_dist(
                 .ok()
                 .and_then(|i| i.ggml_type.to_dtype().ok())
                 == Some(DType::Q8_0);
-        let ffn = if is_tp || gu_scale.is_some() || dn_scale.is_some() || use_q8_packed_moe {
+        let is_moe_layer = cfg.n_experts > 0 && l >= cfg.frontier.n_layer_dense_lead;
+        let ffn = if is_moe_layer
+            && (is_tp || gu_scale.is_some() || dn_scale.is_some() || use_q8_packed_moe)
+        {
             load_inkling2_sharded_moe(
                 dev,
                 gguf,

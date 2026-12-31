@@ -1683,11 +1683,15 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                 let _ = ffn_q8_ready;
                 let t_rt = Instant::now();
                 let active_k = if draft_only {
-                    std::env::var("DUBU_SELF_DRAFT_TOP_K")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or((cfg.n_experts_used / 2).max(1))
-                        .clamp(1, cfg.n_experts_used)
+                    static SELF_DRAFT_TOP_K: std::sync::OnceLock<Option<usize>> =
+                        std::sync::OnceLock::new();
+                    (*SELF_DRAFT_TOP_K.get_or_init(|| {
+                        std::env::var("DUBU_SELF_DRAFT_TOP_K")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                    }))
+                    .unwrap_or((cfg.n_experts_used / 2).max(1))
+                    .clamp(1, cfg.n_experts_used)
                 } else if let Some(b_exp) = scratch.moe_spec_expert_budget {
                     b_exp.clamp(1, cfg.n_experts_used)
                 } else {
