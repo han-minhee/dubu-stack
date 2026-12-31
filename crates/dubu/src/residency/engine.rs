@@ -431,13 +431,16 @@ impl ResidencyEngine {
     /// Bump generation immediately and enqueue `inst` onto the two-phase [`RetireQueue`].
     /// Memory is never freed until all queue fences pass and `inflight_io_refs == 0`.
     pub fn retire_instance(&mut self, inst: InstanceRef) -> bool {
-        let Some(active) = self.active_generations.get_mut(&inst.id) else {
+        let Some(active) = self.active_generations.get(&inst.id) else {
             return false;
         };
         if *active != inst.generation {
             return false;
         }
-        *active = active.wrapping_add(1);
+        // Instance ids are monotonic and never reused, so dropping the generation entry before
+        // removing the slot both rejects late CQEs (even if `instances` was already missing) and
+        // keeps registry memory bounded.
+        self.active_generations.remove(&inst.id);
         let Some(slot) = self.instances.remove(&inst.id) else {
             return false;
         };

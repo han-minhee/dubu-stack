@@ -49,6 +49,9 @@ impl InlineContentionGroups {
     }
 
     pub fn push(&mut self, id: ContentionGroupId) -> Result<(), TopoError> {
+        if self.as_slice().contains(&id) {
+            return Ok(());
+        }
         let idx = self.len as usize;
         if idx >= Self::MAX_LEN {
             return Err(TopoError::InvalidConfig(format!(
@@ -56,10 +59,8 @@ impl InlineContentionGroups {
                 Self::MAX_LEN
             )));
         }
-        if !self.as_slice().contains(&id) {
-            self.items[idx] = id;
-            self.len += 1;
-        }
+        self.items[idx] = id;
+        self.len += 1;
         Ok(())
     }
 
@@ -142,5 +143,21 @@ impl<'de> Deserialize<'de> for InlineContentionGroups {
         }
 
         deserializer.deserialize_seq(GroupsVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_push_is_noop_even_at_capacity() {
+        let mut groups = InlineContentionGroups::new();
+        for id in 0..InlineContentionGroups::MAX_LEN as u32 {
+            groups.push(ContentionGroupId(id)).unwrap();
+        }
+        assert!(groups.push(ContentionGroupId(2)).is_ok());
+        assert_eq!(groups.len(), InlineContentionGroups::MAX_LEN);
+        assert!(groups.push(ContentionGroupId(4)).is_err());
     }
 }

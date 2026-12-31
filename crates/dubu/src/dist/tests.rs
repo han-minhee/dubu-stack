@@ -4,6 +4,25 @@ use super::*;
 use half::bf16;
 
 #[test]
+fn sum_bf16_slices_handles_more_than_two_peers_without_scratch() {
+    let rows = [[1.0f32, 2.0, 3.0], [-1.0, 0.5, 4.0], [0.25, 1.5, -2.0]];
+    let mut encoded = Vec::new();
+    for row in rows {
+        let mut bytes = vec![0u8; row.len() * 2];
+        for (dst, &v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(row.iter()) {
+            *dst = bf16::from_f32(v).to_le_bytes();
+        }
+        encoded.push(bytes);
+    }
+    let slices: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+    let mut out = vec![0u8; 6];
+    sum_bf16_slices_to_bf16(&slices, &mut out);
+    let mut got = vec![0.0f32; 3];
+    unpack_wire_floats(&out, WireDType::Bf16, &mut got);
+    assert_eq!(got, vec![0.25, 4.0, 5.0]);
+}
+
+#[test]
 fn worker_command_roundtrip() {
     let cmds = vec![
         WorkerCommand::Forward {

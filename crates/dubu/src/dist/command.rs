@@ -202,19 +202,30 @@ pub(super) fn encode_bytes_vec(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+fn checked_frame_end(base: usize, count: usize, elem_bytes: usize, what: &str) -> Result<usize> {
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|n| base.checked_add(n))
+        .ok_or_else(|| DistError::Protocol(format!("{what} length overflow")))
+}
+
 pub(super) fn decode_bytes_vec(bytes: &[u8], off: &mut usize, what: &str) -> Result<Vec<u8>> {
-    if bytes.len() < *off + 4 {
+    let start = *off;
+    let header_end = start
+        .checked_add(4)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    if bytes.len() < header_end {
         return Err(DistError::Protocol(format!("truncated {what} length")));
     }
-    let len = u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap()) as usize;
-    *off += 4;
-    let end = off
+    let len = u32::from_le_bytes(bytes[start..header_end].try_into().unwrap()) as usize;
+    *off = header_end;
+    let end = header_end
         .checked_add(len)
         .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
     if bytes.len() < end {
         return Err(DistError::Protocol(format!("{what} bytes truncated")));
     }
-    let out = bytes[*off..end].to_vec();
+    let out = bytes[header_end..end].to_vec();
     *off = end;
     Ok(out)
 }
@@ -246,22 +257,21 @@ pub(super) fn encode_u32_vec(out: &mut Vec<u8>, vals: &[u32]) {
 }
 
 pub(super) fn decode_u32_slice(bytes: &[u8], off: &mut usize, what: &str) -> Result<Vec<u32>> {
-    if bytes.len() < *off + 4 {
+    let start = *off;
+    let header_end = start
+        .checked_add(4)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    if bytes.len() < header_end {
         return Err(DistError::Protocol(format!("truncated {what} count")));
     }
-    let cnt = u32::from_le_bytes(bytes[*off..*off + 4].try_into().unwrap()) as usize;
-    *off += 4;
-    let byte_len = cnt
-        .checked_mul(4)
-        .ok_or_else(|| DistError::Protocol(format!("{what} length overflow")))?;
-    let end = off
-        .checked_add(byte_len)
-        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    let cnt = u32::from_le_bytes(bytes[start..header_end].try_into().unwrap()) as usize;
+    *off = header_end;
+    let end = checked_frame_end(header_end, cnt, 4, what)?;
     if bytes.len() < end {
         return Err(DistError::Protocol(format!("{what} slice truncated")));
     }
     let mut out = Vec::with_capacity(cnt);
-    for c in bytes[*off..end].as_chunks::<4>().0 {
+    for c in bytes[header_end..end].as_chunks::<4>().0 {
         out.push(u32::from_le_bytes(*c));
     }
     *off = end;
@@ -531,7 +541,7 @@ impl WorkerCommand {
                 let need_logits = bytes[9] != 0;
                 let need_argmax = bytes[10] != 0;
                 let n_tok = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
-                if bytes.len() != 15 + n_tok * 4 {
+                if bytes.len() != checked_frame_end(15, n_tok, 4, "Forward token")? {
                     return Err(DistError::Protocol("Forward token length mismatch".into()));
                 }
                 let mut tokens = Vec::with_capacity(n_tok);
@@ -701,8 +711,11 @@ impl WorkerCommand {
                 let run_embed = bytes[1] != 0;
                 let run_lm_head = bytes[2] != 0;
                 let n_tok = u32::from_le_bytes(bytes[3..7].try_into().unwrap()) as usize;
-                let layer_hdr_off = 7 + n_tok * 4;
-                if bytes.len() < layer_hdr_off + 4 {
+                let layer_hdr_off = checked_frame_end(7, n_tok, 4, "ForwardScoped token")?;
+                let layer_list_off = layer_hdr_off
+                    .checked_add(4)
+                    .ok_or_else(|| DistError::Protocol("ForwardScoped offset overflow".into()))?;
+                if bytes.len() < layer_list_off {
                     return Err(DistError::Protocol(
                         "ForwardScoped token length mismatch".into(),
                     ));
@@ -712,8 +725,8 @@ impl WorkerCommand {
                     tokens.push(u32::from_le_bytes(*c));
                 }
                 let layer_cnt =
-                    u32::from_le_bytes(bytes[layer_hdr_off..layer_hdr_off + 4].try_into().unwrap());
-                let rest = &bytes[layer_hdr_off + 4..];
+                    u32::from_le_bytes(bytes[layer_hdr_off..layer_list_off].try_into().unwrap());
+                let rest = &bytes[layer_list_off..];
                 let layer_indices = if layer_cnt == u32::MAX {
                     if !rest.is_empty() {
                         return Err(DistError::Protocol(
@@ -723,7 +736,7 @@ impl WorkerCommand {
                     None
                 } else {
                     let cnt = layer_cnt as usize;
-                    if rest.len() != cnt * 4 {
+                    if rest.len() != checked_frame_end(0, cnt, 4, "ForwardScoped layer")? {
                         return Err(DistError::Protocol(
                             "ForwardScoped layer list mismatch".into(),
                         ));
@@ -951,7 +964,10 @@ impl WorkerCommand {
             26 => {
                 let mut off = 1usize;
                 let target = decode_string(bytes, &mut off, "HereticLoraPair target")?;
-                if bytes.len() < off + 17 {
+                let header_end = off
+                    .checked_add(17)
+                    .ok_or_else(|| DistError::Protocol("HereticLoraPair offset overflow".into()))?;
+                if bytes.len() < header_end {
                     return Err(DistError::Protocol(
                         "truncated HereticLoraPair header".into(),
                     ));
@@ -1034,5 +1050,22 @@ mod tests {
             let decoded = WorkerCommand::decode(&encoded).unwrap();
             assert_eq!(decoded, cmd);
         }
+    }
+
+    #[test]
+    fn decode_checked_offsets_reject_overflow_and_legacy_paths() {
+        let mut off = usize::MAX;
+        assert!(decode_bytes_vec(&[0u8; 8], &mut off, "test").is_err());
+        let mut off = usize::MAX;
+        assert!(decode_u32_slice(&[0u8; 8], &mut off, "test").is_err());
+
+        // Huge token count in ForwardScoped must fail with a protocol error, not panic.
+        let mut bad = vec![0u8; 11];
+        bad[0] = 13;
+        bad[3..7].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            WorkerCommand::decode(&bad),
+            Err(DistError::Protocol(_))
+        ));
     }
 }

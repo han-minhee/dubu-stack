@@ -117,8 +117,13 @@ impl ObjectCatalog {
         }
         if let Some(KvState::Speculative { branch_id, .. }) = self.kv_states.get(&id) {
             let b = *branch_id;
+            let mut remove_branch = false;
             if let Some(set) = self.speculative_branches.get_mut(&b) {
                 set.remove(&id);
+                remove_branch = set.is_empty();
+            }
+            if remove_branch {
+                self.speculative_branches.remove(&b);
             }
         }
         if let KvState::Speculative { branch_id, .. } = next {
@@ -180,5 +185,46 @@ impl ObjectCatalog {
         branch_id: u32,
     ) -> Option<RecurrentCheckpointMeta> {
         self.checkpoints.get(&(seq_id, epoch, branch_id)).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::representation::{LayoutEncoding, Representation};
+
+    #[test]
+    fn speculative_branch_entry_is_pruned_when_last_member_leaves() {
+        let mut catalog = ObjectCatalog::new();
+        let id = ObjectId(1);
+        catalog
+            .register(PlacementUnit::new(
+                id,
+                ObjectKey::KvActiveTail {
+                    seq_id: 1,
+                    block_idx: 0,
+                },
+                Representation {
+                    format_code: 1,
+                    layout: LayoutEncoding::PagedKvRow,
+                    byte_len: 4096,
+                    alignment_bytes: 4096,
+                    compressed: false,
+                },
+            ))
+            .unwrap();
+        catalog
+            .set_kv_state(
+                id,
+                KvState::Speculative {
+                    parent_epoch: 1,
+                    branch_id: 7,
+                },
+            )
+            .unwrap();
+        catalog
+            .set_kv_state(id, KvState::Committed { epoch: 2 })
+            .unwrap();
+        assert!(!catalog.speculative_branches.contains_key(&7));
     }
 }

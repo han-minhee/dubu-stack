@@ -73,15 +73,24 @@ pub fn sum_bf16_slices_to_bf16(slices: &[&[u8]], out: &mut [u8]) {
         return;
     }
     let n_elems = out.len() / 2;
-    let mut acc = vec![0.0f32; n_elems];
     for s in slices {
         debug_assert_eq!(s.len(), n_elems * 2);
-        for (c, a) in s.as_chunks::<2>().0.iter().zip(acc.iter_mut()) {
-            *a += bf16_bits_to_f32_fast(u16::from_le_bytes(*c));
-        }
     }
-    for (c, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(acc.iter()) {
-        *c = f32_to_bf16_bits_fast(v).to_le_bytes();
+    // Accumulate each output element across peer slices in place: no scratch allocation,
+    // same per-element summation order as a slice-major loop.
+    for (idx, dst) in out[..n_elems * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let mut sum = 0.0f32;
+        for s in slices {
+            if let Some(c) = s.as_chunks::<2>().0.get(idx) {
+                sum += bf16_bits_to_f32_fast(u16::from_le_bytes(*c));
+            }
+        }
+        *dst = f32_to_bf16_bits_fast(sum).to_le_bytes();
     }
 }
 
