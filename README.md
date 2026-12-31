@@ -84,7 +84,20 @@ Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, Ling-
 | Getting started | [Install & setup](docs/setup.md) · [Why dubu-stack](docs/why-dubu.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Formats](docs/formats.md) |
 | Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
 | Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) · [Android (Snapdragon 8)](docs/engine/android.md) |
-| Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [License](#license) |
+| Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [Citation](#citation) · [License](#license) |
+
+## Citation
+
+If you use `dubu-stack` in your research or software, please cite it using [CITATION.cff](CITATION.cff) or the following BibTeX entry:
+
+```bibtex
+@software{han_2026_dubu_stack,
+  author = {Han, Minhee},
+  title  = {{dubu-stack}: Pure-Rust AI Inference, ComfyUI Media Gateway, and UMA Appliance Stack},
+  year   = {2026},
+  url    = {https://github.com/han-minhee/dubu-stack}
+}
+```
 
 ## License
 

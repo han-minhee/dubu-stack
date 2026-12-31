@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+type: software
+message: "If you use dubu-stack in your research or software, please cite it using the metadata from this file."
+title: "dubu-stack"
+abstract: "Pure-Rust AI inference, ComfyUI media gateway, and UMA appliance stack with CubeCL GPU kernels, on-die NPU support, UMA quantization, and multi-node clusters."
+authors:
+  - family-names: "Han"
+    given-names: "Minhee"
+date-released: 2026-12-23
+url: "https://github.com/han-minhee/dubu-stack"
+repository-code: "https://github.com/han-minhee/dubu-stack"
+license:
+  - MIT
+  - Apache-2.0
+keywords:
+  - llm
+  - inference
+  - rust
+  - cubecl
+  - gguf
+  - quantization
+  - uma
+  - npu
