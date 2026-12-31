@@ -36,6 +36,7 @@ pub enum ZeroCopyGemmStatus {
 }
 
 static ACTIVE_POWER_PROFILE: AtomicU8 = AtomicU8::new(1); // Balanced
+static MAX_NPU_RAM_BYTES_HINT: AtomicUsize = AtomicUsize::new(512 * 1024 * 1024);
 
 pub fn set_active_npu_power_profile(profile: NpuPowerProfile) {
     let v = match profile {
@@ -54,6 +55,91 @@ pub fn active_npu_power_profile() -> NpuPowerProfile {
         3 => NpuPowerProfile::Eco,
         _ => NpuPowerProfile::Balanced,
     }
+}
+
+/// Compact stable identifier for the active power profile (used in compiled graph cache keys).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn active_power_profile_tag() -> &'static str {
+    match active_npu_power_profile() {
+        NpuPowerProfile::MaxPerf => "maxperf",
+        NpuPowerProfile::Balanced => "balanced",
+        NpuPowerProfile::MaxEfficiency => "maxeff",
+        NpuPowerProfile::Eco => "eco",
+    }
+}
+
+/// Record the configured NPU host RAM budget hint so backends size weight BO caches coherently.
+pub(crate) fn set_max_npu_ram_bytes_hint(bytes: u64) {
+    let clamped = (bytes as usize).clamp(128 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+    MAX_NPU_RAM_BYTES_HINT.store(clamped, Ordering::Release);
+}
+
+/// Current NPU host RAM budget hint in bytes (defaults to 512 MiB, capped at 2 GiB).
+pub(crate) fn max_npu_ram_bytes_hint() -> usize {
+    MAX_NPU_RAM_BYTES_HINT.load(Ordering::Acquire)
+}
+
+/// Shared `DUBU_NPU_PROFILE=1` toggle used uniformly across all 4 NPU backends and `NpuSession`.
+pub(crate) fn npu_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("DUBU_NPU_PROFILE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Shape/alignment guard for Qualcomm QNN HTP VTCM-tiled execution: matrices exceeding `4096^2`
+/// or unaligned large matrices (`rows * cols > 2048^2` not divisible by 1024) require `batch >= 256`
+/// so FastRPC tile-allocation overhead never causes E2E prefill regressions (e.g. Qwen3-4B `pp128`).
+#[inline]
+pub(crate) fn qnn_htp_shape_allowed(batch: usize, rows: usize, cols: usize) -> bool {
+    let elems = (rows as u64).saturating_mul(cols as u64);
+    if elems > 4096 * 4096 && batch < 256 {
+        return false;
+    }
+    if elems > 2048 * 2048
+        && (!rows.is_multiple_of(1024) || !cols.is_multiple_of(1024))
+        && batch < 256
+    {
+        return false;
+    }
+    true
+}
+
+/// Global opt-out check for native quantized NPU graphs (`DUBU_NPU_QUANT_GRAPHS=0`).
+pub(crate) fn quant_graphs_enabled() -> bool {
+    std::env::var_os("DUBU_NPU_QUANT_GRAPHS").is_none_or(|v| v != "0")
+}
+
+/// Returns `true` when an execution error came from a numerical outlier/range guard rather than
+/// a backend/driver fault, so callers classify it cleanly as a numerical decline.
+pub(crate) fn is_numerical_guard_error(err: &str) -> bool {
+    err.contains("bfp16ebs8 guard") || err.contains("outlier guard")
+}
+
+/// Split `dim` into balanced `(offset, len)` tiles each `<= max_tile`.
+///
+/// Balanced splitting ensures oversized LLM dimensions (such as `5376 -> 2 x 2688` or
+/// `21504 -> 2 x 10752`) reuse a single compiled backend graph instead of compiling distinct tail
+/// shapes.
+pub(crate) fn balanced_tile_ranges(dim: usize, max_tile: usize) -> Vec<(usize, usize)> {
+    let max_t = max_tile.max(1);
+    if dim == 0 {
+        return Vec::new();
+    }
+    if dim <= max_t {
+        return vec![(0, dim)];
+    }
+    let n_tiles = dim.div_ceil(max_t);
+    let base = dim / n_tiles;
+    let rem = dim % n_tiles;
+    let mut out = Vec::with_capacity(n_tiles);
+    let mut off = 0usize;
+    for i in 0..n_tiles {
+        let len = base + usize::from(i < rem);
+        out.push((off, len));
+        off += len;
+    }
+    out
 }
 
 use crate::npu::cache::ArtifactCache;
@@ -454,6 +540,9 @@ impl NpuSession {
         gemm_executor: Option<Arc<dyn GemmExecutor>>,
     ) -> Self {
         let max_ram = config.max_npu_ram_bytes.unwrap_or(2 * 1024 * 1024 * 1024);
+        if let Some(explicit_ram) = config.max_npu_ram_bytes {
+            set_max_npu_ram_bytes_hint(explicit_ram);
+        }
         Self {
             capability,
             config,
@@ -760,8 +849,7 @@ impl NpuSession {
             NpuMode::Eco | NpuMode::Prefill => true,
             NpuMode::Auto | NpuMode::Hybrid => {
                 if matches!(self.capability.backend, NpuBackendKind::QualcommQnnHtp)
-                    && (rows as u64).saturating_mul(cols as u64) > 4096 * 4096
-                    && batch < 128
+                    && !qnn_htp_shape_allowed(batch, rows, cols)
                 {
                     return false;
                 }
@@ -798,8 +886,7 @@ impl NpuSession {
             return false;
         }
         if matches!(self.capability.backend, NpuBackendKind::QualcommQnnHtp)
-            && (rows as u64).saturating_mul(cols as u64) > 4096 * 4096
-            && batch < 128
+            && !qnn_htp_shape_allowed(batch, rows, cols)
         {
             return false;
         }
@@ -874,13 +961,54 @@ impl NpuSession {
         }
         let gpu_tflops = cal.gpu_prefill_gflops.max(1.0) / 1000.0;
         let npu_tflops = cal.npu_prefill_gflops.max(1.0) / 1000.0;
-        let handoff_us = if zero_copy {
-            25.0
-        } else {
-            cal.handoff_overhead_us.max(0.0)
+        let (handoff_us, handoff_us_per_mb, align_m, max_chunk_m) = match self.capability.backend {
+            NpuBackendKind::AmdXrt => {
+                let align = if batch >= 64 { 64usize } else { 16usize };
+                let (h_us, h_mb) = if zero_copy {
+                    (20.0, 0.0)
+                } else {
+                    (cal.handoff_overhead_us.max(0.0), 40.0)
+                };
+                (h_us, h_mb, align, 0usize)
+            }
+            NpuBackendKind::AppleCoreMl => {
+                let align = if batch >= 32 { 16usize } else { 1usize };
+                let (h_us, h_mb) = if zero_copy {
+                    (18.0, 0.0)
+                } else {
+                    (cal.handoff_overhead_us.max(0.0), 35.0)
+                };
+                (h_us, h_mb, align, 256usize)
+            }
+            NpuBackendKind::IntelOpenVino => {
+                // Guard against oversized direct dispatches and keep chunks aligned to static tiles.
+                let align = if batch >= 32 { 32usize } else { 1usize };
+                let (h_us, h_mb) = if zero_copy {
+                    (30.0, 0.0)
+                } else {
+                    (cal.handoff_overhead_us.max(0.0), 45.0)
+                };
+                (h_us, h_mb, align, 256usize)
+            }
+            NpuBackendKind::QualcommQnnHtp | NpuBackendKind::WindowsMlQnn => {
+                let align = if batch >= 32 { 32usize } else { 1usize };
+                let (h_us, h_mb) = if zero_copy {
+                    (25.0, 0.0)
+                } else {
+                    (cal.handoff_overhead_us.max(0.0), 40.0)
+                };
+                (h_us, h_mb, align, 256usize)
+            }
+            _ => {
+                let align = if batch >= 32 { 16usize } else { 1usize };
+                let (h_us, h_mb) = if zero_copy {
+                    (25.0, 0.0)
+                } else {
+                    (cal.handoff_overhead_us.max(0.0), 40.0)
+                };
+                (h_us, h_mb, align, 0usize)
+            }
         };
-        let handoff_us_per_mb = if zero_copy { 0.0 } else { 40.0 };
-        let align_m = if batch >= 32 { 16usize } else { 1usize };
         let tdp_grp = (cal.package_tdp_watts > 0.0).then_some(ContentionGroupId(0));
 
         let engines = [
@@ -910,7 +1038,7 @@ impl NpuSession {
                 handoff_us_per_mb,
                 min_chunk_m: align_m,
                 align_m,
-                max_chunk_m: 0,
+                max_chunk_m,
                 contention_group: tdp_grp,
                 active_power_watts: cal.npu_avg_watts.max(0.0),
                 idle_power_watts: 0.0,
@@ -972,10 +1100,16 @@ impl NpuSession {
             NpuBackendKind::QualcommQnnHtp | NpuBackendKind::IntelOpenVino => 32usize,
             _ => 16usize,
         };
+        if batch < 2 * align {
+            return None;
+        }
+        let max_npu = ((batch - 1) / align) * align;
+        if max_npu < align {
+            return None;
+        }
         let npu_share = n_gf / (g_gf + n_gf);
         let raw_npu = ((batch as f64) * npu_share).round() as usize;
-        let m_npu =
-            ((raw_npu / align) * align).clamp(align.min(batch / 2), batch.saturating_sub(1));
+        let m_npu = ((raw_npu / align) * align).clamp(align, max_npu);
         if m_npu == 0 || m_npu >= batch {
             return None;
         }
@@ -1027,6 +1161,7 @@ impl NpuSession {
                 let us = t0.elapsed().as_micros() as u64;
                 self.consecutive_fallbacks.store(0, Ordering::Release);
                 self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.exec_us.fetch_add(us, Ordering::Relaxed);
                 self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
                 Some(out)
             }
@@ -1067,6 +1202,7 @@ impl NpuSession {
                 let us = t0.elapsed().as_micros() as u64;
                 self.consecutive_fallbacks.store(0, Ordering::Release);
                 self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.exec_us.fetch_add(us, Ordering::Relaxed);
                 self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
                 Some(out)
             }
@@ -1105,17 +1241,25 @@ impl NpuSession {
                 let us = t0.elapsed().as_micros() as u64;
                 self.consecutive_fallbacks.store(0, Ordering::Release);
                 self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.exec_us.fetch_add(us, Ordering::Relaxed);
                 self.gemm_ops_offloaded.fetch_add(1, Ordering::Relaxed);
                 if us > 0 {
                     let gf = (2.0 * (batch as f64) * (rows as f64) * (cols as f64))
                         / ((us as f64) * 1.0e3);
                     self.measured_gflops_bits
                         .store(gf.to_bits(), Ordering::Relaxed);
+                    if npu_profile_enabled() {
+                        eprintln!(
+                            "[dubu-npu-profile] backend={} op=gemm_f16 split={split} [{batch}x{cols}x{rows}] total={us}us tflops={:.2}",
+                            exec.name(),
+                            gf / 1000.0
+                        );
+                    }
                 }
                 Some(out)
             }
             Err(e) => {
-                if e.to_string().contains("bfp16ebs8 guard") {
+                if is_numerical_guard_error(&e.to_string()) {
                     self.record_numerical_decline(format!("f16 gemm guard decline: {e}"));
                 } else {
                     self.record_fallback(format!("f16 gemm fallback: {e}"));
@@ -1255,11 +1399,21 @@ impl NpuSession {
                 let us = t0.elapsed().as_micros() as u64;
                 self.consecutive_fallbacks.store(0, Ordering::Release);
                 self.prefill_us.fetch_add(us, Ordering::Relaxed);
+                self.exec_us.fetch_add(us, Ordering::Relaxed);
                 self.gemm_ops_offloaded.fetch_add(2, Ordering::Relaxed);
+                if npu_profile_enabled() && us > 0 {
+                    let gf = (4.0 * (batch as f64) * (rows as f64) * (cols as f64))
+                        / ((us as f64) * 1.0e3);
+                    eprintln!(
+                        "[dubu-npu-profile] backend={} op=dual_gemm_f16 split={split} [{batch}x{cols}x{rows}] total={us}us tflops={:.2}",
+                        exec.name(),
+                        gf / 1000.0
+                    );
+                }
                 Some((y0, y1))
             }
             Err(e) => {
-                if e.to_string().contains("bfp16ebs8 guard") {
+                if is_numerical_guard_error(&e.to_string()) {
                     self.record_numerical_decline(format!("dual f16 gemm guard decline: {e}"));
                 } else {
                     self.record_fallback(format!("dual f16 gemm fallback: {e}"));
@@ -1344,6 +1498,13 @@ impl NpuSession {
                         / ((us as f64) * 1.0e3);
                     self.measured_gflops_bits
                         .store(gf.to_bits(), Ordering::Relaxed);
+                    if npu_profile_enabled() {
+                        eprintln!(
+                            "[dubu-npu-profile] backend={} op=quant_q4_gemm [{batch}x{cols}x{rows}] bs={block_size} total={us}us tflops={:.2}",
+                            exec.name(),
+                            gf / 1000.0
+                        );
+                    }
                 }
                 Some(out)
             }
@@ -1396,6 +1557,13 @@ impl NpuSession {
                         / ((us as f64) * 1.0e3);
                     self.measured_gflops_bits
                         .store(gf.to_bits(), Ordering::Relaxed);
+                    if npu_profile_enabled() {
+                        eprintln!(
+                            "[dubu-npu-profile] backend={} op=quant_q8_gemm [{batch}x{cols}x{rows}] bs={block_size} total={us}us tflops={:.2}",
+                            exec.name(),
+                            gf / 1000.0
+                        );
+                    }
                 }
                 Some(out)
             }
@@ -2017,6 +2185,38 @@ mod tests {
             ..Default::default()
         });
         assert!(off_session.should_skip_warmup_calibration());
+    }
+
+    #[test]
+    fn shared_backend_helpers_cover_profile_tiles_and_guard() {
+        assert_eq!(balanced_tile_ranges(0, 4096), vec![]);
+        assert_eq!(balanced_tile_ranges(4096, 4096), vec![(0, 4096)]);
+        assert_eq!(
+            balanced_tile_ranges(5376, 4096),
+            vec![(0, 2688), (2688, 2688)]
+        );
+        assert_eq!(
+            balanced_tile_ranges(21504, 16384),
+            vec![(0, 10752), (10752, 10752)]
+        );
+        assert!(is_numerical_guard_error("XDNA2 bfp16ebs8 guard: clipped"));
+        assert!(is_numerical_guard_error("outlier guard triggered"));
+        assert!(!is_numerical_guard_error("device lost"));
+        assert!(!qnn_htp_shape_allowed(128, 9728, 2560));
+        assert!(!qnn_htp_shape_allowed(128, 2560, 9728));
+        assert!(qnn_htp_shape_allowed(256, 4096, 4096));
+        assert!(qnn_htp_shape_allowed(256, 5376, 5376));
+        assert!(qnn_htp_shape_allowed(128, 2048, 2048));
+        let prev = active_npu_power_profile();
+        set_active_npu_power_profile(NpuPowerProfile::MaxPerf);
+        assert_eq!(active_power_profile_tag(), "maxperf");
+        set_active_npu_power_profile(NpuPowerProfile::Eco);
+        assert_eq!(active_power_profile_tag(), "eco");
+        set_active_npu_power_profile(prev);
+        let prev_ram = max_npu_ram_bytes_hint() as u64;
+        set_max_npu_ram_bytes_hint(1024);
+        assert_eq!(max_npu_ram_bytes_hint(), 128 * 1024 * 1024);
+        set_max_npu_ram_bytes_hint(prev_ram);
     }
 
     #[test]

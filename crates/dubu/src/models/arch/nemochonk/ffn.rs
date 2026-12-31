@@ -1407,6 +1407,18 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                     &scratch.x_q8_sums,
                     &sh_act,
                 ))
+                && !(batch > 1
+                    && !capture_io
+                    && crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        shexp_up,
+                        cur_normed,
+                        &sh_act,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ))
             {
                 linear_blocksum(dev, scratch, shexp_up, cur_normed, &sh_act, batch);
             }
@@ -1439,20 +1451,16 @@ pub(super) fn gpu_forward_nemochonk_ffn(
                 activation::relu_sqr_tanh_clamp_inplace(dev, &sh_act, batch * sh_inter_l, limit);
                 if !(batch > 1
                     && !hook_sh_down
-                    && npu_prefill.is_some_and(|n| {
-                        crate::models::npu_bridge::try_linear_m_split_gpu_npu(
-                            dev,
-                            Some(n),
-                            shexp_down,
-                            &sh_act,
-                            &sh_out,
-                            &scratch.partial_scratch,
-                            batch,
-                            false,
-                        ) || crate::models::npu_bridge::try_linear_npu(
-                            dev, n, shexp_down, &sh_act, &sh_out, batch, false,
-                        )
-                    }))
+                    && crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        shexp_down,
+                        &sh_act,
+                        &sh_out,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ))
                 {
                     linear_blocksum(dev, scratch, shexp_down, &sh_act, &sh_out, batch);
                 }

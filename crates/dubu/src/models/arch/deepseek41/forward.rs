@@ -1140,26 +1140,16 @@ pub(super) fn gpu_forward_deepseek41_core(
                     &[(&layer.wq_b, &q_out), (iq_b, &iq_buf)],
                 );
                 precomputed_iq = true;
-            } else if !npu_prefill.is_some_and(|n| {
-                crate::models::npu_bridge::try_linear_m_split_gpu_npu(
-                    dev,
-                    Some(n),
-                    &layer.wq_b,
-                    &qr_norm,
-                    &q_out,
-                    &scratch.partial_scratch,
-                    batch,
-                    false,
-                ) || crate::models::npu_bridge::try_linear_npu(
-                    dev,
-                    n,
-                    &layer.wq_b,
-                    &qr_norm,
-                    &q_out,
-                    batch,
-                    false,
-                )
-            }) {
+            } else if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                dev,
+                npu_prefill,
+                &layer.wq_b,
+                &qr_norm,
+                &q_out,
+                &scratch.partial_scratch,
+                batch,
+                false,
+            ) {
                 linear_blocksum(dev, scratch, &layer.wq_b, &qr_norm, &q_out, batch);
             }
         }
@@ -1636,26 +1626,16 @@ pub(super) fn gpu_forward_deepseek41_core(
                     );
                 }
             }
-            if !npu_prefill.is_some_and(|n| {
-                crate::models::npu_bridge::try_linear_m_split_gpu_npu(
-                    dev,
-                    Some(n),
-                    &layer.wo_b,
-                    &oa_all,
-                    &block_out,
-                    &scratch.partial_scratch,
-                    batch,
-                    false,
-                ) || crate::models::npu_bridge::try_linear_npu(
-                    dev,
-                    n,
-                    &layer.wo_b,
-                    &oa_all,
-                    &block_out,
-                    batch,
-                    false,
-                )
-            }) {
+            if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                dev,
+                npu_prefill,
+                &layer.wo_b,
+                &oa_all,
+                &block_out,
+                &scratch.partial_scratch,
+                batch,
+                false,
+            ) {
                 linear_blocksum(dev, scratch, &layer.wo_b, &oa_all, &block_out, batch);
             }
             if tp_dist.is_none() {

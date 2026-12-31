@@ -125,7 +125,16 @@ impl TransformerModel {
                 );
             }
             attn_norm_ready = false;
-            if npu_prefill.is_some() {
+            let use_npu_qkv = crate::models::npu_bridge::will_dispatch_weight_npu(
+                npu_prefill,
+                &layer.q_proj,
+                batch,
+            ) || crate::models::npu_bridge::will_dispatch_pair_npu(
+                npu_prefill,
+                &layer.v_proj,
+                batch,
+            );
+            if use_npu_qkv {
                 layer.q_proj.linear_q4k_dp4a_prefill_maybe_npu(
                     &self.dev,
                     npu_prefill,
@@ -460,7 +469,16 @@ impl TransformerModel {
                             .as_deref()
                             .is_some_and(|k| crate::models::lora::has_lora_target(lora, k));
                     let run_std_dense_ffn = |sc: &mut ExecutionScratch| -> Result<()> {
-                        if npu_prefill.is_some()
+                        let use_npu_ffn = crate::models::npu_bridge::will_dispatch_pair_npu(
+                            npu_prefill,
+                            up,
+                            batch,
+                        ) || crate::models::npu_bridge::will_dispatch_weight_npu(
+                            npu_prefill,
+                            gate,
+                            batch,
+                        );
+                        if use_npu_ffn
                             && crate::models::npu_bridge::try_ffn_npu_fused(
                                 &self.dev,
                                 npu_prefill.unwrap(),
@@ -476,7 +494,7 @@ impl TransformerModel {
                         {
                             return Ok(());
                         }
-                        if npu_prefill.is_some() {
+                        if use_npu_ffn {
                             crate::models::npu_bridge::linear_pair_gpu_npu(
                                 &self.dev,
                                 npu_prefill,

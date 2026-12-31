@@ -1308,7 +1308,37 @@ impl GpuKrea2TurboDitModel {
         timestep: f32,
         step_idx: usize,
         total_steps: usize,
+        cache: Option<&mut TeaCacheGpuState>,
+    ) -> Result<Vec<f32>> {
+        self.forward_step_gpu_cached_with_npu(
+            img_patches,
+            grid_h,
+            grid_w,
+            txt_tokens,
+            txt_len,
+            timestep,
+            step_idx,
+            total_steps,
+            cache,
+            None,
+        )
+    }
+
+    /// Execute one denoising step on GPU with optional TeaCache residual reuse and
+    /// unified GPU||NPU linear/FFN offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_gpu_cached_with_npu(
+        &self,
+        img_patches: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        timestep: f32,
+        step_idx: usize,
+        total_steps: usize,
         mut cache: Option<&mut TeaCacheGpuState>,
+        npu: Option<&crate::npu::NpuSession>,
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
@@ -1397,22 +1427,44 @@ impl GpuKrea2TurboDitModel {
                 scale,
             );
             sigmoid_mul_chunked(dev, &t_attn, &tg, &t_gated, txt_len * td);
-            rblk.wo.forward(dev, &t_gated, &t_proj, &gemm, txt_len);
+            if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+                dev,
+                npu,
+                &rblk.wo,
+                &t_gated,
+                &t_proj,
+                &gemm.partial,
+                txt_len,
+            ) {
+                rblk.wo.forward(dev, &t_gated, &t_proj, &gemm, txt_len);
+            }
             add_inplace_gpu(dev, &txt, &t_proj, txt_len * td);
 
             norm::rms_norm(dev, &txt, &rblk.postnorm, &t_norm, txt_len, td, eps);
-            forward_swiglu_pair(
+            if !crate::models::npu_bridge::try_diffusion_gpu_ffn_npu(
                 dev,
-                &t_norm,
+                npu,
                 &rblk.mlp_gate,
                 &rblk.mlp_up,
-                &t_mg,
-                &t_mu,
-                &t_act,
-                &gemm,
+                &rblk.mlp_down,
+                &t_norm,
+                &t_proj,
                 txt_len,
-            );
-            rblk.mlp_down.forward(dev, &t_act, &t_proj, &gemm, txt_len);
+                false,
+            ) {
+                forward_swiglu_pair(
+                    dev,
+                    &t_norm,
+                    &rblk.mlp_gate,
+                    &rblk.mlp_up,
+                    &t_mg,
+                    &t_mu,
+                    &t_act,
+                    &gemm,
+                    txt_len,
+                );
+                rblk.mlp_down.forward(dev, &t_act, &t_proj, &gemm, txt_len);
+            }
             add_inplace_gpu(dev, &txt, &t_proj, txt_len * td);
         }
 
@@ -1585,19 +1637,31 @@ impl GpuKrea2TurboDitModel {
                     eps,
                     true,
                 );
-                forward_swiglu_pair(
+                if !crate::models::npu_bridge::try_diffusion_gpu_ffn_npu(
                     dev,
-                    &x_norm,
+                    npu,
                     &blk.mlp_gate,
                     &blk.mlp_up,
-                    &mlp_g,
-                    &mlp_u,
-                    &mlp_act,
-                    &gemm,
+                    &blk.mlp_down,
+                    &x_norm,
+                    &proj_out,
                     total_len,
-                );
-                blk.mlp_down
-                    .forward(dev, &mlp_act, &proj_out, &gemm, total_len);
+                    false,
+                ) {
+                    forward_swiglu_pair(
+                        dev,
+                        &x_norm,
+                        &blk.mlp_gate,
+                        &blk.mlp_up,
+                        &mlp_g,
+                        &mlp_u,
+                        &mlp_act,
+                        &gemm,
+                        total_len,
+                    );
+                    blk.mlp_down
+                        .forward(dev, &mlp_act, &proj_out, &gemm, total_len);
+                }
                 norm::residual_gated_add(dev, &x, &gate2, &proj_out, total_len, d, true);
             }
 

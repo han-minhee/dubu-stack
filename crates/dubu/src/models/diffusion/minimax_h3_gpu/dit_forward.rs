@@ -12,6 +12,29 @@ impl GpuMiniMaxH3DitModel {
         adaln_emb_gpu: Option<&GpuBuffer>,
         scratch: &MiniMaxH3GpuScratch,
     ) {
+        self.run_block_gpu_with_npu(
+            hidden,
+            seq_len,
+            blk,
+            coords_u32,
+            adaln_emb_gpu,
+            scratch,
+            None,
+        );
+    }
+
+    /// Execute one transformer block in-place with optional unified GPU||NPU linear offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_block_gpu_with_npu(
+        &self,
+        hidden: &GpuBuffer,
+        seq_len: usize,
+        blk: &GpuMiniMaxH3Block,
+        coords_u32: Option<&GpuBuffer>,
+        adaln_emb_gpu: Option<&GpuBuffer>,
+        scratch: &MiniMaxH3GpuScratch,
+        npu: Option<&crate::npu::NpuSession>,
+    ) {
         let dev = self.device.as_ref();
         let cfg = &self.config;
         let d = cfg.hidden_size;
@@ -45,8 +68,18 @@ impl GpuMiniMaxH3DitModel {
             norm::rms_norm(dev, hidden, &blk.norm1, &scratch.normed, seq_len, d, 1e-6);
         }
 
-        blk.qkv_proj
-            .forward(dev, &scratch.normed, &scratch.qkv, &scratch.gemm, seq_len);
+        if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
+            dev,
+            npu,
+            &blk.qkv_proj,
+            &scratch.normed,
+            &scratch.qkv,
+            &scratch.gemm.partial,
+            seq_len,
+        ) {
+            blk.qkv_proj
+                .forward(dev, &scratch.normed, &scratch.qkv, &scratch.gemm, seq_len);
+        }
         split_qkv_gpu(
             dev,
             &scratch.qkv,
@@ -133,13 +166,23 @@ impl GpuMiniMaxH3DitModel {
             );
         }
 
-        blk.out_proj.forward(
+        if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
             dev,
+            npu,
+            &blk.out_proj,
             &scratch.attn,
             &scratch.proj_out,
-            &scratch.gemm,
+            &scratch.gemm.partial,
             seq_len,
-        );
+        ) {
+            blk.out_proj.forward(
+                dev,
+                &scratch.attn,
+                &scratch.proj_out,
+                &scratch.gemm,
+                seq_len,
+            );
+        }
         if has_adaln {
             let gate1 = scratch.mod_params.slice_elems(2 * d, d);
             norm::residual_gated_add(dev, hidden, &gate1, &scratch.proj_out, seq_len, d, true);
@@ -166,21 +209,41 @@ impl GpuMiniMaxH3DitModel {
             norm::rms_norm(dev, hidden, &blk.norm2, &scratch.normed, seq_len, d, 1e-6);
         }
 
-        blk.mlp_fc1.forward(
+        if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
             dev,
+            npu,
+            &blk.mlp_fc1,
             &scratch.normed,
             &scratch.fc1_out,
-            &scratch.gemm,
+            &scratch.gemm.partial,
             seq_len,
-        );
+        ) {
+            blk.mlp_fc1.forward(
+                dev,
+                &scratch.normed,
+                &scratch.fc1_out,
+                &scratch.gemm,
+                seq_len,
+            );
+        }
         split_gate_up_swiglu_gpu(dev, &scratch.fc1_out, &scratch.swiglu_act, seq_len, mlp);
-        blk.mlp_fc2.forward(
+        if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
             dev,
+            npu,
+            &blk.mlp_fc2,
             &scratch.swiglu_act,
             &scratch.proj_out,
-            &scratch.gemm,
+            &scratch.gemm.partial,
             seq_len,
-        );
+        ) {
+            blk.mlp_fc2.forward(
+                dev,
+                &scratch.swiglu_act,
+                &scratch.proj_out,
+                &scratch.gemm,
+                seq_len,
+            );
+        }
         if has_adaln {
             let gate2 = scratch.mod_params.slice_elems(5 * d, d);
             norm::residual_gated_add(dev, hidden, &gate2, &scratch.proj_out, seq_len, d, true);
