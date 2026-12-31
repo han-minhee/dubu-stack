@@ -1,44 +1,55 @@
 ---
 import { withBase } from '../../lib/paths';
 
-const servingStats = [
-  { value: 67.4, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B B=64' },
-  { value: 62, decimals: 0, prefix: '+', suffix: '%', label: 'C=1 vs vLLM' },
-  { value: 3.0, decimals: 1, prefix: '', suffix: '×', label: 'Less VRAM vs SGLang' },
-  { value: 1.92, decimals: 2, prefix: '', suffix: '×', label: 'C=4 vs llama-server' },
+interface StatItem {
+  value: number;
+  decimals: number;
+  prefix: string;
+  suffix: string;
+  label: string;
+}
+
+interface BarItem {
+  name: string;
+  val: string;
+  pct: number;
+  accent?: boolean;
+}
+
+interface MeterRow {
+  label: string;
+  delta: string;
+  items: BarItem[];
+}
+
+interface CompactRow {
+  name: string;
+  col1: string;
+  col2: string;
+  col3: string;
+}
+
+interface RatioRow {
+  host: string;
+  peer: string;
+  result: string;
+}
+
+const tabs = [
+  { id: 'llm', label: 'LLM' },
+  { id: 'serving', label: 'Serving' },
+  { id: 'media', label: 'Media' },
+  { id: 'hardware', label: 'Hardware' },
 ];
 
-const fleetStats = [
+const llmStats: StatItem[] = [
   { value: 1.68, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
   { value: 1104, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill' },
-  { value: 14.42, decimals: 2, prefix: '', suffix: '×', label: 'MAGI-2 W8A8 DiT' },
-  { value: 50, decimals: 0, prefix: '−', suffix: '%', label: 'MiniMax-H3 VRAM' },
+  { value: 67.4, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B B=64' },
+  { value: 19.1, decimals: 1, prefix: '', suffix: ' t/s', label: 'DeepSeek V4.1 TP2' },
 ];
 
-const servingGroups = [
-  {
-    host: 'AMD Strix Halo',
-    model: 'Qwen4 35B A3B',
-    bars: [
-      { label: 'B=64 batch (tok/s)', delta: '67.4 peak', items: [{ name: 'B=64', val: '67.4', pct: 100, accent: true }, { name: 'B=1', val: '58.2', pct: 86.4 }] },
-      { label: 'Server C=64 (tok/s)', delta: '1.96×', items: [{ name: 'C=64', val: '51.9', pct: 100, accent: true }, { name: 'C=1', val: '26.5', pct: 51.1 }] },
-      { label: 'Resident RAM (GiB)', delta: '−47.9%', items: [{ name: 'dubu 20gb', val: '17.6', pct: 52.1, accent: true }, { name: 'Q4_K', val: '33.8', pct: 100 }] },
-      { label: 'Kernel launches', delta: '−74.4%', items: [{ name: 'graph', val: '14.1k', pct: 25.6, accent: true }, { name: 'no graph', val: '55.0k', pct: 100 }] },
-    ],
-  },
-  {
-    host: 'NVIDIA L4',
-    model: 'vs vLLM & SGLang',
-    bars: [
-      { label: 'C=1 tok/s', delta: '+62%', items: [{ name: 'dubu', val: '27.9', pct: 100, accent: true }, { name: 'vLLM', val: '17.2', pct: 61.6 }] },
-      { label: 'C=4 shared', delta: '+30–33%', items: [{ name: 'dubu', val: '85.6', pct: 100, accent: true }, { name: 'SGLang', val: '65.9', pct: 77.0 }] },
-      { label: 'VRAM (GiB)', delta: '3.0× less', items: [{ name: 'dubu', val: '7.4', pct: 33.5, accent: true }, { name: 'SGLang', val: '22.1', pct: 100 }] },
-      { label: 'Cold start (s)', delta: '7.5× faster', items: [{ name: 'dubu', val: '25', pct: 13.3, accent: true }, { name: 'SGLang', val: '188', pct: 100 }] },
-    ],
-  },
-];
-
-const sameGgufBars = [
+const llmBars: MeterRow[] = [
   {
     label: 'NemoChonk 95B decode (tok/s)',
     delta: '1.68×',
@@ -55,19 +66,73 @@ const sameGgufBars = [
       { name: 'Q6_K_XL', val: '7.6', pct: 67.3 },
     ],
   },
-];
-
-const platformStackRows = [
-  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,104 pp · 55.7 t/s' },
-  { host: '2× Strix Halo', peer: 'DeepSeek V4.1', result: '19.1 t/s · USB4-RDMA' },
-  { host: 'Apple M4', peer: 'Muse Glimmer', result: '5.95 t/s · 8.97 spec' },
-  { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '5.60 t/s · +86% pp' },
-  { host: 'Intel GPU', peer: 'Muse Glimmer', result: '3.83 t/s · 35.9 pp' },
-];
-
-const mediaStackBars = [
   {
-    label: 'Krea 2 DiT (TF/s)',
+    label: 'Muse Glimmer 30B prefill (tok/s)',
+    delta: '1.33×',
+    items: [
+      { name: 'dubu 20gb', val: '350', pct: 100, accent: true },
+      { name: 'Q6_K_XL', val: '264', pct: 75.4 },
+    ],
+  },
+  {
+    label: 'Qwen4 35B RAM (GiB)',
+    delta: '−47.9%',
+    items: [
+      { name: 'dubu 20gb', val: '17.6', pct: 52.1, accent: true },
+      { name: 'Q4_K', val: '33.8', pct: 100 },
+    ],
+  },
+];
+
+const llmRows: CompactRow[] = [
+  { name: 'Qwen4 35B A3B · 20gb', col1: '55.7 tok/s', col2: '1,104 pp512', col3: '17.6 GiB' },
+  { name: 'NemoChonk 95B · 42gb', col1: '40.1 tok/s', col2: '607 pp512', col3: '39.8 GiB' },
+  { name: 'Muse Glimmer 30B · 20gb', col1: '11.3 tok/s', col2: '350 pp512', col3: '17.1 GiB' },
+  { name: 'HY4.1 Flash · 84gb', col1: '14.4 tok/s', col2: '134 pp512', col3: '83.3 GiB' },
+  { name: 'DeepSeek V4.1 · 200gb', col1: '19.1 tok/s', col2: '2× RDMA', col3: '−19.7% size' },
+  { name: 'NemoChonk 422B · 200gb', col1: '11.7 tok/s', col2: '2× RDMA', col3: '85.7% MMLU' },
+];
+
+const servingStats: StatItem[] = [
+  { value: 62, decimals: 0, prefix: '+', suffix: '%', label: 'C=1 vs vLLM' },
+  { value: 1.92, decimals: 2, prefix: '', suffix: '×', label: 'C=4 vs llama-server' },
+  { value: 3.0, decimals: 1, prefix: '', suffix: '×', label: 'Less VRAM vs SGLang' },
+  { value: 19, decimals: 0, prefix: '', suffix: '×', label: 'Less RSS vs llama-server' },
+];
+
+const servingGroups: { host: string; model: string; bars: MeterRow[] }[] = [
+  {
+    host: 'NVIDIA L4',
+    model: 'vs vLLM & SGLang',
+    bars: [
+      { label: 'C=1 decode (tok/s)', delta: '+62%', items: [{ name: 'dubu', val: '27.9', pct: 100, accent: true }, { name: 'vLLM', val: '17.2', pct: 61.6 }] },
+      { label: 'C=4 shared (tok/s)', delta: '+30%', items: [{ name: 'dubu', val: '85.6', pct: 100, accent: true }, { name: 'SGLang', val: '65.9', pct: 77.0 }] },
+      { label: 'VRAM (GiB)', delta: '3.0× less', items: [{ name: 'dubu', val: '7.4', pct: 33.5, accent: true }, { name: 'SGLang', val: '22.1', pct: 100 }] },
+      { label: 'Cold start (s)', delta: '7.5× faster', items: [{ name: 'dubu', val: '25', pct: 13.3, accent: true }, { name: 'SGLang', val: '188', pct: 100 }] },
+    ],
+  },
+  {
+    host: 'AMD Strix Halo',
+    model: 'vs llama-server · B=64',
+    bars: [
+      { label: 'C=4 shared (tok/s)', delta: '1.92×', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama.cpp', val: '10.1', pct: 52.1 }] },
+      { label: 'C=4 TTFT (s)', delta: '3.07× faster', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama.cpp', val: '8.71', pct: 100 }] },
+      { label: 'Host RSS (GiB)', delta: '19× less', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama.cpp', val: '12.33', pct: 100 }] },
+      { label: 'Qwen4 C=64 server (tok/s)', delta: '1.96×', items: [{ name: 'C=64', val: '51.9', pct: 100, accent: true }, { name: 'C=1', val: '26.5', pct: 51.1 }] },
+    ],
+  },
+];
+
+const mediaStats: StatItem[] = [
+  { value: 1.81, decimals: 2, prefix: '', suffix: '×', label: 'Krea 2 vs PyTorch' },
+  { value: 1.53, decimals: 2, prefix: '', suffix: '×', label: 'FLUX.3 vs sd.cpp' },
+  { value: 1.97, decimals: 2, prefix: '', suffix: '×', label: 'Wan2.2 5B video' },
+  { value: 50, decimals: 0, prefix: '−', suffix: '%', label: 'MiniMax-H3 VRAM' },
+];
+
+const mediaBars: MeterRow[] = [
+  {
+    label: 'Krea 2 DiT attn (TF/s)',
     delta: '1.81×',
     items: [
       { name: 'dubu', val: '14.32', pct: 100, accent: true },
@@ -82,68 +147,163 @@ const mediaStackBars = [
       { name: 'sd.cpp', val: '57.5', pct: 100 },
     ],
   },
+  {
+    label: 'FLUX.3 DiT attn (TF/s)',
+    delta: '1.50×',
+    items: [
+      { name: 'dubu', val: '11.73', pct: 100, accent: true },
+      { name: 'PyTorch', val: '7.83', pct: 66.8 },
+    ],
+  },
+  {
+    label: 'MiniMax-H3 VRAM (GiB)',
+    delta: '−50%',
+    items: [
+      { name: 'W8A8', val: '18.0', pct: 50.1, accent: true },
+      { name: 'BF16', val: '35.9', pct: 100 },
+    ],
+  },
 ];
 
-const dubuRows = [
-  { name: 'Qwen4 35B A3B · 20gb', col1: '55.7 tok/s', col2: '1,104 pp512', col3: '−47.9% RAM' },
-  { name: 'NemoChonk 95B · 42gb', col1: '1.68× decode', col2: '607 pp512', col3: '−28.7% RAM' },
-  { name: 'DeepSeek V4.1 · 200gb', col1: '19.1 tok/s', col2: 'TP2 RDMA', col3: '−19.7% size' },
-  { name: 'HY4.1 Flash · 84gb', col1: '14.4 tok/s', col2: '134 pp512', col3: '83.3 GiB' },
-  { name: 'Muse Glimmer · 20gb', col1: '1.48× decode', col2: '350 pp512', col3: '−32.2% RAM' },
+const mediaRows: CompactRow[] = [
+  { name: 'MAGI-2 DiT', col1: '7.23× DiT', col2: '14.42× linear', col3: '−75% VRAM' },
+  { name: 'MAGI-2 TurboVAED', col1: '8.31× VAE', col2: 'streaming AV', col3: '−75% VRAM' },
+  { name: 'Wan2.2 TI2V 5B', col1: '1.97× video', col2: 'W8A8 + cache', col3: '−49% VRAM' },
+  { name: 'MiniMax-H3 Image', col1: '58.7 s', col2: '6-step 1024²', col3: '18.0 GiB' },
+  { name: 'Krea 2 Turbo', col1: '5.66 s/step', col2: '21.0 TF/s', col3: '11.3 GiB' },
+  { name: 'FLUX.3 Klein', col1: '2.33 s/step', col2: '18.5 TF/s', col3: '4.4 GiB' },
 ];
+
+const hardwareStats: StatItem[] = [
+  { value: 4, decimals: 0, prefix: '', suffix: '/4', label: 'On-die NPU vendors' },
+  { value: 19.66, decimals: 2, prefix: '', suffix: ' TF/s', label: 'AMD XDNA 2 NPU' },
+  { value: 1.61, decimals: 2, prefix: '', suffix: ' GB/s', label: 'USB4-RDMA link' },
+  { value: 149.8, decimals: 1, prefix: '', suffix: ' GB/s', label: 'Apple M4 NEON MoE' },
+];
+
+const gpuRows: RatioRow[] = [
+  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,104 pp · 55.7 t/s' },
+  { host: '2× Strix Halo', peer: 'DeepSeek V4.1', result: '19.1 t/s · USB4-RDMA' },
+  { host: '2× Strix Halo', peer: 'Ling-3.3-Flash', result: '10.6 t/s · +23.8% TP2' },
+  { host: 'Apple M4 (24G)', peer: 'Muse Glimmer', result: '5.95 t/s · 8.97 spec' },
+  { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '5.60 t/s · +86% pp' },
+  { host: 'Intel GPU', peer: 'Muse Glimmer', result: '3.83 t/s · 35.9 pp' },
+];
+
+const npuRows: RatioRow[] = [
+  { host: 'AMD Strix Halo', peer: 'XDNA 2 (XRT)', result: '19.66 TF/s · 7.52 conc.' },
+  { host: 'Apple M4', peer: 'ANE (CoreML)', result: '4.17 TF/s · 32/32 exact' },
+  { host: 'Snapdragon X2', peer: 'Hexagon V81', result: '3.08 TF/s · 2.64 conc.' },
+  { host: 'Intel Core Ultra', peer: 'NPU 5000', result: '1.41 TF/s · 24/24 exact' },
+  { host: 'Apple M4', peer: 'ARM64 NEON', result: '149.8 GB/s CPU MoE' },
+  { host: 'AMD Strix Halo', peer: 'AVX-512F', result: '96.0 GB/s CPU MoE' },
+];
+
+const statGroups: { id: string; items: StatItem[] }[] = [
+  { id: 'llm', items: llmStats },
+  { id: 'serving', items: servingStats },
+  { id: 'media', items: mediaStats },
+  { id: 'hardware', items: hardwareStats },
+];
+
+const fmtStat = (s: StatItem) =>
+  `${s.prefix}${s.value.toLocaleString('en-US', { minimumFractionDigits: s.decimals, maximumFractionDigits: s.decimals })}${s.suffix}`;
 ---
 
-<section class="dk-band dk-bench-track" id="benchmarks" aria-labelledby="bench-heading" data-bench-track>
-  <div class="dk-bench-sticky" data-bench-sticky>
+<section class="dk-band dk-section" id="benchmarks" aria-labelledby="bench-heading">
   <div class="dk-wrap" data-bench-tabs>
     <div class="dk-bench-top" data-reveal>
       <h2 id="bench-heading" class="dk-heading">Benchmarks</h2>
 
       <div class="dk-bench-controls">
         <div class="dk-tab-strip" role="tablist" aria-label="Benchmark suite" data-tab-rail>
-          <button type="button" role="tab" id="bench-tab-serving" class="dk-tab" data-bench-tab="serving" aria-selected="true" aria-controls="bench-panel-serving">
-            Serving
-          </button>
-          <button type="button" role="tab" id="bench-tab-fleet" class="dk-tab" data-bench-tab="fleet" aria-selected="false" aria-controls="bench-panel-fleet">
-            Hardware &amp; .dubu
-          </button>
+          {tabs.map((t, i) => (
+            <button
+              type="button"
+              role="tab"
+              id={`bench-tab-${t.id}`}
+              class="dk-tab"
+              data-bench-tab={t.id}
+              aria-selected={i === 0 ? 'true' : 'false'}
+              aria-controls={`bench-panel-${t.id}`}
+            >
+              {t.label}
+            </button>
+          ))}
           <span class="dk-tab-indicator" aria-hidden="true"></span>
         </div>
         <a class="dk-inline-link" href={withBase('/docs/why-dubu/')}>Details</a>
       </div>
     </div>
 
-    <div class="dk-bench-progress" aria-hidden="true">
-      <i class="dk-bench-progress-fill"></i>
-    </div>
-
-    <dl class="dk-stat-strip" data-stat-panel="serving" aria-live="polite" data-reveal>
-      {servingStats.map((s) => (
-        <div class="dk-stat-item">
-          <dt>{s.label}</dt>
-          <dd data-stat-num data-target={s.value} data-decimals={s.decimals} data-prefix={s.prefix} data-suffix={s.suffix}>
-            {`${s.prefix}${s.value.toLocaleString('en-US', { minimumFractionDigits: s.decimals, maximumFractionDigits: s.decimals })}${s.suffix}`}
-          </dd>
-        </div>
-      ))}
-    </dl>
-
-    <dl class="dk-stat-strip" data-stat-panel="fleet" aria-live="polite" hidden>
-      {fleetStats.map((s) => (
-        <div class="dk-stat-item">
-          <dt>{s.label}</dt>
-          <dd data-stat-num data-target={s.value} data-decimals={s.decimals} data-prefix={s.prefix} data-suffix={s.suffix}>
-            {`${s.prefix}${s.value.toLocaleString('en-US', { minimumFractionDigits: s.decimals, maximumFractionDigits: s.decimals })}${s.suffix}`}
-          </dd>
-        </div>
-      ))}
-    </dl>
+    {statGroups.map((g, gi) => (
+      <dl class="dk-stat-strip" data-stat-panel={g.id} aria-live="polite" hidden={gi !== 0}>
+        {g.items.map((s) => (
+          <div class="dk-stat-item">
+            <dt>{s.label}</dt>
+            <dd data-stat-num data-target={s.value} data-decimals={s.decimals} data-prefix={s.prefix} data-suffix={s.suffix}>
+              {fmtStat(s)}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    ))}
 
     <div class="dk-bench-stage" data-bars-root>
-      <div id="bench-panel-serving" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-serving" data-bench-panel="serving">
+      <div id="bench-panel-llm" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-llm" data-bench-panel="llm">
         <div class="dk-bench-grid">
-          {servingGroups.map((g, gi) => (
-            <article class="dk-card" data-reveal={gi === 0 ? 'slide-left' : 'slide-right'} style={`--reveal-i: ${gi}`}>
+          <article class="dk-card" data-reveal="slide-left" style="--reveal-i: 0">
+            <div class="dk-card-head">
+              <h3 class="dk-card-title">vs llama.cpp GGUF</h3>
+              <span class="dk-card-sub">AMD Strix Halo</span>
+            </div>
+            <div class="dk-meter-list">
+              {llmBars.map((row, ri) => (
+                <div class="dk-meter-row">
+                  <div class="dk-meter-meta">
+                    <span>{row.label}</span>
+                    <em>{row.delta}</em>
+                  </div>
+                  {row.items.map((it, ii) => (
+                    <div class="dk-bar-line">
+                      <span class="dk-bar-name">{it.name}</span>
+                      <span class="dk-bar-track">
+                        <i
+                          class={it.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
+                          style={`--bar-scale: ${(it.pct / 100).toFixed(4)}; --bar-i: ${ri * 2 + ii}`}
+                        ></i>
+                      </span>
+                      <code class={it.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{it.val}</code>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </article>
+
+          <article class="dk-card" data-reveal="slide-right" style="--reveal-i: 1">
+            <div class="dk-card-head">
+              <h3 class="dk-card-title">Flagship Models</h3>
+              <span class="dk-card-sub">1× &amp; 2× Strix Halo</span>
+            </div>
+            <ul class="dk-compact-list">
+              {llmRows.map((r) => (
+                <li>
+                  <span class="dk-compact-name">{r.name}</span>
+                  <code>{r.col1}</code>
+                  <code>{r.col2}</code>
+                  <span class="dk-compact-delta">{r.col3}</span>
+                </li>
+              ))}
+            </ul>
+          </article>
+        </div>
+      </div>
+
+      <div id="bench-panel-serving" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-serving" data-bench-panel="serving" hidden>
+        <div class="dk-bench-grid">
+          {servingGroups.map((g) => (
+            <article class="dk-card">
               <div class="dk-card-head">
                 <h3 class="dk-card-title">{g.host}</h3>
                 <span class="dk-card-sub">{g.model}</span>
@@ -175,14 +335,15 @@ const dubuRows = [
         </div>
       </div>
 
-      <div id="bench-panel-fleet" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-fleet" data-bench-panel="fleet" hidden>
+      <div id="bench-panel-media" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-media" data-bench-panel="media" hidden>
         <div class="dk-bench-grid">
           <article class="dk-card">
             <div class="dk-card-head">
-              <h3 class="dk-card-title">Platforms</h3>
+              <h3 class="dk-card-title">vs PyTorch &amp; sd.cpp</h3>
+              <span class="dk-card-sub">AMD Strix Halo</span>
             </div>
             <div class="dk-meter-list">
-              {sameGgufBars.map((row, ri) => (
+              {mediaBars.map((row, ri) => (
                 <div class="dk-meter-row">
                   <div class="dk-meter-meta">
                     <span>{row.label}</span>
@@ -203,50 +364,15 @@ const dubuRows = [
                 </div>
               ))}
             </div>
-            <div class="dk-ratio-list" role="list">
-              <div class="dk-ratio-head" aria-hidden="true">
-                <span>Platform</span>
-                <span>Model</span>
-                <span>Result</span>
-              </div>
-              {platformStackRows.map((row) => (
-                <div class="dk-ratio-row" role="listitem">
-                  <span class="dk-ratio-host">{row.host}</span>
-                  <span class="dk-ratio-peer">{row.peer}</span>
-                  <code>{row.result}</code>
-                </div>
-              ))}
-            </div>
           </article>
 
           <article class="dk-card">
             <div class="dk-card-head">
-              <h3 class="dk-card-title">.dubu &amp; Media</h3>
+              <h3 class="dk-card-title">Native GPU &amp; Video</h3>
+              <span class="dk-card-sub">Strix Halo · W8A8</span>
             </div>
-            <div class="dk-meter-list">
-              {mediaStackBars.map((row, ri) => (
-                <div class="dk-meter-row">
-                  <div class="dk-meter-meta">
-                    <span>{row.label}</span>
-                    <em>{row.delta}</em>
-                  </div>
-                  {row.items.map((it, ii) => (
-                    <div class="dk-bar-line">
-                      <span class="dk-bar-name">{it.name}</span>
-                      <span class="dk-bar-track">
-                        <i
-                          class={it.accent ? 'dk-bar-fill is-accent' : 'dk-bar-fill'}
-                          style={`--bar-scale: ${(it.pct / 100).toFixed(4)}; --bar-i: ${4 + ri * 2 + ii}`}
-                        ></i>
-                      </span>
-                      <code class={it.accent ? 'dk-bar-val is-accent' : 'dk-bar-val'}>{it.val}</code>
-                    </div>
-                  ))}
-                </div>
-              ))}
-            </div>
-            <ul class="dk-compact-list dk-compact-list--divided">
-              {dubuRows.map((r) => (
+            <ul class="dk-compact-list">
+              {mediaRows.map((r) => (
                 <li>
                   <span class="dk-compact-name">{r.name}</span>
                   <code>{r.col1}</code>
@@ -258,47 +384,74 @@ const dubuRows = [
           </article>
         </div>
       </div>
+
+      <div id="bench-panel-hardware" class="dk-tab-panel" role="tabpanel" aria-labelledby="bench-tab-hardware" data-bench-panel="hardware" hidden>
+        <div class="dk-bench-grid">
+          <article class="dk-card">
+            <div class="dk-card-head">
+              <h3 class="dk-card-title">GPUs &amp; Clusters</h3>
+              <span class="dk-card-sub">Cross-platform</span>
+            </div>
+            <div class="dk-ratio-list" role="list">
+              <div class="dk-ratio-head" aria-hidden="true">
+                <span>Platform</span>
+                <span>Model</span>
+                <span>Result</span>
+              </div>
+              {gpuRows.map((row) => (
+                <div class="dk-ratio-row" role="listitem">
+                  <span class="dk-ratio-host">{row.host}</span>
+                  <span class="dk-ratio-peer">{row.peer}</span>
+                  <code>{row.result}</code>
+                </div>
+              ))}
+            </div>
+          </article>
+
+          <article class="dk-card">
+            <div class="dk-card-head">
+              <h3 class="dk-card-title">NPUs &amp; CPU MoE</h3>
+              <span class="dk-card-sub">4/4 On-Die Vendors</span>
+            </div>
+            <div class="dk-ratio-list" role="list">
+              <div class="dk-ratio-head" aria-hidden="true">
+                <span>Hardware</span>
+                <span>Engine</span>
+                <span>Measured</span>
+              </div>
+              {npuRows.map((row) => (
+                <div class="dk-ratio-row" role="listitem">
+                  <span class="dk-ratio-host">{row.host}</span>
+                  <span class="dk-ratio-peer">{row.peer}</span>
+                  <code>{row.result}</code>
+                </div>
+              ))}
+            </div>
+          </article>
+        </div>
+      </div>
     </div>
-  </div>
   </div>
 
   <script is:inline>
     (function () {
-      var trackEl = document.querySelector('[data-bench-track]');
-      var stickyEl = document.querySelector('[data-bench-sticky]');
       var root = document.querySelector('[data-bench-tabs]');
       if (!root) return;
       var rail = root.querySelector('[data-tab-rail]');
       var indicator = rail ? rail.querySelector('.dk-tab-indicator') : null;
       var tabs = Array.from(root.querySelectorAll('[data-bench-tab]'));
+      var tabIds = tabs.map(function (t) { return t.getAttribute('data-bench-tab'); });
       var panels = Array.from(root.querySelectorAll('[data-bench-panel]'));
       var statPanels = Array.from(root.querySelectorAll('[data-stat-panel]'));
       var barsRoot = root.querySelector('[data-bars-root]');
       var reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      var activeId = 'serving';
+      var activeId = 'llm';
       var barsRevealed = false;
-      var suppressAutoUntil = 0;
 
       function moveIndicator(tab) {
         if (!indicator || !tab) return;
         indicator.style.setProperty('--ind-x', tab.offsetLeft + 'px');
         indicator.style.setProperty('--ind-w', String(tab.offsetWidth));
-      }
-
-      function isStickyActive() {
-        return !!(stickyEl && !reduceMotion && getComputedStyle(stickyEl).position === 'sticky');
-      }
-
-      function updateStickyOffset() {
-        if (!stickyEl) return;
-        if (!isStickyActive()) {
-          stickyEl.style.removeProperty('--bench-sticky-top');
-          return;
-        }
-        var navEl = document.querySelector('.dk-topbar');
-        var navH = navEl ? navEl.offsetHeight : 56;
-        var safeTop = Math.min(navH, window.innerHeight - stickyEl.offsetHeight - 8);
-        stickyEl.style.setProperty('--bench-sticky-top', Math.round(safeTop) + 'px');
       }
 
       function animateStats(panel) {
@@ -343,11 +496,11 @@ const dubuRows = [
         });
       }
 
-      function select(id, replay, dir) {
+      function select(id, replay) {
         if (id === activeId && !replay) return;
         var prevId = activeId;
         activeId = id;
-        var slideDir = dir || (id === 'fleet' && prevId === 'serving' ? 'next' : 'prev');
+        var slideDir = tabIds.indexOf(id) >= tabIds.indexOf(prevId) ? 'next' : 'prev';
         var activeTab = null;
         tabs.forEach(function (t) {
           var on = t.getAttribute('data-bench-tab') === id;
@@ -374,37 +527,18 @@ const dubuRows = [
           replayBars();
           animateStats(activeStats);
         }
-        updateStickyOffset();
-      }
-
-      function syncScrollToTab(id) {
-        if (!trackEl || !isStickyActive()) return;
-        var span = trackEl.offsetHeight - stickyEl.offsetHeight;
-        if (span <= 80) return;
-        var navEl = document.querySelector('.dk-topbar');
-        var navH = navEl ? navEl.offsetHeight : 56;
-        var trackTop = trackEl.getBoundingClientRect().top + window.scrollY;
-        var targetY = id === 'fleet'
-          ? trackTop - navH + span * 0.65
-          : trackTop - navH;
-        suppressAutoUntil = performance.now() + 650;
-        window.scrollTo({ top: Math.max(0, targetY), behavior: 'smooth' });
       }
 
       tabs.forEach(function (tab, idx) {
         tab.addEventListener('click', function () {
-          var id = tab.getAttribute('data-bench-tab');
-          select(id, true);
-          syncScrollToTab(id);
+          select(tab.getAttribute('data-bench-tab'), true);
         });
         tab.addEventListener('keydown', function (e) {
           if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
             e.preventDefault();
             var next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
-            var id = next.getAttribute('data-bench-tab');
             next.focus();
-            select(id, true);
-            syncScrollToTab(id);
+            select(next.getAttribute('data-bench-tab'), true);
           }
         });
       });
@@ -428,56 +562,18 @@ const dubuRows = [
         barsRoot.classList.add('is-bars-active');
       }
 
-      // Passive rAF scroll-driven chapter switcher: Serving -> Hardware & .dubu
-      if (trackEl && stickyEl && !reduceMotion) {
-        var scrollTicking = false;
-        function onBenchScroll() {
-          scrollTicking = false;
-          if (!isStickyActive()) {
-            trackEl.style.removeProperty('--bench-p');
-            return;
-          }
-          var rect = trackEl.getBoundingClientRect();
-          var navEl = document.querySelector('.dk-topbar');
-          var navH = navEl ? navEl.offsetHeight : 56;
-          var span = Math.max(1, trackEl.offsetHeight - stickyEl.offsetHeight);
-          var raw = (navH - rect.top) / span;
-          var bp = Math.max(0, Math.min(1, raw));
-          trackEl.style.setProperty('--bench-p', bp.toFixed(4));
-
-          if (performance.now() < suppressAutoUntil) return;
-          if (trackEl.offsetHeight - stickyEl.offsetHeight <= 80) return;
-
-          if (activeId === 'serving' && bp >= 0.48) {
-            select('fleet', true, 'next');
-          } else if (activeId === 'fleet' && bp <= 0.42) {
-            select('serving', true, 'prev');
-          }
-        }
-        window.addEventListener('scroll', function () {
-          if (!scrollTicking) {
-            scrollTicking = true;
-            requestAnimationFrame(onBenchScroll);
-          }
-        }, { passive: true });
-        onBenchScroll();
-      }
-
       var ro = typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(function () {
             moveIndicator(root.querySelector('[data-bench-tab="' + activeId + '"]'));
-            updateStickyOffset();
           })
         : null;
       if (ro && rail) ro.observe(rail);
       window.addEventListener('resize', function () {
         moveIndicator(root.querySelector('[data-bench-tab="' + activeId + '"]'));
-        updateStickyOffset();
       });
 
       requestAnimationFrame(function () {
         moveIndicator(root.querySelector('[data-bench-tab="' + activeId + '"]'));
-        updateStickyOffset();
       });
     })();
   </script>
