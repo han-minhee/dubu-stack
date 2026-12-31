@@ -22,9 +22,7 @@ use ops::mean_pool_rows_kernel;
 use ops::slice_last_row_kernel;
 use ops::tp_allreduce_residual_and_optional_norm;
 use ops::try_fused_dense_gate_up_swiglu;
-use ops::try_fused_dense_gate_up_swiglu_q8_1;
 use ops::try_fused_qk_proj;
-use ops::try_fused_qkv_proj_q8_1;
 
 /// Complete Transformer model running end-to-end on CubeCL UMA kernels.
 pub struct TransformerModel {
