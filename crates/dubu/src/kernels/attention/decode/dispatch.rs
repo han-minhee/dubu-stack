@@ -367,6 +367,7 @@ pub fn flash_attention_ex_with_split(
                 && dev.has_fixed_plane_dim(32)
                 && !dev.is_capturing()))
             && (2..=8).contains(&batch)
+            && n_heads > 0
             && n_kv_heads > 0
             && n_heads.is_multiple_of(n_kv_heads)
             && kv_span >= 256
@@ -605,6 +606,7 @@ pub fn flash_attention_decode_batched(
                 && dev.has_fixed_plane_dim(32)
                 && !dev.is_capturing()))
             && (2..=8).contains(&batch)
+            && n_heads > 0
             && n_kv_heads > 0
             && n_heads.is_multiple_of(n_kv_heads)
             && batch * n_heads < 256

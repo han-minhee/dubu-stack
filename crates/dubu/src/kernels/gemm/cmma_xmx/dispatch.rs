@@ -75,7 +75,10 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_gate_up_swiglu_xmx(
     }
     let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
     unsafe {
-        if dev.profile.plane_dim == 32 && can_use_xmx_256t_pad0(dev) {
+        if dev.profile.plane_dim == 32
+            && can_use_xmx_256t_pad0(dev)
+            && (!dev.profile.unified_memory || batch >= 64)
+        {
             gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk32_256t_kernel::launch_unchecked(
                 &dev.client,
                 count,
