@@ -441,11 +441,21 @@ pub(super) fn gpu_forward_inkling2_core(
     } else {
         let mut visit = 0usize;
         for (l, layer_w) in weights.layers.iter().enumerate().take(ink.core_start) {
+            let gl = layer_w.global_layer_idx;
+            let visit_idx = visit;
+            visit += 1;
+            if let Some(sc) = scoped.as_ref()
+                && !sc.should_run_layer(gl)
+            {
+                continue;
+            }
+            let layer_t0 = Instant::now();
+            let launches_before = dev.launch_count();
             cur = gpu_inkling2_visit(
                 dev,
                 cfg,
                 layer_w,
-                visit,
+                visit_idx,
                 l,
                 cur,
                 &mut blocks,
@@ -461,8 +471,31 @@ pub(super) fn gpu_forward_inkling2_core(
                 dist,
                 npu,
             )?;
-            visit += 1;
-            if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
+            let active_bytes = layer_w.gpu_bytes(cfg.n_experts_used);
+            if let Some(sc) = scoped.as_mut() {
+                sc.profile.active_bytes += active_bytes;
+                if sc.opts.sync_profile {
+                    let _ = dev.sync();
+                    sc.profile.layers.push(LayerOpBreakdown {
+                        layer_idx: gl,
+                        layer_kind: "inkling2".to_owned(),
+                        total_ms: layer_t0.elapsed().as_secs_f64() * 1e3,
+                        kernel_launches: dev.launch_count().saturating_sub(launches_before),
+                        active_bytes,
+                        ..LayerOpBreakdown::default()
+                    });
+                }
+                if capture_hidden {
+                    let full = dev.read_f32(&cur)?;
+                    let off = (batch - 1) * h;
+                    sc.layer_hidden.push((gl, full[off..off + h].to_vec()));
+                }
+            }
+            if batch > 1
+                && !scoped.as_ref().is_some_and(|s| s.opts.sync_profile)
+                && dev.profile.needs_periodic_batch_sync()
+                && visit.is_multiple_of(4)
+            {
                 let _ = dev.sync();
             }
         }
@@ -486,6 +519,15 @@ pub(super) fn gpu_forward_inkling2_core(
                 None
             };
             for ip in ink.core_start..ink.core_end {
+                let layer_w = &weights.layers[ip];
+                let gl = layer_w.global_layer_idx;
+                let visit_idx = visit;
+                visit += 1;
+                if let Some(sc) = scoped.as_ref()
+                    && !sc.should_run_layer(gl)
+                {
+                    continue;
+                }
                 let lc = &weights.loop_ctrls[ip - ink.core_start];
                 let msgs = previous.as_ref().map(|(flat, count)| {
                     hyperconn::depth_mix(
@@ -501,11 +543,13 @@ pub(super) fn gpu_forward_inkling2_core(
                     );
                     &lc_msgs_buf
                 });
+                let layer_t0 = Instant::now();
+                let launches_before = dev.launch_count();
                 cur = gpu_inkling2_visit(
                     dev,
                     cfg,
-                    &weights.layers[ip],
-                    visit,
+                    layer_w,
+                    visit_idx,
                     ip,
                     cur,
                     &mut blocks,
@@ -521,8 +565,33 @@ pub(super) fn gpu_forward_inkling2_core(
                     dist,
                     npu,
                 )?;
-                visit += 1;
-                if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
+                let active_bytes = layer_w.gpu_bytes(cfg.n_experts_used);
+                if let Some(sc) = scoped.as_mut() {
+                    if pass == 0 {
+                        sc.profile.active_bytes += active_bytes;
+                    }
+                    if sc.opts.sync_profile {
+                        let _ = dev.sync();
+                        sc.profile.layers.push(LayerOpBreakdown {
+                            layer_idx: gl,
+                            layer_kind: "inkling2".to_owned(),
+                            total_ms: layer_t0.elapsed().as_secs_f64() * 1e3,
+                            kernel_launches: dev.launch_count().saturating_sub(launches_before),
+                            active_bytes: if pass == 0 { active_bytes } else { 0 },
+                            ..LayerOpBreakdown::default()
+                        });
+                    }
+                    if capture_hidden {
+                        let full = dev.read_f32(&cur)?;
+                        let off = (batch - 1) * h;
+                        sc.layer_hidden.push((gl, full[off..off + h].to_vec()));
+                    }
+                }
+                if batch > 1
+                    && !scoped.as_ref().is_some_and(|s| s.opts.sync_profile)
+                    && dev.profile.needs_periodic_batch_sync()
+                    && visit.is_multiple_of(4)
+                {
                     let _ = dev.sync();
                 }
             }
@@ -534,11 +603,21 @@ pub(super) fn gpu_forward_inkling2_core(
             .take(cfg.n_layers)
             .skip(ink.core_end)
         {
+            let gl = layer_w.global_layer_idx;
+            let visit_idx = visit;
+            visit += 1;
+            if let Some(sc) = scoped.as_ref()
+                && !sc.should_run_layer(gl)
+            {
+                continue;
+            }
+            let layer_t0 = Instant::now();
+            let launches_before = dev.launch_count();
             cur = gpu_inkling2_visit(
                 dev,
                 cfg,
                 layer_w,
-                visit,
+                visit_idx,
                 l,
                 cur,
                 &mut blocks,
@@ -554,8 +633,31 @@ pub(super) fn gpu_forward_inkling2_core(
                 dist,
                 npu,
             )?;
-            visit += 1;
-            if batch > 1 && dev.profile.needs_periodic_batch_sync() && visit.is_multiple_of(4) {
+            let active_bytes = layer_w.gpu_bytes(cfg.n_experts_used);
+            if let Some(sc) = scoped.as_mut() {
+                sc.profile.active_bytes += active_bytes;
+                if sc.opts.sync_profile {
+                    let _ = dev.sync();
+                    sc.profile.layers.push(LayerOpBreakdown {
+                        layer_idx: gl,
+                        layer_kind: "inkling2".to_owned(),
+                        total_ms: layer_t0.elapsed().as_secs_f64() * 1e3,
+                        kernel_launches: dev.launch_count().saturating_sub(launches_before),
+                        active_bytes,
+                        ..LayerOpBreakdown::default()
+                    });
+                }
+                if capture_hidden {
+                    let full = dev.read_f32(&cur)?;
+                    let off = (batch - 1) * h;
+                    sc.layer_hidden.push((gl, full[off..off + h].to_vec()));
+                }
+            }
+            if batch > 1
+                && !scoped.as_ref().is_some_and(|s| s.opts.sync_profile)
+                && dev.profile.needs_periodic_batch_sync()
+                && visit.is_multiple_of(4)
+            {
                 let _ = dev.sync();
             }
         }

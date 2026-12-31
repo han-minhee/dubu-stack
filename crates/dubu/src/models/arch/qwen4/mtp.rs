@@ -47,10 +47,21 @@ pub fn gpu_forward_qwen4_mtp(
         .ok_or_else(|| ModelError::Unsupported("qwen4 model has no MTP head".into()))?;
     let h = cfg.hidden_size;
     let hc = cfg.frontier.qwen4.hc_mult.max(1);
-    let hc_dim = hc * h;
+    let hc_dim = hc
+        .checked_mul(h)
+        .ok_or_else(|| ModelError::Unsupported("qwen4 MTP hc_dim overflow".into()))?;
     let eps = cfg.rms_norm_eps;
+    if prev_hc_streams.len() != hc_dim {
+        return Err(ModelError::Unsupported(format!(
+            "qwen4 MTP prev_hc_streams length {} does not match hc_dim {hc_dim}",
+            prev_hc_streams.len()
+        )));
+    }
+    let next_len = pos
+        .checked_add(1)
+        .ok_or_else(|| ModelError::Unsupported("qwen4 MTP pos overflow".into()))?;
 
-    kv.ensure_capacity(dev, seq, pos + 1)?;
+    kv.ensure_capacity(dev, seq, next_len)?;
     scratch.upload_tokens(dev, &[next_token]);
     token_embd.embed_gather(dev, &scratch.token_ids_buf, &scratch.x, 1);
     norm::rms_norm(dev, &scratch.x, &mtp.enorm, &scratch.normed, 1, h, eps);
@@ -162,7 +173,16 @@ pub fn gpu_forward_qwen4_mtp(
         h,
     );
 
-    let out_streams = dev.read_f32(&scratch.residual)?[..hc_dim].to_vec();
+    let residual_host = dev.read_f32(&scratch.residual)?;
+    let out_streams = residual_host
+        .get(..hc_dim)
+        .ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "qwen4 MTP residual length {} is smaller than hc_dim {hc_dim}",
+                residual_host.len()
+            ))
+        })?
+        .to_vec();
     let head_norm = mtp.hc_head_norm.as_ref().unwrap_or(&weights.hc_head_norm);
     let head_down = mtp.hc_head_down.as_ref().unwrap_or(&weights.hc_head_down);
     let head_up = mtp.hc_head_up.as_ref().unwrap_or(&weights.hc_head_up);

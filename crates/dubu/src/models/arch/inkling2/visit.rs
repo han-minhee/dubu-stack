@@ -6,7 +6,7 @@ use crate::kernels::{
 use crate::kv::{PagedKvCache, SequenceKv};
 use crate::models::arch::ops::fwht_rows_partial_or_owned;
 use crate::models::arch::{PackedMoeProj, add_inplace, copy_slice, dist_tp_allreduce_gpu_inplace};
-use crate::models::config::{ModelConfig, ModelError, Result};
+use crate::models::config::{ModelConfig, Result};
 use crate::models::dist::DistContext;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 
@@ -462,395 +462,37 @@ pub(super) fn gpu_forward_inkling2_packed_moe(
     }
     let n_slots = batch * k;
     let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
-    let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {
-        Some((&scratch.mm_moe_tile_meta, &scratch.mm_moe_tile_count))
-    } else {
-        None
-    };
-    let _stage1_built_tiles = false;
-
-    match (gate, up) {
-        (
-            PackedMoeProj::UProg24 {
-                plane_hi: g_hi,
-                plane_lo: g_lo,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::UProg24 {
-                plane_hi: u_hi,
-                plane_lo: u_lo,
-                scales: u_sc,
-                ..
-            },
-        ) => {
-            moe::moe_stage1_uprog24_act(
-                dev,
-                g_hi,
-                g_lo,
-                g_sc,
-                u_hi,
-                u_lo,
-                u_sc,
-                &scratch.mm_normed_fwht,
-                s1_top_idx,
-                tiles_opt,
-                &scratch.q4_moe_act,
-                if down_needs_fwht {
-                    Some(&scratch.q4_moe_act_rot)
-                } else {
-                    None
-                },
-                batch,
-                h,
-                d_ff_local,
-                k,
-                ink.situ_beta,
-                ink.situ_linear_beta,
-                2,
-                false,
-            );
-        }
-        (
-            PackedMoeProj::Q8_0SoA {
-                qs: g_qs,
-                scales: g_sc,
-                qs_row_stride_u32: g_qrs,
-                scales_per_row_u32: g_spr,
-                ..
-            },
-            PackedMoeProj::Q8_0SoA {
-                qs: u_qs,
-                scales: u_sc,
-                qs_row_stride_u32: u_qrs,
-                scales_per_row_u32: u_spr,
-                ..
-            },
-        ) => {
-            if let PackedMoeProj::Q8_0SoA {
-                qs: d_qs,
-                scales: d_sc,
-                qs_row_stride_u32: d_qrs,
-                scales_per_row_u32: d_spr,
-                ..
-            } = down
-                && dev.supports_f16
-                && h.is_multiple_of(32)
-                && d_ff_local.is_multiple_of(32)
-                && *g_qrs == *u_qrs
-                && *g_spr == *u_spr
-                && g_qs.len.is_multiple_of(4)
-                && u_qs.len.is_multiple_of(4)
-                && d_qs.len.is_multiple_of(4)
-                && g_qrs.is_multiple_of(4)
-                && d_qrs.is_multiple_of(4)
-                && (batch * h).div_ceil(32) <= scratch.x_q8_scales.len
-                && scratch.x_q8_qs.len.is_multiple_of(4)
-            {
-                if !prequantized_q8 {
-                    gemv::quantize_f32_to_q8_1(
-                        dev,
-                        ffn_in,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                        h,
-                    );
-                }
-                if batch <= 16 {
-                    let act_sc_len = batch * k * (d_ff_local / 32);
-                    let act_qs_len = (act_sc_len * 8).next_multiple_of(4);
-                    if scratch.q4_moe_act_sc.len >= act_sc_len
-                        && scratch.q4_moe_act_qs.len >= act_qs_len
-                    {
-                        moe::moe_forward_q8_0_direct_act(
-                            dev,
-                            g_qs,
-                            g_sc,
-                            u_qs,
-                            u_sc,
-                            d_qs,
-                            d_sc,
-                            &scratch.x_q8_qs,
-                            &scratch.x_q8_scales,
-                            &scratch.q4_moe_top_idx,
-                            &scratch.q4_moe_top_w,
-                            &scratch.q4_moe_act_qs,
-                            &scratch.q4_moe_act_sc,
-                            None,
-                            out_buf,
-                            batch,
-                            h,
-                            d_ff_local,
-                            k,
-                            *g_qrs,
-                            *g_spr,
-                            *d_qrs,
-                            *d_spr,
-                            2,
-                            ink.situ_beta,
-                            ink.situ_linear_beta,
-                        );
-                        return Ok(());
-                    }
-                } else {
-                    scratch.ensure_q8_moe_grouped(dev, batch, cfg.n_experts, k, d_ff_local, h);
-                    moe::moe_forward_q8_0_grouped_act(
-                        dev,
-                        g_qs,
-                        g_sc,
-                        u_qs,
-                        u_sc,
-                        d_qs,
-                        d_sc,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        &scratch.q4_moe_top_idx,
-                        &scratch.q4_moe_top_w,
-                        &scratch.q4_moe_expert_offsets,
-                        &scratch.q4_moe_sorted_tok,
-                        &scratch.q4_moe_sorted_w,
-                        &scratch.q4_moe_slot_to_sorted,
-                        &scratch.q4_moe_grouped_x_qs,
-                        &scratch.q4_moe_grouped_x_sc,
-                        &scratch.q4_moe_act_qs,
-                        &scratch.q4_moe_act_sc,
-                        &scratch.q4_moe_grouped_out,
-                        None,
-                        out_buf,
-                        batch,
-                        cfg.n_experts,
-                        h,
-                        d_ff_local,
-                        k,
-                        *g_qrs,
-                        *g_spr,
-                        *d_qrs,
-                        *d_spr,
-                        2,
-                        ink.situ_beta,
-                        ink.situ_linear_beta,
-                    );
-                    return Ok(());
-                }
-            }
-            moe::moe_stage1_q8_0_soa_f32_situ(
-                dev,
-                g_qs,
-                g_sc,
-                u_qs,
-                u_sc,
-                ffn_in,
-                s1_top_idx,
-                &scratch.q4_moe_act,
-                batch,
-                h,
-                d_ff_local,
-                k,
-                *g_qrs,
-                *g_spr,
-                ink.situ_beta,
-                ink.situ_linear_beta,
-            );
-            if down_needs_fwht {
-                quant::fwht_rows_block32(
-                    dev,
-                    &scratch.q4_moe_act,
-                    &scratch.q4_moe_act_rot,
-                    batch * k * d_ff_local,
-                );
-            }
-        }
-        (
-            PackedMoeProj::U3Sliced {
-                plane_b2: g_b2,
-                plane_b1: g_b1,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::U3Sliced {
-                plane_b2: u_b2,
-                plane_b1: u_b1,
-                scales: u_sc,
-                ..
-            },
-        ) => {
-            moe::moe_stage1_u3_sliced_act(
-                dev,
-                g_b2,
-                g_b1,
-                g_sc,
-                u_b2,
-                u_b1,
-                u_sc,
-                &scratch.mm_normed_fwht,
-                s1_top_idx,
-                &scratch.q4_moe_act,
-                if down_needs_fwht {
-                    Some(&scratch.q4_moe_act_rot)
-                } else {
-                    None
-                },
-                batch,
-                h,
-                d_ff_local,
-                k,
-                ink.situ_beta,
-                ink.situ_linear_beta,
-                2,
-            );
-        }
-        (
-            PackedMoeProj::U2I8 {
-                plane_b2: g_b2,
-                scales: g_sc,
-                ..
-            },
-            PackedMoeProj::U2I8 {
-                plane_b2: u_b2,
-                scales: u_sc,
-                ..
-            },
-        ) => {
-            moe::moe_stage1_u2_i8_act(
-                dev,
-                g_b2,
-                g_sc,
-                u_b2,
-                u_sc,
-                &scratch.mm_normed_fwht,
-                s1_top_idx,
-                &scratch.q4_moe_act,
-                if down_needs_fwht {
-                    Some(&scratch.q4_moe_act_rot)
-                } else {
-                    None
-                },
-                batch,
-                h,
-                d_ff_local,
-                k,
-                ink.situ_beta,
-                ink.situ_linear_beta,
-                2,
-            );
-        }
-        _ => {
-            return Err(ModelError::Unsupported(
-                "unsupported Inkling2 PackedMoeProj gate/up combination".to_owned(),
-            ));
-        }
-    }
-
-    let slot_opt = if batch >= 2 {
-        Some(&scratch.mm_moe_slot_out)
-    } else {
-        None
-    };
-    let s2_act = if down_needs_fwht {
-        &scratch.q4_moe_act_rot
-    } else {
-        &scratch.q4_moe_act
-    };
-    match down {
-        PackedMoeProj::UProg24 {
-            plane_hi: d_hi,
-            plane_lo: d_lo,
-            scales: d_sc,
-            ..
-        } => {
-            moe::moe_stage2_uprog24_ex(
-                dev,
-                d_hi,
-                d_lo,
-                d_sc,
-                s2_act,
-                s2_top_idx,
-                &scratch.q4_moe_top_w,
-                None,
-                slot_opt,
-                tiles_opt,
-                out_buf,
-                batch,
-                h,
-                d_ff_local,
-                k,
-                false,
-            );
-        }
-        PackedMoeProj::Q8_0SoA {
-            qs: d_qs,
-            scales: d_sc,
-            qs_row_stride_u32,
-            scales_per_row_u32,
-            ..
-        } => {
-            moe::moe_stage2_q8_0_soa_f32(
-                dev,
-                d_qs,
-                d_sc,
-                s2_act,
-                s2_top_idx,
-                &scratch.q4_moe_top_w,
-                out_buf,
-                batch,
-                h,
-                d_ff_local,
-                k,
-                *qs_row_stride_u32,
-                *scales_per_row_u32,
-            );
-        }
-        PackedMoeProj::U3Sliced {
-            plane_b2: d_b2,
-            plane_b1: d_b1,
-            scales: d_sc,
-            ..
-        } => {
-            moe::moe_stage2_u3_sliced(
-                dev,
-                d_b2,
-                d_b1,
-                d_sc,
-                s2_act,
-                s2_top_idx,
-                &scratch.q4_moe_top_w,
-                None,
-                out_buf,
-                batch,
-                h,
-                d_ff_local,
-                k,
-            );
-        }
-        PackedMoeProj::U2I8 {
-            plane_b2: d_b2,
-            scales: d_sc,
-            ..
-        } => {
-            moe::moe_stage2_u2_i8(
-                dev,
-                d_b2,
-                d_sc,
-                s2_act,
-                s2_top_idx,
-                &scratch.q4_moe_top_w,
-                None,
-                out_buf,
-                batch,
-                h,
-                d_ff_local,
-                k,
-            );
-        }
-        PackedMoeProj::F32 { .. }
-        | PackedMoeProj::GgmlRaw { .. }
-        | PackedMoeProj::HostSpilled(_) => {
-            return Err(ModelError::Unsupported(
-                "unsupported Inkling2 PackedMoeProj down format".to_owned(),
-            ));
-        }
-    }
+    crate::models::arch::ffn::gpu_forward_packed_moe_stage1_stage2(
+        dev,
+        gate,
+        up,
+        down,
+        ffn_in,
+        out_buf,
+        batch,
+        h,
+        d_ff_local,
+        k,
+        s1_top_idx,
+        s2_top_idx,
+        crate::models::arch::ffn::PackedMoeStageOpts {
+            act_kind: 2,
+            p0: ink.situ_beta,
+            p1: ink.situ_linear_beta,
+            shared_out: None,
+            shared_gate: None,
+            down_needs_fwht,
+            n_slots,
+            max_tiles,
+            same_idx,
+            allow_wmma: false,
+            q8_direct_act: true,
+            prequantized_q8,
+            n_experts: cfg.n_experts,
+        },
+        None,
+        scratch,
+    )?;
     Ok(())
 }
 

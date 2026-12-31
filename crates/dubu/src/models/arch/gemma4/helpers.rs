@@ -564,20 +564,26 @@ pub(super) fn try_linear_pre_fwht_preq_i8(
             rows,
             cols,
             ..
-        } => crate::kernels::hiprtc::try_gemm_rq_preq_i8(
-            dev,
-            plane_b4,
-            plane_b1,
-            scales,
-            scales,
-            x_q8_qs,
-            x_q8_scales,
-            out,
-            batch,
-            *rows,
-            *cols,
-            3,
-        ),
+        } => {
+            if batch < 192 || std::env::var_os("DUBU_DEV_NO_I8_DQ5_128").is_some() {
+                false
+            } else {
+                crate::kernels::hiprtc::try_gemm_rq_preq_i8(
+                    dev,
+                    plane_b4,
+                    plane_b1,
+                    scales,
+                    scales,
+                    x_q8_qs,
+                    x_q8_scales,
+                    out,
+                    batch,
+                    *rows,
+                    *cols,
+                    3,
+                )
+            }
+        }
         WeightMatrix::UProg46 {
             plane_b4,
             plane_b2,
