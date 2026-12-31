@@ -285,8 +285,16 @@ const dubuRows = [
         indicator.style.setProperty('--ind-w', String(tab.offsetWidth));
       }
 
+      function isStickyActive() {
+        return !!(stickyEl && !reduceMotion && getComputedStyle(stickyEl).position === 'sticky');
+      }
+
       function updateStickyOffset() {
-        if (!stickyEl || reduceMotion) return;
+        if (!stickyEl) return;
+        if (!isStickyActive()) {
+          stickyEl.style.removeProperty('--bench-sticky-top');
+          return;
+        }
         var navEl = document.querySelector('.dk-topbar');
         var navH = navEl ? navEl.offsetHeight : 56;
         var safeTop = Math.min(navH, window.innerHeight - stickyEl.offsetHeight - 8);
@@ -370,7 +378,7 @@ const dubuRows = [
       }
 
       function syncScrollToTab(id) {
-        if (!trackEl || !stickyEl || reduceMotion) return;
+        if (!trackEl || !isStickyActive()) return;
         var span = trackEl.offsetHeight - stickyEl.offsetHeight;
         if (span <= 80) return;
         var navEl = document.querySelector('.dk-topbar');
@@ -425,6 +433,10 @@ const dubuRows = [
         var scrollTicking = false;
         function onBenchScroll() {
           scrollTicking = false;
+          if (!isStickyActive()) {
+            trackEl.style.removeProperty('--bench-p');
+            return;
+          }
           var rect = trackEl.getBoundingClientRect();
           var navEl = document.querySelector('.dk-topbar');
           var navH = navEl ? navEl.offsetHeight : 56;
