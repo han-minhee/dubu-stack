@@ -1,8 +1,10 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use crate::core::{DType, SHARD_SSD_ALIGN, StorageTier, exact_matrix_bytes};
 
 #[test]
 fn moe_u3_sliced_shard_forward_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::core::ShardFile;
     use crate::gguf::{GgmlType, GgufWriter};
     use crate::kernels::{BackendPreference, Device};
@@ -226,6 +228,7 @@ fn moe_u3_sliced_shard_forward_parity() {
 
 #[test]
 fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ldlq_guard = BlockLdlqGuard::enter(true);
     let _e2e_guard = E2eQpGuard::enter(true);
     // Synthetic MiniMax-M3.1-Flash expert mixed-precision (4.25 / 3.25 / 2.25 bpw) + E2E-QP

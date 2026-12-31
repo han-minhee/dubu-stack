@@ -47,6 +47,8 @@ pub enum LayerSelection {
     Explicit(Vec<usize>),
 }
 
+const MAX_LAYER_SPAN: usize = 1_000_000;
+
 impl LayerSelection {
     /// Parse `"all"`, `"5"`, `"0,1,15"`, `"0..4"`, `"0..=3"`, or mixed comma-separated spans.
     pub fn parse(spec: &str) -> Result<Self> {
@@ -72,6 +74,10 @@ impl LayerSelection {
                 if start > end {
                     bail!("descending layer range '{p}' is invalid");
                 }
+                let span = end.checked_sub(start).and_then(|d| d.checked_add(1));
+                if !matches!(span, Some(s) if s <= MAX_LAYER_SPAN - selected.len()) {
+                    bail!("layer selection '{p}' spans too many layers");
+                }
                 for idx in start..=end {
                     selected.push(idx);
                 }
@@ -87,10 +93,17 @@ impl LayerSelection {
                 if start >= end {
                     bail!("empty or descending layer range '{p}'");
                 }
+                let span = end.checked_sub(start);
+                if !matches!(span, Some(s) if s <= MAX_LAYER_SPAN - selected.len()) {
+                    bail!("layer selection '{p}' spans too many layers");
+                }
                 for idx in start..end {
                     selected.push(idx);
                 }
             } else {
+                if selected.len() >= MAX_LAYER_SPAN {
+                    bail!("layer selection '{p}' selects too many layers");
+                }
                 let idx: usize = p
                     .parse()
                     .with_context(|| format!("invalid layer index '{p}'"))?;
@@ -274,12 +287,15 @@ pub fn run_layer_bench_suite(
             );
         }
         for &kv_pos in &cfg.kv_positions {
-            if kv_pos + b > max_ctx {
+            let Some(limit_pos) = kv_pos.checked_add(b) else {
+                bail!("requested kv_pos ({kv_pos}) + batch_size ({b}) overflows usize");
+            };
+            if limit_pos > max_ctx {
                 bail!(
                     "requested kv_pos ({}) + batch_size ({}) = {} exceeds engine max_context_len ({})",
                     kv_pos,
                     b,
-                    kv_pos + b,
+                    limit_pos,
                     max_ctx
                 );
             }
@@ -815,17 +831,18 @@ pub fn compare_layer_suites(
         })
         .collect();
 
-    let projected_speedup = baseline
-        .projected_full_model
-        .first()
-        .zip(candidate.projected_full_model.first())
-        .and_then(|(b, c)| {
-            if c.estimated_step_ms > 0.0 && b.estimated_step_ms > 0.0 {
-                Some(finite_or_zero(b.estimated_step_ms / c.estimated_step_ms))
-            } else {
-                None
-            }
-        });
+    let projected_speedup = baseline.projected_full_model.iter().find_map(|b| {
+        candidate
+            .projected_full_model
+            .iter()
+            .find(|c| {
+                c.batch_size == b.batch_size
+                    && c.kv_pos == b.kv_pos
+                    && c.original_n_layers == b.original_n_layers
+            })
+            .filter(|c| c.estimated_step_ms > 0.0 && b.estimated_step_ms > 0.0)
+            .map(|c| finite_or_zero(b.estimated_step_ms / c.estimated_step_ms))
+    });
 
     LayerComparison {
         cells,

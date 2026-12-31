@@ -47,18 +47,42 @@ pub(super) fn e8m0_scale(sb: u8) -> f32 {
 
 pub(super) fn decode_float_bytes(dtype: &str, bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     Ok(match dtype {
-        "F32" => bytes
-            .par_chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        "BF16" => bytes
-            .par_chunks_exact(2)
-            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect(),
-        "F16" => bytes
-            .par_chunks_exact(2)
-            .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
-            .collect(),
+        "F32" => {
+            if !bytes.len().is_multiple_of(4) {
+                bail!(
+                    "unaligned F32 byte length {} for {name} (must be a multiple of 4)",
+                    bytes.len()
+                );
+            }
+            bytes
+                .par_chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+        "BF16" => {
+            if !bytes.len().is_multiple_of(2) {
+                bail!(
+                    "unaligned BF16 byte length {} for {name} (must be a multiple of 2)",
+                    bytes.len()
+                );
+            }
+            bytes
+                .par_chunks_exact(2)
+                .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
+        }
+        "F16" => {
+            if !bytes.len().is_multiple_of(2) {
+                bail!(
+                    "unaligned F16 byte length {} for {name} (must be a multiple of 2)",
+                    bytes.len()
+                );
+            }
+            bytes
+                .par_chunks_exact(2)
+                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()
+        }
         other => bail!("unsupported float dtype {other} for {name}"),
     })
 }
@@ -71,8 +95,12 @@ pub(super) fn unpack_int4_i32_matrix(
     scale_bytes: &[u8],
     scale_cols: usize,
 ) -> Result<Vec<f32>> {
-    let cols = packed_cols * 8;
-    let expected_packed = rows * packed_cols * 4;
+    let Some(cols) = packed_cols.checked_mul(8) else {
+        bail!("INT4 column count overflow: packed_cols={packed_cols}");
+    };
+    let Some(expected_packed) = rows.checked_mul(packed_cols).and_then(|v| v.checked_mul(4)) else {
+        bail!("INT4 packed byte length overflow for {rows}x{packed_cols}");
+    };
     if packed_bytes.len() != expected_packed {
         bail!(
             "INT4 packed byte length mismatch: got {}, expected {expected_packed}",
@@ -84,15 +112,22 @@ pub(super) fn unpack_int4_i32_matrix(
     }
     let group_size = cols / scale_cols;
     let scales = decode_float_bytes(scale_dtype, scale_bytes, "int4_scale")?;
-    if scales.len() != rows * scale_cols {
+    let Some(expected_scales) = rows.checked_mul(scale_cols) else {
+        bail!("INT4 scale length overflow for {rows}x{scale_cols}");
+    };
+    if scales.len() != expected_scales {
         bail!(
-            "INT4 scale length mismatch: got {}, expected {}",
-            scales.len(),
-            rows * scale_cols
+            "INT4 scale length mismatch: got {}, expected {expected_scales}",
+            scales.len()
         );
     }
-    let mut out = vec![0.0f32; rows * cols];
-    let row_packed_bytes = packed_cols * 4;
+    let Some(out_len) = rows.checked_mul(cols) else {
+        bail!("INT4 output length overflow for {rows}x{cols}");
+    };
+    let Some(row_packed_bytes) = packed_cols.checked_mul(4) else {
+        bail!("INT4 row byte stride overflow: packed_cols={packed_cols}");
+    };
+    let mut out = vec![0.0f32; out_len];
     out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
         let p_row = &packed_bytes[r * row_packed_bytes..(r + 1) * row_packed_bytes];
         let s_row = &scales[r * scale_cols..(r + 1) * scale_cols];
@@ -138,6 +173,18 @@ pub(super) fn dequant_linear_bytes(
                 s_meta.shape.first().copied().unwrap_or(1).max(1),
             )
         };
+        let Some(weight_elems) = rows.checked_mul(cols) else {
+            bail!("FP8 tensor {w_name} element count overflow for {rows}x{cols}");
+        };
+        if w_bytes.len() != weight_elems {
+            bail!(
+                "FP8 weight length mismatch for {w_name}: got {}, expected {weight_elems}",
+                w_bytes.len()
+            );
+        }
+        let Some(scale_elems) = s_rows.checked_mul(s_cols) else {
+            bail!("FP8 scale count overflow for {w_name}: {s_rows}x{s_cols}");
+        };
         let r_grp = if !rows.is_multiple_of(s_rows) && s_rows == rows.div_ceil(128) {
             128
         } else {
@@ -148,14 +195,13 @@ pub(super) fn dequant_linear_bytes(
         } else {
             cols.div_ceil(s_cols).max(1)
         };
-        let mut out = vec![0.0f32; rows * cols];
+        let mut out = vec![0.0f32; weight_elems];
         if matches!(s_meta.dtype.as_str(), "F32" | "BF16" | "F16") {
             let scales = decode_float_bytes(&s_meta.dtype, s_bytes, &format!("{w_name}.scale"))?;
-            if scales.len() < s_rows * s_cols {
+            if scales.len() != scale_elems {
                 bail!(
-                    "FP8 scale length mismatch for {w_name}: got {}, expected {}",
-                    scales.len(),
-                    s_rows * s_cols
+                    "FP8 scale length mismatch for {w_name}: got {}, expected {scale_elems}",
+                    scales.len()
                 );
             }
             out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
@@ -166,6 +212,12 @@ pub(super) fn dequant_linear_bytes(
                 }
             });
         } else {
+            if s_bytes.len() != scale_elems {
+                bail!(
+                    "FP8 E8M0 scale length mismatch for {w_name}: got {}, expected {scale_elems}",
+                    s_bytes.len()
+                );
+            }
             out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
                 let wr = &w_bytes[r * cols..(r + 1) * cols];
                 let sr = &s_bytes[(r / r_grp) * s_cols..][..s_cols];
@@ -186,15 +238,38 @@ pub(super) fn dequant_linear_bytes(
         ];
         let rows = w_meta.shape[0];
         let half_cols = w_meta.shape[1];
-        let cols = half_cols * 2;
+        let Some(cols) = half_cols.checked_mul(2) else {
+            bail!("MXFP4 tensor {w_name} column count overflow: half_cols={half_cols}");
+        };
+        let Some(weight_elems) = rows.checked_mul(cols) else {
+            bail!("MXFP4 tensor {w_name} element count overflow for {rows}x{cols}");
+        };
+        let Some(packed_elems) = rows.checked_mul(half_cols) else {
+            bail!("MXFP4 tensor {w_name} packed byte count overflow for {rows}x{half_cols}");
+        };
+        if w_bytes.len() != packed_elems {
+            bail!(
+                "MXFP4 packed weight length mismatch for {w_name}: got {}, expected {packed_elems}",
+                w_bytes.len()
+            );
+        }
         let (s_rows, s_cols) = if s_meta.shape.len() == 2 {
             (s_meta.shape[0].max(1), s_meta.shape[1].max(1))
         } else {
             (rows.max(1), (cols / 32).max(1))
         };
+        let Some(scale_elems) = s_rows.checked_mul(s_cols) else {
+            bail!("MXFP4 scale count overflow for {w_name}: {s_rows}x{s_cols}");
+        };
+        if s_bytes.len() != scale_elems {
+            bail!(
+                "MXFP4 scale length mismatch for {w_name}: got {}, expected {scale_elems}",
+                s_bytes.len()
+            );
+        }
         let r_grp = rows.div_ceil(s_rows).max(1);
         let c_grp = cols.div_ceil(s_cols).max(1);
-        let mut out = vec![0.0f32; rows * cols];
+        let mut out = vec![0.0f32; weight_elems];
         out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
             let pr = &w_bytes[r * half_cols..(r + 1) * half_cols];
             let sr = &s_bytes[(r / r_grp) * s_cols..][..s_cols];
@@ -422,6 +497,13 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ2_64 => {
+            let use_b32 =
+                use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) && b32.is_some();
+            if hessian.is_some() && !use_b32 {
+                bail!(
+                    "DQ2_64 full-Hessian quantization is not supported; use DQ2 or block32 Hessian"
+                );
+            }
             let rep = if use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) {
                 if let Some(hb) = b32 {
                     quantize_u2_i8_64_gsq_block32_hessian(
@@ -1033,6 +1115,15 @@ pub(super) fn write_sharded_2d(
     hessians: Option<&HessianArchive>,
 ) -> Result<()> {
     let tp = writers.len();
+    match shard_axis {
+        Some(0) if tp > 1 && !rows.is_multiple_of(tp) => {
+            bail!("tensor {name} rows {rows} not divisible by TP={tp}");
+        }
+        Some(1) if tp > 1 && !cols.is_multiple_of(tp) => {
+            bail!("tensor {name} cols {cols} not divisible by TP={tp}");
+        }
+        _ => {}
+    }
     let h_full = if tp == 1 || shard_axis != Some(1) {
         hessians
             .and_then(|ha| ha.get_rotated(name, cols).transpose())

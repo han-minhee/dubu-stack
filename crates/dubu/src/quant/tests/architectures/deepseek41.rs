@@ -1,4 +1,5 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use serde_json::Value;
 use std::fs::File;
 use std::io::Write;
@@ -6,6 +7,7 @@ use std::path::Path;
 
 #[test]
 fn deepseek41_hf_quantize_tp2_shard_and_forward_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::core::{ShardFile, SsdOffloadConfig, SsdOffloadMode};
     use crate::dist::{CommBackend, ParallelMode, WireDType, inproc::create_inproc_world};
     use crate::kernels::{BackendPreference, Device};

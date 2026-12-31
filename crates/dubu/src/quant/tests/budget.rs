@@ -1,10 +1,8 @@
 use super::super::*;
+use super::GUARD_TEST_LOCK;
 use crate::core::DType;
 use crate::models::FrontierConfig;
 use crate::quant::budget::est_matrix_bytes;
-
-/// Serializes tests that mutate process-global quantization guard flags.
-static GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn budget_recipe_parses_and_plans_dense_model() {

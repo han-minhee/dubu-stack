@@ -444,11 +444,25 @@ pub fn dequantize_fp8_e4m3_scaled(q: &[u8], scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Compute `(psnr_db, sqnr_db, max_abs_err)` between reference and reconstructed FP32 tensors.
-pub fn distortion_metrics(reference: &[f32], reconstructed: &[f32]) -> (f64, f64, f32) {
-    assert_eq!(reference.len(), reconstructed.len());
+/// Aggregate distortion sums over a reference/reconstructed FP32 pair.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DistortionStats {
+    pub sum_err2: f64,
+    pub sum_sig2: f64,
+    pub max_ref: f64,
+    pub max_abs_err: f32,
+}
+
+/// Compute distortion sums with one parallel fold over reference/reconstructed FP32 tensors.
+pub fn distortion_stats(reference: &[f32], reconstructed: &[f32]) -> Result<DistortionStats> {
+    ensure!(
+        reference.len() == reconstructed.len(),
+        "distortion inputs differ in length: {} vs {}",
+        reference.len(),
+        reconstructed.len()
+    );
     if reference.is_empty() {
-        return (f64::INFINITY, f64::INFINITY, 0.0);
+        return Ok(DistortionStats::default());
     }
     let (sum_err2, sum_sig2, max_ref, max_err) = reference
         .par_iter()
@@ -470,20 +484,38 @@ pub fn distortion_metrics(reference: &[f32], reconstructed: &[f32]) -> (f64, f64
             || (0.0, 0.0, 0.0, 0.0),
             |a, b| (a.0 + b.0, a.1 + b.1, a.2.max(b.2), a.3.max(b.3)),
         );
+    Ok(DistortionStats {
+        sum_err2,
+        sum_sig2,
+        max_ref,
+        max_abs_err: max_err,
+    })
+}
 
-    let mse = sum_err2 / (reference.len() as f64);
+/// Derive `(psnr_db, sqnr_db, max_abs_err)` from aggregate distortion sums.
+pub fn distortion_metrics_from_stats(stats: &DistortionStats, len: usize) -> (f64, f64, f32) {
+    if len == 0 {
+        return (f64::INFINITY, f64::INFINITY, 0.0);
+    }
+    let mse = stats.sum_err2 / (len as f64);
     let psnr = if mse <= 1e-30 {
         120.0
     } else {
-        let peak = max_ref.max(1e-12);
+        let peak = stats.max_ref.max(1e-12);
         20.0 * peak.log10() - 10.0 * mse.log10()
     };
-    let sqnr = if sum_err2 <= 1e-30 {
+    let sqnr = if stats.sum_err2 <= 1e-30 {
         120.0
     } else {
-        10.0 * (sum_sig2.max(1e-30) / sum_err2).log10()
+        10.0 * (stats.sum_sig2.max(1e-30) / stats.sum_err2).log10()
     };
-    (psnr, sqnr, max_err)
+    (psnr, sqnr, stats.max_abs_err)
+}
+
+/// Compute `(psnr_db, sqnr_db, max_abs_err)` between reference and reconstructed FP32 tensors.
+pub fn distortion_metrics(reference: &[f32], reconstructed: &[f32]) -> Result<(f64, f64, f32)> {
+    let stats = distortion_stats(reference, reconstructed)?;
+    Ok(distortion_metrics_from_stats(&stats, reference.len()))
 }
 
 #[derive(Debug, Clone)]
@@ -910,26 +942,13 @@ pub fn quantize_media_safetensors(
                 }
             };
 
-            let (psnr_db, sqnr_db, max_abs_err) = distortion_metrics(&f32_vals, &reconstructed);
-            let (e2, s2, pk) = f32_vals
-                .par_iter()
-                .zip(reconstructed.par_iter())
-                .fold(
-                    || (0.0f64, 0.0f64, 0.0f64),
-                    |(a_e2, a_s2, a_pk), (&r, &q)| {
-                        let d = (r - q) as f64;
-                        let rf = r as f64;
-                        (a_e2 + d * d, a_s2 + rf * rf, a_pk.max(rf.abs()))
-                    },
-                )
-                .reduce(
-                    || (0.0, 0.0, 0.0),
-                    |a, b| (a.0 + b.0, a.1 + b.1, a.2.max(b.2)),
-                );
+            let stats = distortion_stats(&f32_vals, &reconstructed)?;
+            let (psnr_db, sqnr_db, max_abs_err) =
+                distortion_metrics_from_stats(&stats, f32_vals.len());
             total_elems += f32_vals.len() as u64;
-            total_err2 += e2;
-            total_sig2 += s2;
-            global_peak = global_peak.max(pk);
+            total_err2 += stats.sum_err2;
+            total_sig2 += stats.sum_sig2;
+            global_peak = global_peak.max(stats.max_ref);
             worst_psnr = worst_psnr.min(psnr_db);
             global_max_err = global_max_err.max(max_abs_err);
 
@@ -1103,7 +1122,7 @@ mod tests {
         }
         let (q, scales) = quantize_w8a8_int8_convrot(&weights, rows, cols, 256).unwrap();
         let recon = dequantize_w8a8_int8_convrot(&q, &scales, rows, cols, 256).unwrap();
-        let (psnr, sqnr, max_err) = distortion_metrics(&weights, &recon);
+        let (psnr, sqnr, max_err) = distortion_metrics(&weights, &recon).unwrap();
         assert!(
             psnr > 42.0,
             "expected PSNR > 42 dB with convrot, got {psnr:.2}"
@@ -1129,7 +1148,7 @@ mod tests {
         let weights = lcg_gaussianish(256 * 256, 77);
         let (q, scale) = quantize_fp8_e4m3_scaled(&weights);
         let recon = dequantize_fp8_e4m3_scaled(&q, scale);
-        let (psnr, sqnr, _) = distortion_metrics(&weights, &recon);
+        let (psnr, sqnr, _) = distortion_metrics(&weights, &recon).unwrap();
         assert!(psnr > 32.0, "FP8 PSNR too low: {psnr:.2}");
         assert!(sqnr > 24.0, "FP8 SQNR too low: {sqnr:.2}");
     }

@@ -167,7 +167,10 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
 
         // Engram conditional-memory projections (table itself streams into engram.dubu below).
         let eg_val_w = format!("{lp}.engram_layer.value_proj.weight");
-        if hy.engram_layers.contains(&l) && st.weight_map.contains_key(&eg_val_w) {
+        if hy.engram_layers.contains(&l) {
+            if !st.weight_map.contains_key(&eg_val_w) {
+                bail!("layer {l} missing Engram value_proj weight {eg_val_w}");
+            }
             let lt_key = format!("{lp}.engram_layer.lookup_table");
             if st.weight_map.contains_key(&lt_key) {
                 let (_, lt_vals) = st.load_i32_direct(&lt_key)?;
@@ -196,6 +199,12 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 }
                 kv_w_cat.extend_from_slice(&kw);
                 let (_, kb) = st.load_f32_direct(&format!("{kbase}.bias"))?;
+                if kb.len() != h {
+                    bail!(
+                        "layer {l} engram key_projs.{s} bias len {} != hidden_size {h}",
+                        kb.len()
+                    );
+                }
                 kv_b_cat.extend_from_slice(&kb);
             }
             let vbase = format!("{lp}.engram_layer.value_proj");
@@ -205,7 +214,27 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
             }
             kv_w_cat.extend_from_slice(&vw);
             let (_, vb) = st.load_f32_direct(&format!("{vbase}.bias"))?;
+            if vb.len() != h {
+                bail!(
+                    "layer {l} engram value_proj bias len {} != hidden_size {h}",
+                    vb.len()
+                );
+            }
             kv_b_cat.extend_from_slice(&vb);
+            if kv_w_cat.len() != (hc + 1) * h * engram_size {
+                bail!(
+                    "layer {l} engram_kv weight concat len {} != {}",
+                    kv_w_cat.len(),
+                    (hc + 1) * h * engram_size
+                );
+            }
+            if kv_b_cat.len() != (hc + 1) * h {
+                bail!(
+                    "layer {l} engram_kv bias concat len {} != {}",
+                    kv_b_cat.len(),
+                    (hc + 1) * h
+                );
+            }
 
             let kv_name = format!("{bp}.engram_kv.weight");
             write_sharded_2d(
@@ -232,6 +261,13 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 }
                 gate_cat.extend(nq.iter().zip(&nk).map(|(&q, &k)| q * k));
             }
+            if gate_cat.len() != hc * h {
+                bail!(
+                    "layer {l} engram_gate concat len {} != {}",
+                    gate_cat.len(),
+                    hc * h
+                );
+            }
             write_replicated_1d(writers, &format!("{bp}.engram_gate.weight"), &gate_cat)?;
 
             let mut lnorm_cat = Vec::with_capacity(n_eng_cols * hy.engram_ple_dim);
@@ -239,7 +275,21 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 let (_, ln) = st.load_norm_f32_direct(&format!(
                     "{lp}.engram_layer.lookup_per_head_norms.{c}.weight"
                 ))?;
+                if ln.len() != hy.engram_ple_dim {
+                    bail!(
+                        "layer {l} engram lookup_per_head_norms.{c} len {} != engram_ple_dim {}",
+                        ln.len(),
+                        hy.engram_ple_dim
+                    );
+                }
                 lnorm_cat.extend_from_slice(&ln);
+            }
+            if lnorm_cat.len() != n_eng_cols * hy.engram_ple_dim {
+                bail!(
+                    "layer {l} engram_lookup_norm concat len {} != {}",
+                    lnorm_cat.len(),
+                    n_eng_cols * hy.engram_ple_dim
+                );
             }
             write_replicated_1d(
                 writers,
@@ -249,6 +299,12 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
 
             let (_, pre_gamma) =
                 st.load_f32_direct(&format!("{lp}.engram_layer.unified_pre_gamma"))?;
+            if pre_gamma.len() != h {
+                bail!(
+                    "layer {l} engram unified_pre_gamma len {} != hidden_size {h}",
+                    pre_gamma.len()
+                );
+            }
             write_replicated_1d(
                 writers,
                 &format!("{bp}.engram_pre_gamma.weight"),
@@ -259,7 +315,20 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
             for s in 0..hc {
                 let (_, hs) =
                     st.load_f32_direct(&format!("{lp}.engram_layer.unified_per_hc_scales.{s}"))?;
+                if hs.len() != h {
+                    bail!(
+                        "layer {l} engram unified_per_hc_scales.{s} len {} != hidden_size {h}",
+                        hs.len()
+                    );
+                }
                 hc_scale_cat.extend_from_slice(&hs);
+            }
+            if hc_scale_cat.len() != hc * h {
+                bail!(
+                    "layer {l} engram_hc_scale concat len {} != {}",
+                    hc_scale_cat.len(),
+                    hc * h
+                );
             }
             write_replicated_1d(
                 writers,
@@ -268,10 +337,11 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
             )?;
 
             let emb_key = format!("{lp}.engram_layer.multi_head_embedding.embedding.weight");
-            if st.weight_map.contains_key(&emb_key) {
-                let (epath, emeta, eoff, elen) = st.tensor_file_region(&emb_key)?;
-                engram_table_regions.push((emb_key, epath, emeta, eoff, elen));
+            if !st.weight_map.contains_key(&emb_key) {
+                bail!("layer {l} missing Engram embedding weight {emb_key}");
             }
+            let (epath, emeta, eoff, elen) = st.tensor_file_region(&emb_key)?;
+            engram_table_regions.push((emb_key, epath, emeta, eoff, elen));
         }
 
         // MLA attention.

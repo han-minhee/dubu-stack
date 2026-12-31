@@ -1,7 +1,9 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 
 #[test]
 fn nemochonk_budget_quantize_tp2_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::core::ShardFile;
     use crate::dist::inproc::create_inproc_world;
     use crate::dist::{CommBackend, ParallelMode, WireDType};

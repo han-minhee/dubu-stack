@@ -197,6 +197,16 @@ impl Drop for KvSsdSpillStore {
     }
 }
 
+fn drop_persisted_entry(store: &mut KvSsdSpillStore, key: PrefixKey) {
+    if let Some(slot) = store.map.remove(&key) {
+        store.lru.remove(key);
+        store.free_slots.push(slot);
+    }
+    store.persist_entries.remove(&key);
+    store.persist_stats.rejected_corrupt += 1;
+    store.manifest_dirty = true;
+}
+
 impl KvSsdSpillStore {
     pub(super) fn new(
         dev: &Device,
@@ -239,8 +249,16 @@ impl KvSsdSpillStore {
                 .map_err(|e| {
                     KvError::SpillIo(format!("open recurrent store {}: {e}", rp.display()))
                 })?;
-            let store_len = store_file.metadata().map(|m| m.len()).unwrap_or(0);
-            let rec_len = rec_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let store_len = store_file
+                .metadata()
+                .map_err(|e| KvError::SpillIo(format!("stat persist store {}: {e}", sp.display())))?
+                .len();
+            let rec_len = rec_file
+                .metadata()
+                .map_err(|e| {
+                    KvError::SpillIo(format!("stat recurrent store {}: {e}", rp.display()))
+                })?
+                .len();
             let loaded = load_manifest(
                 dir,
                 &persist_opts.model_fingerprint,
@@ -251,8 +269,12 @@ impl KvSsdSpillStore {
                 rec_len,
             );
             if loaded.fingerprint_mismatch {
-                let _ = store_file.set_len(0);
-                let _ = rec_file.set_len(0);
+                store_file.set_len(0).map_err(|e| {
+                    KvError::SpillIo(format!("truncate persist store {}: {e}", sp.display()))
+                })?;
+                rec_file.set_len(0).map_err(|e| {
+                    KvError::SpillIo(format!("truncate recurrent store {}: {e}", rp.display()))
+                })?;
             }
 
             let mut map = HashMap::new();
@@ -418,10 +440,12 @@ impl KvSsdSpillStore {
     pub(super) fn flush_writes(&mut self) -> Result<()> {
         if self.is_persistent() {
             if let Some(ref f) = self.persist_file {
-                let _ = f.sync_data();
+                f.sync_data()
+                    .map_err(|e| KvError::SpillIo(format!("sync KV store: {e}")))?;
             }
             if let Some(ref rf) = self.recurrent_file {
-                let _ = rf.sync_data();
+                rf.sync_data()
+                    .map_err(|e| KvError::SpillIo(format!("sync recurrent store: {e}")))?;
             }
             if self.manifest_dirty {
                 self.save_manifest()?;
@@ -462,7 +486,7 @@ impl KvSsdSpillStore {
         self.slot_offsets
             .get(&slot)
             .copied()
-            .unwrap_or((slot * self.slot_bytes) as u64)
+            .unwrap_or((slot as u64).saturating_mul(self.slot_bytes as u64))
     }
 
     pub(super) fn is_tbw_saturated(&self, next_bytes: u64) -> bool {
@@ -671,10 +695,11 @@ impl KvSsdSpillStore {
         let len_u32 = u32::try_from(blob.len())
             .map_err(|_| KvError::SpillIo("recurrent snapshot exceeds u32 length".into()))?;
         let checksum = crc32(blob);
-        if let Some(existing) = self
+        let existing = self
             .persist_entries
             .get(&key)
-            .and_then(|e| e.recurrent_ckpt)
+            .and_then(|e| e.recurrent_ckpt);
+        if let Some(existing) = existing
             && existing.crc32 == checksum
             && existing.len == len_u32
         {
@@ -687,9 +712,12 @@ impl KvSsdSpillStore {
             return Ok(false);
         }
         let offset = self.recurrent_next_offset;
+        let next_offset = offset
+            .checked_add(bytes)
+            .ok_or_else(|| KvError::SpillIo("recurrent snapshot offset overflow".into()))?;
         pwrite_all(rec_file, offset, blob)
             .map_err(|e| KvError::SpillIo(format!("persist recurrent snapshot: {e}")))?;
-        self.recurrent_next_offset = offset.saturating_add(bytes);
+        self.recurrent_next_offset = next_offset;
         self.daily_bytes_written = self.daily_bytes_written.saturating_add(bytes);
         if let Some(entry) = self.persist_entries.get_mut(&key) {
             let was_none = entry.recurrent_ckpt.is_none();
@@ -1033,13 +1061,7 @@ impl KvSpillBackend {
                             error = %e,
                             "failed reading persisted KV block; dropping entry"
                         );
-                        if let Some(slot) = store.map.remove(&k) {
-                            store.lru.remove(k);
-                            store.free_slots.push(slot);
-                        }
-                        store.persist_entries.remove(&k);
-                        store.persist_stats.rejected_corrupt += 1;
-                        store.manifest_dirty = true;
+                        drop_persisted_entry(store, k);
                         continue;
                     }
                     if crc32(&buf) != entry.crc32 {
@@ -1048,13 +1070,7 @@ impl KvSpillBackend {
                             block_hash = k.1,
                             "CRC32 mismatch on persisted KV block; dropping corrupt entry"
                         );
-                        if let Some(slot) = store.map.remove(&k) {
-                            store.lru.remove(k);
-                            store.free_slots.push(slot);
-                        }
-                        store.persist_entries.remove(&k);
-                        store.persist_stats.rejected_corrupt += 1;
-                        store.manifest_dirty = true;
+                        drop_persisted_entry(store, k);
                         continue;
                     }
                     store.lru.touch(k);

@@ -1,8 +1,10 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use crate::core::DType;
 
 #[test]
 fn hy4_flash_quantize_and_tp2_gpu_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::dist::inproc::create_inproc_world;
     use crate::dist::{CommBackend, ParallelMode, WireDType};
     use crate::gguf::{GgmlType, GgufWriter};

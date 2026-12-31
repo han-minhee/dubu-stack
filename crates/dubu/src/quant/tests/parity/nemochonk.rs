@@ -1,8 +1,10 @@
 use super::super::super::*;
+use super::super::GUARD_TEST_LOCK;
 use crate::core::DType;
 
 #[test]
 fn nemochonk_budget_quantize_parity() {
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::core::ShardFile;
     use crate::gguf::{GgmlType, GgufWriter};
     use crate::kernels::{BackendPreference, Device};
