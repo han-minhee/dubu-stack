@@ -712,7 +712,12 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.x_q8_sums,
                     &scratch.q4_idx_k,
                 );
-            } else if reuse_q8 && batch == 1 && dev.supports_f16 && ik_proj.can_gemv_q8_0_b1() {
+            } else if reuse_q8
+                && batch == 1
+                && dev.supports_f16
+                && ik_proj.can_gemv_q8_0_b1()
+                && !ik_proj.expects_fwht_input()
+            {
                 ik_proj.linear_prequantized_q8_1(
                     dev,
                     &scratch.x_q8_qs,
@@ -856,7 +861,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                     &scratch.partial_scratch,
                     batch,
                 );
-            } else if reuse_q8 {
+            } else if reuse_q8 && !iq_proj.expects_fwht_input() {
                 iq_proj.linear_with_q8_1_reuse_x(
                     dev,
                     &scratch.q4_cur,
@@ -1009,9 +1014,10 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         }
     }
 
-    let wo_name = format!("blk.{layer_idx}.attn_output.weight");
-    let has_wo_lora = has_lora_target(lora, &wo_name);
     let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
+    let wo_name =
+        (lora.is_some() || capture_io).then(|| format!("blk.{layer_idx}.attn_output.weight"));
+    let has_wo_lora = wo_name.as_deref().is_some_and(|n| has_lora_target(lora, n));
     let q_f32_opt = if has_wo_lora || capture_io {
         Some(&scratch.q)
     } else {
@@ -1225,7 +1231,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         apply_lora_2d(
             dev,
             lora,
-            &wo_name,
+            wo_name.as_deref().unwrap(),
             &scratch.q,
             &scratch.q4_block_out,
             &scratch.lora_h,
@@ -1238,7 +1244,7 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
     {
         let _ = sc.record_last_row_io(
             dev,
-            wo_name,
+            wo_name.unwrap(),
             &scratch.q,
             qdim,
             &scratch.q4_block_out,
