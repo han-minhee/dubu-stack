@@ -25,8 +25,8 @@ pub use dispatch::{
     will_dispatch_pair_npu, will_dispatch_weight_npu,
 };
 pub use ffn::{
-    SharedExpertWeights, prepare_shared_expert_weights, run_shared_expert_host, try_ffn_npu_fused,
-    try_ffn_npu_fused_with_act,
+    FusedFfnOutcome, SharedExpertWeights, prepare_shared_expert_weights, run_shared_expert_host,
+    try_ffn_npu_fused, try_ffn_npu_fused_with_act, try_ffn_npu_fused_with_act_ex,
 };
 
 use crate::core::fwht_blocks32;

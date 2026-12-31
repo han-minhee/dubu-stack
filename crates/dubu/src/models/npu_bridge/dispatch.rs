@@ -1,6 +1,7 @@
 //! Unified GPU||NPU linear dispatch (`M`-split, single GEMM, and dual-branch overlap).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use crate::core::{DType, NpuZeroCopyKind};
@@ -15,28 +16,34 @@ use super::cache::{
 use super::read_x_for_npu;
 
 struct NpuSliceScratch {
-    dev_id: usize,
+    device_token: Weak<AtomicU64>,
     x_gpu: GpuBuffer,
     out_gpu: GpuBuffer,
     x_npu: GpuBuffer,
     out_npu: GpuBuffer,
 }
 
-fn acquire_m_split_scratch(
+fn with_m_split_scratch<R>(
     dev: &Device,
     x_gpu_len: usize,
     out_gpu_len: usize,
     x_npu_len: usize,
     out_npu_len: usize,
-) -> (GpuBuffer, GpuBuffer, GpuBuffer, GpuBuffer) {
+    f: impl FnOnce(GpuBuffer, GpuBuffer, GpuBuffer, GpuBuffer) -> R,
+) -> R {
     static SCRATCH: OnceLock<Mutex<Option<NpuSliceScratch>>> = OnceLock::new();
-    let dev_id = dev as *const Device as usize;
     let pool = SCRATCH.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = pool.lock() {
-        let reuse = guard.as_ref().is_some_and(|s| s.dev_id == dev_id);
+    // Hold the mutex guard across the entire M-split execution so concurrent callers never alias
+    // the same GPU scratch views. Fall back to fresh owned buffers under active contention.
+    if let Ok(mut guard) = pool.try_lock() {
+        let reuse = guard.as_ref().is_some_and(|s| {
+            s.device_token
+                .upgrade()
+                .is_some_and(|arc| Arc::ptr_eq(&arc, &dev.launch_count))
+        });
         if !reuse {
             *guard = Some(NpuSliceScratch {
-                dev_id,
+                device_token: Arc::downgrade(&dev.launch_count),
                 x_gpu: dev.empty_f32(x_gpu_len.next_power_of_two()),
                 out_gpu: dev.empty_f32(out_gpu_len.next_power_of_two()),
                 x_npu: dev.empty_f32(x_npu_len.max(1).next_power_of_two()),
@@ -56,15 +63,14 @@ fn acquire_m_split_scratch(
             if s.out_npu.len < out_npu_len {
                 s.out_npu = dev.empty_f32(out_npu_len.max(1).next_power_of_two());
             }
-            return (
-                s.x_gpu.slice_elems(0, x_gpu_len),
-                s.out_gpu.slice_elems(0, out_gpu_len),
-                s.x_npu.slice_elems(0, x_npu_len.max(1)),
-                s.out_npu.slice_elems(0, out_npu_len.max(1)),
-            );
+            let xg = s.x_gpu.slice_elems(0, x_gpu_len);
+            let og = s.out_gpu.slice_elems(0, out_gpu_len);
+            let xn = s.x_npu.slice_elems(0, x_npu_len.max(1));
+            let on = s.out_npu.slice_elems(0, out_npu_len.max(1));
+            return f(xg, og, xn, on);
         }
     }
-    (
+    f(
         dev.empty_f32(x_gpu_len),
         dev.empty_f32(out_gpu_len),
         dev.empty_f32(x_npu_len.max(1)),
@@ -196,171 +202,213 @@ pub fn try_linear_m_split_gpu_npu(
     let Some(w_kn) = get_cached_kn_f16(dev, session, weight) else {
         return false;
     };
-    let (x_gpu_slice, out_gpu_slice, x_npu_slice, out_npu_slice) =
-        acquire_m_split_scratch(dev, m_gpu * cols, m_gpu * rows, m_npu * cols, m_npu * rows);
-    crate::models::arch::copy_slice(dev, x, &x_gpu_slice, 0, 0, m_gpu * cols);
+    with_m_split_scratch(
+        dev,
+        m_gpu * cols,
+        m_gpu * rows,
+        m_npu * cols,
+        m_npu * rows,
+        |x_gpu_slice, out_gpu_slice, x_npu_slice, out_npu_slice| {
+            crate::models::arch::copy_slice(dev, x, &x_gpu_slice, 0, 0, m_gpu * cols);
 
-    enum MSplitOutcome {
-        ZeroCopy,
-        Host(Vec<f32>),
-        NumericalDecline,
-        Failed,
-    }
+            enum MSplitOutcome {
+                ZeroCopy,
+                Host(Vec<f32>),
+                NumericalDecline,
+                Failed,
+            }
 
-    let can_zero_copy = !(x_is_pre_fwht && weight.expects_fwht_input());
-    if can_zero_copy {
-        crate::models::arch::copy_slice(dev, x, &x_npu_slice, m_gpu * cols, 0, m_npu * cols);
-        let _ = dev.sync();
-        let outcome = std::thread::scope(|s| {
-            let h = s.spawn(|| {
-                match session.try_gemm_gpu_buffers_ex(
+            let can_zero_copy = !(x_is_pre_fwht && weight.expects_fwht_input());
+            if can_zero_copy {
+                crate::models::arch::copy_slice(
                     dev,
+                    x,
                     &x_npu_slice,
-                    &out_npu_slice,
-                    &w_kn,
-                    m_npu,
-                    rows,
-                    cols,
-                ) {
-                    ZeroCopyGemmStatus::Executed => return MSplitOutcome::ZeroCopy,
-                    ZeroCopyGemmStatus::NumericalDecline => {
-                        return MSplitOutcome::NumericalDecline;
+                    m_gpu * cols,
+                    0,
+                    m_npu * cols,
+                );
+                let _ = dev.sync();
+                let outcome = std::thread::scope(|s| {
+                    let h = s.spawn(|| {
+                        match session.try_gemm_gpu_buffers_ex(
+                            dev,
+                            &x_npu_slice,
+                            &out_npu_slice,
+                            &w_kn,
+                            m_npu,
+                            rows,
+                            cols,
+                        ) {
+                            ZeroCopyGemmStatus::Executed => return MSplitOutcome::ZeroCopy,
+                            ZeroCopyGemmStatus::NumericalDecline => {
+                                return MSplitOutcome::NumericalDecline;
+                            }
+                            ZeroCopyGemmStatus::Unavailable => {}
+                        }
+                        let t_rd = Instant::now();
+                        let x_npu = read_x_for_npu(dev, &x_npu_slice, m_npu, cols, false, false);
+                        session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+                        let Some(x_npu) = x_npu else {
+                            return MSplitOutcome::Failed;
+                        };
+                        match session.try_gemm_f32_with_f16_weights_split(
+                            weight.dtype(),
+                            &x_npu,
+                            &w_kn,
+                            m_npu,
+                            rows,
+                            cols,
+                        ) {
+                            Some(res) => MSplitOutcome::Host(res),
+                            None => MSplitOutcome::Failed,
+                        }
+                    });
+                    run_gpu_linear(
+                        dev,
+                        weight,
+                        &x_gpu_slice,
+                        &out_gpu_slice,
+                        partial_scratch,
+                        m_gpu,
+                        x_is_pre_fwht,
+                    );
+                    let _ = dev.sync();
+                    h.join().unwrap_or(MSplitOutcome::Failed)
+                });
+                return match outcome {
+                    MSplitOutcome::ZeroCopy => {
+                        crate::models::arch::copy_slice(
+                            dev,
+                            &out_gpu_slice,
+                            out,
+                            0,
+                            0,
+                            m_gpu * rows,
+                        );
+                        crate::models::arch::copy_slice(
+                            dev,
+                            &out_npu_slice,
+                            out,
+                            0,
+                            m_gpu * rows,
+                            m_npu * rows,
+                        );
+                        session.record_concurrent_branch_op();
+                        true
                     }
-                    ZeroCopyGemmStatus::Unavailable => {}
-                }
-                let t_rd = Instant::now();
-                let x_npu = read_x_for_npu(dev, &x_npu_slice, m_npu, cols, false, false);
-                session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
-                let Some(x_npu) = x_npu else {
-                    return MSplitOutcome::Failed;
+                    MSplitOutcome::Host(res_npu) => {
+                        crate::models::arch::copy_slice(
+                            dev,
+                            &out_gpu_slice,
+                            out,
+                            0,
+                            0,
+                            m_gpu * rows,
+                        );
+                        let t_up = Instant::now();
+                        dev.write_f32_inplace(&out_npu_slice, &res_npu);
+                        crate::models::arch::copy_slice(
+                            dev,
+                            &out_npu_slice,
+                            out,
+                            0,
+                            m_gpu * rows,
+                            res_npu.len(),
+                        );
+                        session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+                        session.record_concurrent_branch_op();
+                        true
+                    }
+                    MSplitOutcome::NumericalDecline => {
+                        run_gpu_linear(
+                            dev,
+                            weight,
+                            &x_npu_slice,
+                            &out_npu_slice,
+                            partial_scratch,
+                            m_npu,
+                            x_is_pre_fwht,
+                        );
+                        crate::models::arch::copy_slice(
+                            dev,
+                            &out_gpu_slice,
+                            out,
+                            0,
+                            0,
+                            m_gpu * rows,
+                        );
+                        crate::models::arch::copy_slice(
+                            dev,
+                            &out_npu_slice,
+                            out,
+                            0,
+                            m_gpu * rows,
+                            m_npu * rows,
+                        );
+                        true
+                    }
+                    MSplitOutcome::Failed => false,
                 };
-                match session.try_gemm_f32_with_f16_weights_split(
-                    weight.dtype(),
-                    &x_npu,
-                    &w_kn,
-                    m_npu,
-                    rows,
-                    cols,
-                ) {
-                    Some(res) => MSplitOutcome::Host(res),
-                    None => MSplitOutcome::Failed,
-                }
-            });
-            run_gpu_linear(
+            }
+
+            let t_rd = Instant::now();
+            let x_full = read_x_for_npu(
                 dev,
-                weight,
-                &x_gpu_slice,
-                &out_gpu_slice,
-                partial_scratch,
-                m_gpu,
+                x,
+                batch,
+                cols,
                 x_is_pre_fwht,
+                weight.expects_fwht_input(),
             );
-            let _ = dev.sync();
-            h.join().unwrap_or(MSplitOutcome::Failed)
-        });
-        return match outcome {
-            MSplitOutcome::ZeroCopy => {
-                crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
-                crate::models::arch::copy_slice(
-                    dev,
-                    &out_npu_slice,
-                    out,
-                    0,
-                    m_gpu * rows,
-                    m_npu * rows,
-                );
-                session.record_concurrent_branch_op();
-                true
-            }
-            MSplitOutcome::Host(res_npu) => {
-                crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
-                let t_up = Instant::now();
-                dev.write_f32_inplace(&out_npu_slice, &res_npu);
-                crate::models::arch::copy_slice(
-                    dev,
-                    &out_npu_slice,
-                    out,
-                    0,
-                    m_gpu * rows,
-                    res_npu.len(),
-                );
-                session.record_handoff_us(t_up.elapsed().as_micros() as u64);
-                session.record_concurrent_branch_op();
-                true
-            }
-            MSplitOutcome::NumericalDecline => {
+            session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
+            let Some(x_full) = x_full else {
+                return false;
+            };
+            let x_npu = &x_full[m_gpu * cols..batch * cols];
+
+            let npu_res: Option<Vec<f32>> = std::thread::scope(|s| {
+                let h = s.spawn(|| {
+                    session.try_gemm_f32_with_f16_weights_split(
+                        weight.dtype(),
+                        x_npu,
+                        &w_kn,
+                        m_npu,
+                        rows,
+                        cols,
+                    )
+                });
                 run_gpu_linear(
                     dev,
                     weight,
-                    &x_npu_slice,
-                    &out_npu_slice,
+                    &x_gpu_slice,
+                    &out_gpu_slice,
                     partial_scratch,
-                    m_npu,
+                    m_gpu,
                     x_is_pre_fwht,
                 );
-                crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
-                crate::models::arch::copy_slice(
-                    dev,
-                    &out_npu_slice,
-                    out,
-                    0,
-                    m_gpu * rows,
-                    m_npu * rows,
-                );
-                true
-            }
-            MSplitOutcome::Failed => false,
-        };
-    }
-
-    let t_rd = Instant::now();
-    let x_full = read_x_for_npu(
-        dev,
-        x,
-        batch,
-        cols,
-        x_is_pre_fwht,
-        weight.expects_fwht_input(),
-    );
-    session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
-    let Some(x_full) = x_full else {
-        return false;
-    };
-    let x_npu = &x_full[m_gpu * cols..batch * cols];
-
-    let npu_res: Option<Vec<f32>> = std::thread::scope(|s| {
-        let h = s.spawn(|| {
-            session.try_gemm_f32_with_f16_weights_split(
-                weight.dtype(),
-                x_npu,
-                &w_kn,
-                m_npu,
-                rows,
-                cols,
-            )
-        });
-        run_gpu_linear(
-            dev,
-            weight,
-            &x_gpu_slice,
-            &out_gpu_slice,
-            partial_scratch,
-            m_gpu,
-            x_is_pre_fwht,
-        );
-        let _ = dev.sync();
-        h.join().ok().flatten()
-    });
-    let Some(res_npu) = npu_res else {
-        return false;
-    };
-    crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
-    let t_up = Instant::now();
-    dev.write_f32_inplace(&out_npu_slice, &res_npu);
-    crate::models::arch::copy_slice(dev, &out_npu_slice, out, 0, m_gpu * rows, res_npu.len());
-    session.record_handoff_us(t_up.elapsed().as_micros() as u64);
-    session.record_concurrent_branch_op();
-    true
+                let _ = dev.sync();
+                h.join().ok().flatten()
+            });
+            let Some(res_npu) = npu_res else {
+                return false;
+            };
+            crate::models::arch::copy_slice(dev, &out_gpu_slice, out, 0, 0, m_gpu * rows);
+            let t_up = Instant::now();
+            dev.write_f32_inplace(&out_npu_slice, &res_npu);
+            crate::models::arch::copy_slice(
+                dev,
+                &out_npu_slice,
+                out,
+                0,
+                m_gpu * rows,
+                res_npu.len(),
+            );
+            session.record_handoff_us(t_up.elapsed().as_micros() as u64);
+            session.record_concurrent_branch_op();
+            true
+        },
+    )
 }
 
 /// Attempt to execute `out = x * weight^T` on the active [`NpuSession`], returning `true` if

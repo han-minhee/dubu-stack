@@ -32,39 +32,50 @@ pub(super) fn gpu_forward_hy4_ffn(
     match ffn {
         Hy4FlashFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
-            let fused_dense_done = npu_prefill.is_some_and(|n| {
-                n.should_parallel_split_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    gate.rows(),
-                    gate.cols(),
-                ) && crate::models::npu_bridge::try_ffn_npu_fused_with_act(
-                    dev,
-                    n,
-                    gate,
-                    up,
-                    down,
-                    &scratch.normed,
-                    &scratch.hy4_block_out,
-                    batch,
-                    false,
-                    false,
-                )
-            });
-            if !fused_dense_done {
-                if npu_prefill.is_some_and(|n| {
+            let dense_outcome = npu_prefill
+                .filter(|n| {
                     n.should_parallel_split_gemm(
                         crate::core::DType::F16,
                         batch,
                         gate.rows(),
                         gate.cols(),
-                    ) || n.should_offload_prefill_gemm(
-                        crate::core::DType::F16,
-                        batch,
-                        gate.rows(),
-                        gate.cols(),
                     )
-                }) {
+                })
+                .map_or(
+                    crate::models::npu_bridge::FusedFfnOutcome::NotEligible,
+                    |n| {
+                        crate::models::npu_bridge::try_ffn_npu_fused_with_act_ex(
+                            dev,
+                            n,
+                            gate,
+                            up,
+                            down,
+                            &scratch.normed,
+                            &scratch.hy4_block_out,
+                            batch,
+                            false,
+                            false,
+                        )
+                    },
+                );
+            if dense_outcome != crate::models::npu_bridge::FusedFfnOutcome::Executed {
+                let allow_npu_retry =
+                    dense_outcome != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed;
+                if allow_npu_retry
+                    && npu_prefill.is_some_and(|n| {
+                        n.should_parallel_split_gemm(
+                            crate::core::DType::F16,
+                            batch,
+                            gate.rows(),
+                            gate.cols(),
+                        ) || n.should_offload_prefill_gemm(
+                            crate::core::DType::F16,
+                            batch,
+                            gate.rows(),
+                            gate.cols(),
+                        )
+                    })
+                {
                     crate::models::npu_bridge::linear_pair_gpu_npu(
                         dev,
                         npu_prefill,
@@ -128,16 +139,18 @@ pub(super) fn gpu_forward_hy4_ffn(
                     &scratch.gate,
                     batch * inter,
                 );
-                if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
-                    dev,
-                    npu_prefill,
-                    down,
-                    &scratch.gate,
-                    &scratch.hy4_block_out,
-                    &scratch.partial_scratch,
-                    batch,
-                    false,
-                ) {
+                if !(allow_npu_retry
+                    && crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                        dev,
+                        npu_prefill,
+                        down,
+                        &scratch.gate,
+                        &scratch.hy4_block_out,
+                        &scratch.partial_scratch,
+                        batch,
+                        false,
+                    ))
+                {
                     down.linear(
                         dev,
                         &scratch.gate,
@@ -852,39 +865,66 @@ pub(super) fn gpu_forward_hy4_ffn(
                     batch,
                     shexp_gate.rows(),
                     shexp_gate.cols(),
+                ) || n.should_offload_prefill_gemm(
+                    crate::core::DType::F16,
+                    batch,
+                    shexp_gate.rows(),
+                    shexp_gate.cols(),
                 )
             }) {
-                let mut fused_shexp_done = false;
-                if let Some(n) = npu_prefill {
-                    fused_shexp_done = crate::models::npu_bridge::try_ffn_npu_fused_with_act(
-                        dev,
-                        n,
-                        shexp_gate,
-                        shexp_up,
-                        shexp_down,
-                        &scratch.normed,
-                        &scratch.hy4_shexp_out,
-                        batch,
-                        false,
-                        false,
-                    );
-                    if fused_shexp_done {
-                        n.record_shared_expert_op();
+                let shexp_outcome = npu_prefill.map_or(
+                    crate::models::npu_bridge::FusedFfnOutcome::NotEligible,
+                    |n| {
+                        let out = crate::models::npu_bridge::try_ffn_npu_fused_with_act_ex(
+                            dev,
+                            n,
+                            shexp_gate,
+                            shexp_up,
+                            shexp_down,
+                            &scratch.normed,
+                            &scratch.hy4_shexp_out,
+                            batch,
+                            false,
+                            false,
+                        );
+                        if out == crate::models::npu_bridge::FusedFfnOutcome::Executed {
+                            n.record_shared_expert_op();
+                        }
+                        out
+                    },
+                );
+                if shexp_outcome != crate::models::npu_bridge::FusedFfnOutcome::Executed {
+                    let allow_npu_retry = shexp_outcome
+                        != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed;
+                    if allow_npu_retry {
+                        crate::models::npu_bridge::linear_pair_gpu_npu(
+                            dev,
+                            npu_prefill,
+                            shexp_gate,
+                            shexp_up,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        );
+                    } else {
+                        shexp_gate.linear(
+                            dev,
+                            &scratch.normed,
+                            &scratch.gate,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
+                        shexp_up.linear(
+                            dev,
+                            &scratch.normed,
+                            &scratch.up,
+                            &scratch.partial_scratch,
+                            batch,
+                        );
                     }
-                }
-                if !fused_shexp_done {
-                    crate::models::npu_bridge::linear_pair_gpu_npu(
-                        dev,
-                        npu_prefill,
-                        shexp_gate,
-                        shexp_up,
-                        &scratch.normed,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.partial_scratch,
-                        batch,
-                        false,
-                    );
                     activation::fused_swiglu(
                         dev,
                         &scratch.gate,
@@ -892,16 +932,18 @@ pub(super) fn gpu_forward_hy4_ffn(
                         &scratch.gate,
                         batch * sh_inter,
                     );
-                    if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
-                        dev,
-                        npu_prefill,
-                        shexp_down,
-                        &scratch.gate,
-                        &scratch.hy4_shexp_out,
-                        &scratch.partial_scratch,
-                        batch,
-                        false,
-                    ) {
+                    if !(allow_npu_retry
+                        && crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                            dev,
+                            npu_prefill,
+                            shexp_down,
+                            &scratch.gate,
+                            &scratch.hy4_shexp_out,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ))
+                    {
                         shexp_down.linear(
                             dev,
                             &scratch.gate,
