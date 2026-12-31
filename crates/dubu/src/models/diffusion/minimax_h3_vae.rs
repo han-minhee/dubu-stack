@@ -6,15 +6,14 @@
 //! - 24 ViT blocks (`dim=1024`, `to_qkv=[3072,1024]`, `to_out=[1024,1024]`, SwiGLU `ff.w1=[8192,1024]`, `ff.w2=[1024,4096]`, LayerScale `scale1/scale2=[1024]`)
 //! - `decoder.norm_out = [1024]`, `decoder.proj_out = [768, 1024]` (`3 * 16 * 16` RGB patch)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
-use half::{bf16, f16};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::models::diffusion::gpu_ops::{read_safetensors_header, read_st_f32};
 use crate::models::diffusion::minimax_h3_ops::{
     LinearLayer, rms_norm, single_stream_attention, swiglu_mlp,
 };
@@ -97,92 +96,6 @@ pub struct VaeHeaderReport {
     pub has_proj_out: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct StTensorEntry {
-    dtype: String,
-    data_offsets: [usize; 2],
-}
-
-fn read_safetensors_meta(path: &Path) -> Result<(u64, BTreeMap<String, StTensorEntry>)> {
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)?;
-    let header_len = u64::from_le_bytes(len_buf);
-    ensure!(
-        header_len <= 64 * 1024 * 1024,
-        "safetensors header length exceeds 64 MiB"
-    );
-    let mut header = vec![0u8; header_len as usize];
-    file.read_exact(&mut header)?;
-    let raw: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header)?;
-    let mut tensors = BTreeMap::new();
-    for (k, v) in raw {
-        if k == "__metadata__" {
-            continue;
-        }
-        let entry: StTensorEntry =
-            serde_json::from_value(v).with_context(|| format!("parse safetensors entry '{k}'"))?;
-        tensors.insert(k, entry);
-    }
-    Ok((8 + header_len, tensors))
-}
-
-fn read_tensor_f32(
-    file: &mut File,
-    data_base: u64,
-    tensors: &BTreeMap<String, StTensorEntry>,
-    name: &str,
-) -> Result<Vec<f32>> {
-    let entry = tensors
-        .get(name)
-        .with_context(|| format!("missing tensor '{name}'"))?;
-    let [start, end] = entry.data_offsets;
-    ensure!(end >= start, "invalid offsets for tensor '{name}'");
-    let byte_len = end - start;
-    file.seek(SeekFrom::Start(data_base + start as u64))?;
-    let mut buf = vec![0u8; byte_len];
-    file.read_exact(&mut buf)?;
-    match entry.dtype.as_str() {
-        "F32" => {
-            ensure!(
-                byte_len.is_multiple_of(4),
-                "F32 byte len mismatch for {name}"
-            );
-            Ok(buf
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect())
-        }
-        "F16" => {
-            ensure!(
-                byte_len.is_multiple_of(2),
-                "F16 byte len mismatch for {name}"
-            );
-            Ok(buf
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f16::from_le_bytes(*c).to_f32())
-                .collect())
-        }
-        "BF16" => {
-            ensure!(
-                byte_len.is_multiple_of(2),
-                "BF16 byte len mismatch for {name}"
-            );
-            Ok(buf
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| bf16::from_le_bytes(*c).to_f32())
-                .collect())
-        }
-        other => bail!("unsupported safetensors dtype '{other}' for tensor '{name}'"),
-    }
-}
-
 /// Host-executable MiniMax H3 2D ViT Image VAE decoder.
 #[derive(Debug, Clone)]
 pub struct MiniMaxH3ImageVae {
@@ -197,7 +110,7 @@ impl MiniMaxH3ImageVae {
 
     /// Inspect a VAE safetensors header without reading tensor weights.
     pub fn inspect_safetensors_header(path: &Path) -> Result<VaeHeaderReport> {
-        let (_, tensors) = read_safetensors_meta(path)?;
+        let (_, tensors) = read_safetensors_header(path)?;
         let mut block_ids = BTreeSet::new();
         for key in tensors.keys() {
             if let Some(rest) = key.strip_prefix("decoder.transformer_blocks.")
@@ -221,7 +134,7 @@ impl MiniMaxH3ImageVae {
 
     /// Load decoder weights (`F32`/`F16`/`BF16`) from a safetensors file.
     pub fn load_safetensors(path: &Path, cfg: MiniMaxH3VaeConfig) -> Result<Self> {
-        let (data_base, tensors) = read_safetensors_meta(path)?;
+        let (data_base, tensors) = read_safetensors_header(path)?;
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let lc = cfg.latent_channels;
         let d = cfg.hidden_size;
@@ -232,17 +145,17 @@ impl MiniMaxH3ImageVae {
         let post_quant_conv = LinearLayer::new(
             lc,
             lc,
-            read_tensor_f32(&mut file, data_base, &tensors, "post_quant_conv.weight")?,
-            read_tensor_f32(&mut file, data_base, &tensors, "post_quant_conv.bias").ok(),
+            read_st_f32(&mut file, data_base, &tensors, "post_quant_conv.weight")?,
+            read_st_f32(&mut file, data_base, &tensors, "post_quant_conv.bias").ok(),
         )?;
         let x_embedder = LinearLayer::new(
             d,
             lc,
-            read_tensor_f32(&mut file, data_base, &tensors, "decoder.x_embedder.weight")?,
-            read_tensor_f32(&mut file, data_base, &tensors, "decoder.x_embedder.bias").ok(),
+            read_st_f32(&mut file, data_base, &tensors, "decoder.x_embedder.weight")?,
+            read_st_f32(&mut file, data_base, &tensors, "decoder.x_embedder.bias").ok(),
         )?;
         let register_tokens =
-            read_tensor_f32(&mut file, data_base, &tensors, "decoder.register_tokens")?;
+            read_st_f32(&mut file, data_base, &tensors, "decoder.register_tokens")?;
         ensure!(
             register_tokens.len() == cfg.num_register_tokens * d,
             "register_tokens len mismatch"
@@ -251,18 +164,17 @@ impl MiniMaxH3ImageVae {
         let mut blocks = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let p = format!("decoder.transformer_blocks.{i}");
-            let norm1 =
-                read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.norm1.weight"))?;
+            let norm1 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.norm1.weight"))?;
             let to_qkv = LinearLayer::new(
                 3 * d,
                 d,
-                read_tensor_f32(
+                read_st_f32(
                     &mut file,
                     data_base,
                     &tensors,
                     &format!("{p}.attn.to_qkv.weight"),
                 )?,
-                read_tensor_f32(
+                read_st_f32(
                     &mut file,
                     data_base,
                     &tensors,
@@ -273,13 +185,13 @@ impl MiniMaxH3ImageVae {
             let to_out = LinearLayer::new(
                 d,
                 d,
-                read_tensor_f32(
+                read_st_f32(
                     &mut file,
                     data_base,
                     &tensors,
                     &format!("{p}.attn.to_out.weight"),
                 )?,
-                read_tensor_f32(
+                read_st_f32(
                     &mut file,
                     data_base,
                     &tensors,
@@ -287,22 +199,21 @@ impl MiniMaxH3ImageVae {
                 )
                 .ok(),
             )?;
-            let scale1 = read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.scale1"))?;
-            let norm2 =
-                read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.norm2.weight"))?;
+            let scale1 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.scale1"))?;
+            let norm2 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.norm2.weight"))?;
             let ff_w1 = LinearLayer::new(
                 2 * m,
                 d,
-                read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.weight"))?,
-                read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.bias")).ok(),
+                read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.weight"))?,
+                read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.bias")).ok(),
             )?;
             let ff_w2 = LinearLayer::new(
                 d,
                 m,
-                read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.weight"))?,
-                read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.bias")).ok(),
+                read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.weight"))?,
+                read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.bias")).ok(),
             )?;
-            let scale2 = read_tensor_f32(&mut file, data_base, &tensors, &format!("{p}.scale2"))?;
+            let scale2 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.scale2"))?;
             blocks.push(MiniMaxH3VaeBlockWeights {
                 norm1,
                 to_qkv,
@@ -315,12 +226,12 @@ impl MiniMaxH3ImageVae {
             });
         }
 
-        let norm_out = read_tensor_f32(&mut file, data_base, &tensors, "decoder.norm_out.weight")?;
+        let norm_out = read_st_f32(&mut file, data_base, &tensors, "decoder.norm_out.weight")?;
         let proj_out = LinearLayer::new(
             out_dim,
             d,
-            read_tensor_f32(&mut file, data_base, &tensors, "decoder.proj_out.weight")?,
-            read_tensor_f32(&mut file, data_base, &tensors, "decoder.proj_out.bias").ok(),
+            read_st_f32(&mut file, data_base, &tensors, "decoder.proj_out.weight")?,
+            read_st_f32(&mut file, data_base, &tensors, "decoder.proj_out.bias").ok(),
         )?;
 
         Ok(Self {
