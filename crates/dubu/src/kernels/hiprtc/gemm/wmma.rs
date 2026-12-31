@@ -44,7 +44,7 @@ pub fn try_gemm_q8_0_soa(
             scales_per_row_u32,
         );
     }
-    if batch < 32 || rows < 32 || !cols.is_multiple_of(64) || !qs_row_stride_u32.is_multiple_of(4) {
+    if batch < 16 || rows < 32 || !cols.is_multiple_of(64) || !qs_row_stride_u32.is_multiple_of(4) {
         return false;
     }
     if try_gemm_q8_0_t1(
@@ -191,7 +191,7 @@ pub fn try_gemm_q4k_direct(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev) || batch < 32 || rows < 32 || !cols.is_multiple_of(256) {
+    if !can_use_hiprtc(dev) || batch < 16 || rows < 32 || !cols.is_multiple_of(256) {
         return false;
     }
     let Some(rt) = runtime() else { return false };
@@ -262,7 +262,7 @@ pub fn try_gemm_q4k_direct_gate_up_swiglu(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev) || batch < 32 || rows < 32 || !cols.is_multiple_of(256) {
+    if !can_use_hiprtc(dev) || batch < 16 || rows < 32 || !cols.is_multiple_of(256) {
         return false;
     }
     let Some(rt) = runtime() else { return false };
@@ -338,7 +338,7 @@ pub fn try_gemm_q6k_soa(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev) || batch < 32 || rows < 32 || !cols.is_multiple_of(256) {
+    if !can_use_hiprtc(dev) || batch < 16 || rows < 32 || !cols.is_multiple_of(256) {
         return false;
     }
     let Some(rt) = runtime() else { return false };
@@ -422,7 +422,7 @@ pub fn try_gemm_q6k_soa_gate_up_swiglu(
     rows: usize,
     cols: usize,
 ) -> bool {
-    if !can_use_hiprtc(dev) || batch < 32 || rows < 32 || !cols.is_multiple_of(256) {
+    if !can_use_hiprtc(dev) || batch < 16 || rows < 32 || !cols.is_multiple_of(256) {
         return false;
     }
     let Some(rt) = runtime() else { return false };
@@ -522,7 +522,7 @@ pub fn try_gemm_q8_0_soa_gate_up_act(
 ) -> bool {
     if !can_use_hiprtc(dev)
         || !hiprtc_gemm_enabled()
-        || batch < 32
+        || batch < 16
         || rows < 32
         || !cols.is_multiple_of(64)
         || !qs_row_stride_u32.is_multiple_of(4)

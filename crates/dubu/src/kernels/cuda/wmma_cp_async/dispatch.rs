@@ -190,7 +190,9 @@ pub fn try_gemm_bf16_cp_async_wmma_cuda(
     if caps.sm_version >= 80 && cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
         const BK64_64X64_SMEM: usize = 2 * 64 * 72 * 2 + 1024 * 4;
         const BK64_128X128_SMEM: usize = 2 * 128 * 72 * 2 + 2048 * 4;
-        let use_128 = cfg.tile_m == 128 && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
+        let use_128 = cfg.tile_m == 128
+            && cfg.tile_n == 128
+            && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
         if !use_128 && BK64_64X64_SMEM > caps.max_shared_mem_bytes {
             return false;
         }
@@ -286,7 +288,9 @@ pub fn try_gemm_f16_cp_async_wmma_cuda(
     if caps.sm_version >= 80 && cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
         const BK64_64X64_SMEM: usize = 2 * 64 * 72 * 2 + 1024 * 4;
         const BK64_128X128_SMEM: usize = 2 * 128 * 72 * 2 + 2048 * 4;
-        let use_128 = cfg.tile_m == 128 && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
+        let use_128 = cfg.tile_m == 128
+            && cfg.tile_n == 128
+            && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
         if !use_128 && BK64_64X64_SMEM > caps.max_shared_mem_bytes {
             return false;
         }
@@ -431,7 +435,9 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
     if cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
         const BK64_64X64_SMEM: usize = 2 * 64 * 72 * 2 + 1024 * 4;
         const BK64_128X128_SMEM: usize = 2 * 128 * 72 * 2 + 2048 * 4;
-        let use_128 = cfg.tile_m == 128 && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
+        let use_128 = cfg.tile_m == 128
+            && cfg.tile_n == 128
+            && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
         if !use_128 && BK64_64X64_SMEM > caps.max_shared_mem_bytes {
             return false;
         }
