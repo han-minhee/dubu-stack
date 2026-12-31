@@ -290,20 +290,8 @@ pub(super) fn prune_pending_cancelled(
         if pending_dropped_or_cancelled(&req) {
             metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
             metrics.total_cancelled.fetch_add(1, Ordering::Relaxed);
-            let stats = build_stats(
-                engine,
-                req.prompt_ids.len(),
-                0,
-                req.already_generated.len(),
-                0.0,
-                0.0,
-                0.0,
-                Vec::new(),
-                0,
-                0,
-                0,
-                0,
-            );
+            let stats =
+                zero_timing_stats(engine, req.prompt_ids.len(), 0, req.already_generated.len());
             req.reply.send_ok(SequenceOutput {
                 tokens: req.already_generated,
                 stats,

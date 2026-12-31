@@ -384,7 +384,7 @@ pub(super) struct StickyMap {
 }
 
 impl StickyMap {
-    fn new(max_entries: usize) -> Self {
+    pub(super) fn new(max_entries: usize) -> Self {
         Self {
             map: BTreeMap::new(),
             order: VecDeque::new(),
@@ -410,6 +410,7 @@ impl StickyMap {
 
     pub(super) fn remove(&mut self, id: &str) {
         self.map.remove(id);
+        self.order.retain(|queued| queued != id);
     }
 }
 
@@ -629,34 +630,38 @@ impl Pool {
                 .match_counts(model_id, blocks)
         };
         let total = blocks.len().max(1) as f64;
-        let score_node = |n: &Node| -> f64 {
-            let prefix_hit = hits.get(&n.origin).copied().unwrap_or(0) as f64 / total;
-            let local_load = (n.limit - n.slots.available_permits()) as f64 / n.limit.max(1) as f64;
-            let kv_pressure = n.kv_usage_ratio();
-            let queue_pressure = (n.remote_queue_depth.load(Ordering::Relaxed) as f64
-                / n.limit.max(1) as f64)
-                .min(2.0);
-            let kv_overflow = if kv_pressure >= KV_SATURATION_THRESHOLD {
-                KV_SATURATION_PENALTY
-            } else {
-                0.0
-            };
-            prefix_hit
-                - self.beta * local_load
-                - self.gamma * kv_pressure
-                - self.delta * queue_pressure
-                - kv_overflow
-        };
-        candidates.sort_by(|a, b| {
-            let sticky_a = sticky_origin.is_some_and(|s| s == a.origin)
-                && a.kv_usage_ratio() < KV_SATURATION_THRESHOLD;
-            let sticky_b = sticky_origin.is_some_and(|s| s == b.origin)
-                && b.kv_usage_ratio() < KV_SATURATION_THRESHOLD;
-            if sticky_a != sticky_b {
-                return sticky_b.cmp(&sticky_a);
+        let mut scored: Vec<(Arc<Node>, f64, bool)> = candidates
+            .into_iter()
+            .map(|n| {
+                let prefix_hit = hits.get(&n.origin).copied().unwrap_or(0) as f64 / total;
+                let local_load =
+                    (n.limit - n.slots.available_permits()) as f64 / n.limit.max(1) as f64;
+                let kv_pressure = n.kv_usage_ratio();
+                let queue_pressure = (n.remote_queue_depth.load(Ordering::Relaxed) as f64
+                    / n.limit.max(1) as f64)
+                    .min(2.0);
+                let kv_overflow = if kv_pressure >= KV_SATURATION_THRESHOLD {
+                    KV_SATURATION_PENALTY
+                } else {
+                    0.0
+                };
+                let score = prefix_hit
+                    - self.beta * local_load
+                    - self.gamma * kv_pressure
+                    - self.delta * queue_pressure
+                    - kv_overflow;
+                let sticky = sticky_origin.is_some_and(|s| s == n.origin)
+                    && kv_pressure < KV_SATURATION_THRESHOLD;
+                (n, score, sticky)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            if a.2 != b.2 {
+                return b.2.cmp(&a.2);
             }
-            score_node(b).total_cmp(&score_node(a))
+            b.1.total_cmp(&a.1)
         });
+        let candidates = scored.into_iter().map(|(node, _, _)| node).collect();
         (candidates, hits)
     }
 

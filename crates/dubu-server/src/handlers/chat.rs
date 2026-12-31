@@ -270,7 +270,7 @@ pub(crate) async fn chat_completions(
                 "usage": {
                     "prompt_tokens": stats.prompt_tokens,
                     "completion_tokens": stats.generated_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    "total_tokens": stats.prompt_tokens.saturating_add(stats.generated_tokens),
                     "prompt_tokens_details": {
                         "cached_tokens": stats.prefix_reused_tokens,
                     },
@@ -590,7 +590,7 @@ pub(super) fn stream_chat_sse(
                         "usage": {
                             "prompt_tokens": stats.prompt_tokens,
                             "completion_tokens": stats.generated_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                            "total_tokens": stats.prompt_tokens.saturating_add(stats.generated_tokens),
                             "prompt_tokens_details": {
                                 "cached_tokens": stats.prefix_reused_tokens,
                             },

@@ -36,10 +36,8 @@ pub(crate) fn apply_stop_strings(text: &str, stops: &[String]) -> (String, bool)
     (clipped, matched.is_some())
 }
 
-pub(crate) fn apply_stop_strings_with_match(
-    text: &str,
-    stops: &[String],
-) -> (String, Option<String>) {
+/// Earliest stop-string occurrence in `text`, preserving the first configured match on ties.
+pub(crate) fn find_stop_match<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
     let mut earliest: Option<(usize, &str)> = None;
     for s in stops {
         if !s.is_empty()
@@ -51,10 +49,26 @@ pub(crate) fn apply_stop_strings_with_match(
             });
         }
     }
-    match earliest {
+    earliest
+}
+
+pub(crate) fn apply_stop_strings_with_match(
+    text: &str,
+    stops: &[String],
+) -> (String, Option<String>) {
+    match find_stop_match(text, stops) {
         Some((pos, seq)) => (text[..pos].to_owned(), Some(seq.to_owned())),
         None => (text.to_owned(), None),
     }
+}
+
+/// Largest UTF-8 char boundary at or below `max_prefix_bytes`.
+pub(crate) fn safe_char_split(s: &str, max_prefix_bytes: usize) -> usize {
+    let mut idx = max_prefix_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 pub(super) fn strip_tag_blocks(
@@ -446,14 +460,6 @@ impl SseStreamParser {
                 .any(|marker| marker.contains(text))
     }
 
-    fn safe_char_split(s: &str, max_prefix_bytes: usize) -> usize {
-        let mut idx = max_prefix_bytes.min(s.len());
-        while idx > 0 && !s.is_char_boundary(idx) {
-            idx -= 1;
-        }
-        idx
-    }
-
     fn emit_parsed_tool_block(
         &mut self,
         open_tag: &str,
@@ -494,11 +500,12 @@ impl SseStreamParser {
     /// Push newly decoded text with incremental thinking, content, and tool-call deltas.
     pub(crate) fn push_step(&mut self, piece: &str, finished: bool) -> StreamStep {
         self.pending.push_str(piece);
-        let (trimmed, matched_stop) = apply_stop_strings_with_match(&self.pending, &self.stops);
-        let hit_stop = matched_stop.is_some();
-        if hit_stop {
-            self.pending = trimmed;
-        }
+        let hit_stop = if let Some((pos, _)) = find_stop_match(&self.pending, &self.stops) {
+            self.pending.truncate(pos);
+            true
+        } else {
+            false
+        };
         let flush_all = finished || hit_stop;
         let mut step = StreamStep {
             hit_stop,
@@ -506,16 +513,17 @@ impl SseStreamParser {
         };
 
         loop {
-            match self.state.clone() {
+            let state = std::mem::replace(&mut self.state, StreamState::Normal);
+            match state {
                 StreamState::Thinking => {
                     if let Some((idx, tag_len)) =
                         find_earliest_tag(&self.pending, STREAM_THINK_CLOSE_TAGS)
                     {
                         step.reasoning.push_str(&self.pending[..idx]);
                         self.pending.drain(..idx + tag_len);
-                        self.state = StreamState::Normal;
                         continue;
                     }
+                    self.state = StreamState::Thinking;
                     break;
                 }
                 StreamState::ToolCall {
@@ -526,23 +534,23 @@ impl SseStreamParser {
                     if let Some((idx, close_len)) = find_earliest_close(&self.pending, closes) {
                         buf.push_str(&self.pending[..idx]);
                         self.pending.drain(..idx + close_len);
-                        self.state = StreamState::Normal;
                         self.emit_parsed_tool_block(open_tag, &buf, &mut step.tool_deltas);
                         continue;
                     }
                     if flush_all {
                         buf.push_str(&self.pending);
                         self.pending.clear();
-                        self.state = StreamState::Normal;
                         self.emit_parsed_tool_block(open_tag, &buf, &mut step.tool_deltas);
-                    } else if self.pending.len() > self.holdback_bytes {
-                        let take = Self::safe_char_split(
-                            &self.pending,
-                            self.pending.len() - self.holdback_bytes,
-                        );
-                        if take > 0 {
-                            buf.push_str(&self.pending[..take]);
-                            self.pending.drain(..take);
+                    } else {
+                        if self.pending.len() > self.holdback_bytes {
+                            let take = safe_char_split(
+                                &self.pending,
+                                self.pending.len() - self.holdback_bytes,
+                            );
+                            if take > 0 {
+                                buf.push_str(&self.pending[..take]);
+                                self.pending.drain(..take);
+                            }
                         }
                         self.state = StreamState::ToolCall {
                             open_tag,
@@ -587,7 +595,7 @@ impl SseStreamParser {
             let drain_len = if flush_all {
                 self.pending.len()
             } else if self.pending.len() > self.holdback_bytes {
-                Self::safe_char_split(&self.pending, self.pending.len() - self.holdback_bytes)
+                safe_char_split(&self.pending, self.pending.len() - self.holdback_bytes)
             } else {
                 0
             };

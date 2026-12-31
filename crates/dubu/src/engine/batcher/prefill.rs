@@ -16,10 +16,71 @@ pub(super) enum PrefillStart {
     Finished,
 }
 
+fn defer_request(mut req: PendingRequest, prompt_ids: Vec<u32>) -> PrefillStart {
+    req.prompt_ids = prompt_ids;
+    PrefillStart::Deferred(Box::new(req))
+}
+
+fn abort_locked_prefill(
+    pf: &mut PrefillingSlot,
+    kv: &mut crate::kv::PagedKvCache,
+    metrics: &BatcherMetrics,
+    err: EngineError,
+) -> PrefillStep {
+    kv.free_sequence(&mut pf.seq);
+    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+    if let Some(reply) = pf.reply.take() {
+        reply.send_err(err);
+    }
+    PrefillStep::Done
+}
+
+fn finish_cancelled_prefill(
+    engine: &Engine,
+    pf: &mut PrefillingSlot,
+    kv: &mut crate::kv::PagedKvCache,
+    metrics: &BatcherMetrics,
+) -> PrefillStep {
+    kv.free_sequence(&mut pf.seq);
+    metrics.total_cancelled.fetch_add(1, Ordering::Relaxed);
+    if let Some(reply) = pf.reply.take() {
+        let stats = zero_timing_stats(
+            engine,
+            pf.prompt.len(),
+            pf.prefix_reused_tokens,
+            pf.already_generated.len(),
+        );
+        reply.send_ok(SequenceOutput {
+            tokens: std::mem::take(&mut pf.already_generated),
+            stats,
+            token_logprobs: std::mem::take(&mut pf.already_logprobs),
+            prompt_logprobs: std::mem::take(&mut pf.prompt_logprobs),
+            choices: Vec::new(),
+        });
+    }
+    PrefillStep::Done
+}
+
+fn abort_choice_sibling(
+    kv: &mut crate::kv::PagedKvCache,
+    seq: &mut crate::kv::SequenceKv,
+    grp: &Arc<Mutex<ChoiceGroup>>,
+    err: EngineError,
+) {
+    kv.free_sequence(seq);
+    let mut g = grp
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.failed.is_none() {
+        g.failed = Some(err);
+    }
+    g.remaining = g.remaining.saturating_sub(1);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start_prefill(
     engine: &Engine,
-    req: PendingRequest,
+    mut req: PendingRequest,
     has_active: bool,
     max_batch: usize,
     vocab_mask_cache: &mut Option<Arc<VocabMaskIndex>>,
@@ -36,20 +97,7 @@ pub(super) fn start_prefill(
     }
     if pending_dropped_or_cancelled(&req) {
         metrics.total_cancelled.fetch_add(1, Ordering::Relaxed);
-        let stats = build_stats(
-            engine,
-            req.prompt_ids.len(),
-            0,
-            req.already_generated.len(),
-            0.0,
-            0.0,
-            0.0,
-            Vec::new(),
-            0,
-            0,
-            0,
-            0,
-        );
+        let stats = zero_timing_stats(engine, req.prompt_ids.len(), 0, req.already_generated.len());
         req.reply.send_ok(SequenceOutput {
             tokens: req.already_generated,
             stats,
@@ -71,21 +119,12 @@ pub(super) fn start_prefill(
     }
     if req.params.max_tokens == 0 || req.already_generated.len() >= req.params.max_tokens {
         metrics.total_completed.fetch_add(1, Ordering::Relaxed);
-        let stats = build_stats(
-            engine,
-            req.prompt_ids.len(),
-            0,
-            req.already_generated.len(),
-            0.0,
-            0.0,
-            0.0,
-            Vec::new(),
-            0,
-            0,
-            0,
-            0,
-        );
-        let choices = vec![req.already_generated.clone(); n_choices];
+        let stats = zero_timing_stats(engine, req.prompt_ids.len(), 0, req.already_generated.len());
+        let choices = if req.reply.is_detailed() {
+            vec![req.already_generated.clone(); n_choices]
+        } else {
+            Vec::new()
+        };
         req.reply.send_ok(SequenceOutput {
             tokens: req.already_generated,
             stats,
@@ -141,7 +180,7 @@ pub(super) fn start_prefill(
     let prompt: Vec<u32> = if raw_prompt_empty {
         vec![engine.tokenizer.bos_token_id.unwrap_or(0)]
     } else {
-        req.prompt_ids
+        std::mem::take(&mut req.prompt_ids)
     };
     let prompt_tokens = prompt.len();
     let max_ctx = engine.max_context_len();
@@ -175,18 +214,7 @@ pub(super) fn start_prefill(
     if has_active && kv.available_block_count() == 0 {
         metrics.total_kv_deferrals.fetch_add(1, Ordering::Relaxed);
         drop(kv);
-        return PrefillStart::Deferred(Box::new(PendingRequest {
-            prompt_ids: if raw_prompt_empty { Vec::new() } else { prompt },
-            already_generated: req.already_generated,
-            already_logprobs: req.already_logprobs,
-            prompt_logprobs: req.prompt_logprobs,
-            params: req.params,
-            stream_tx: req.stream_tx,
-            cancel: req.cancel,
-            reply: req.reply,
-            enqueued_at: req.enqueued_at,
-            is_resume: req.is_resume,
-        }));
+        return defer_request(req, if raw_prompt_empty { Vec::new() } else { prompt });
     }
 
     let allow_prefix_cache = adapter == AdapterSource::None;
@@ -212,18 +240,7 @@ pub(super) fn start_prefill(
             kv.free_sequence(&mut seq);
             metrics.total_kv_deferrals.fetch_add(1, Ordering::Relaxed);
             drop(kv);
-            return PrefillStart::Deferred(Box::new(PendingRequest {
-                prompt_ids: if raw_prompt_empty { Vec::new() } else { prompt },
-                already_generated: req.already_generated,
-                already_logprobs: req.already_logprobs,
-                prompt_logprobs: req.prompt_logprobs,
-                params: req.params,
-                stream_tx: req.stream_tx,
-                cancel: req.cancel,
-                reply: req.reply,
-                enqueued_at: req.enqueued_at,
-                is_resume: req.is_resume,
-            }));
+            return defer_request(req, if raw_prompt_empty { Vec::new() } else { prompt });
         }
         Err(e) => {
             kv.free_sequence(&mut seq);
@@ -313,32 +330,7 @@ pub(super) fn step_prefill_chunk(
             .kv
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        kv.free_sequence(&mut pf.seq);
-        metrics.total_cancelled.fetch_add(1, Ordering::Relaxed);
-        if let Some(reply) = pf.reply.take() {
-            let stats = build_stats(
-                engine,
-                pf.prompt.len(),
-                pf.prefix_reused_tokens,
-                pf.already_generated.len(),
-                0.0,
-                0.0,
-                0.0,
-                Vec::new(),
-                0,
-                0,
-                0,
-                0,
-            );
-            reply.send_ok(SequenceOutput {
-                tokens: std::mem::take(&mut pf.already_generated),
-                stats,
-                token_logprobs: std::mem::take(&mut pf.already_logprobs),
-                prompt_logprobs: std::mem::take(&mut pf.prompt_logprobs),
-                choices: Vec::new(),
-            });
-        }
-        return PrefillStep::Done;
+        return finish_cancelled_prefill(engine, pf, &mut kv, metrics);
     }
 
     let dyn_guard = engine
@@ -353,14 +345,14 @@ pub(super) fn step_prefill_chunk(
             .kv
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        kv.free_sequence(&mut pf.seq);
-        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-        if let Some(reply) = pf.reply.take() {
-            reply.send_err(EngineError::Model(ModelError::Unsupported(format!(
+        return abort_locked_prefill(
+            pf,
+            &mut kv,
+            metrics,
+            EngineError::Model(ModelError::Unsupported(format!(
                 "LoRA adapter '{name}' was unloaded during generation"
-            ))));
-        }
-        return PrefillStep::Done;
+            ))),
+        );
     }
 
     let mut kv = engine
@@ -406,32 +398,7 @@ pub(super) fn step_prefill_chunk(
 
     loop {
         if prefill_dropped_or_cancelled(pf) {
-            kv.free_sequence(&mut pf.seq);
-            metrics.total_cancelled.fetch_add(1, Ordering::Relaxed);
-            if let Some(reply) = pf.reply.take() {
-                let stats = build_stats(
-                    engine,
-                    pf.prompt.len(),
-                    pf.prefix_reused_tokens,
-                    pf.already_generated.len(),
-                    0.0,
-                    0.0,
-                    0.0,
-                    Vec::new(),
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                reply.send_ok(SequenceOutput {
-                    tokens: std::mem::take(&mut pf.already_generated),
-                    stats,
-                    token_logprobs: std::mem::take(&mut pf.already_logprobs),
-                    prompt_logprobs: std::mem::take(&mut pf.prompt_logprobs),
-                    choices: Vec::new(),
-                });
-            }
-            return PrefillStep::Done;
+            return finish_cancelled_prefill(engine, pf, &mut kv, metrics);
         }
 
         let mut chunk_end = (pf.pos + max_step).min(pf.prompt.len());
@@ -454,12 +421,7 @@ pub(super) fn step_prefill_chunk(
             is_last,
             ctx,
         ) {
-            kv.free_sequence(&mut pf.seq);
-            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(reply) = pf.reply.take() {
-                reply.send_err(e.into());
-            }
-            return PrefillStep::Done;
+            return abort_locked_prefill(pf, &mut kv, metrics, e.into());
         }
         pf.pos = chunk_end;
 
@@ -482,12 +444,7 @@ pub(super) fn step_prefill_chunk(
                 true,
             )
         {
-            kv.free_sequence(&mut pf.seq);
-            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(reply) = pf.reply.take() {
-                reply.send_err(e);
-            }
-            return PrefillStep::Done;
+            return abort_locked_prefill(pf, &mut kv, metrics, e);
         }
         if is_qwen4
             && allow_prefix_cache
@@ -501,12 +458,7 @@ pub(super) fn step_prefill_chunk(
                 false,
             )
         {
-            kv.free_sequence(&mut pf.seq);
-            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(reply) = pf.reply.take() {
-                reply.send_err(e);
-            }
-            return PrefillStep::Done;
+            return abort_locked_prefill(pf, &mut kv, metrics, e);
         }
 
         if is_last {
@@ -554,12 +506,7 @@ pub(super) fn step_prefill_chunk(
                             true,
                             ctx,
                         ) {
-                            kv.free_sequence(&mut pf.seq);
-                            metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                            if let Some(reply) = pf.reply.take() {
-                                reply.send_err(e.into());
-                            }
-                            return PrefillStep::Done;
+                            return abort_locked_prefill(pf, &mut kv, metrics, e.into());
                         }
                     }
                     scores
@@ -575,24 +522,14 @@ pub(super) fn step_prefill_chunk(
                         top_logprobs: Vec::new(),
                     },
                     Err(e) => {
-                        kv.free_sequence(&mut pf.seq);
-                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                        if let Some(reply) = pf.reply.take() {
-                            reply.send_err(e);
-                        }
-                        return PrefillStep::Done;
+                        return abort_locked_prefill(pf, &mut kv, metrics, e);
                     }
                 }
             } else {
                 let raw_logits = match engine.model.read_logits(&scratch) {
                     Ok(l) => l,
                     Err(e) => {
-                        kv.free_sequence(&mut pf.seq);
-                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                        if let Some(reply) = pf.reply.take() {
-                            reply.send_err(e.into());
-                        }
-                        return PrefillStep::Done;
+                        return abort_locked_prefill(pf, &mut kv, metrics, e.into());
                     }
                 };
                 match pf.sampler.sample(
@@ -605,14 +542,14 @@ pub(super) fn step_prefill_chunk(
                 ) {
                     Ok(s) => s,
                     Err(e) => {
-                        kv.free_sequence(&mut pf.seq);
-                        metrics.total_errors.fetch_add(1, Ordering::Relaxed);
-                        if let Some(reply) = pf.reply.take() {
-                            reply.send_err(EngineError::Model(ModelError::Unsupported(format!(
+                        return abort_locked_prefill(
+                            pf,
+                            &mut kv,
+                            metrics,
+                            EngineError::Model(ModelError::Unsupported(format!(
                                 "grammar sampling failed: {e}"
-                            ))));
-                        }
-                        return PrefillStep::Done;
+                            ))),
+                        );
                     }
                 }
             };
@@ -644,6 +581,7 @@ pub(super) fn step_prefill_chunk(
                     prompt_logprobs: prompt_lps.clone(),
                     reply: pf.reply.take(),
                     primary_stats: None,
+                    failed: None,
                 }));
 
                 // Choice 0 reuses the already-prefilled sequence.
@@ -731,30 +669,30 @@ pub(super) fn step_prefill_chunk(
                     sib_sampler.resolve_dry_breakers(&engine.tokenizer);
                     let mut sib_grammar = base_grammar.clone();
                     let sib_ctx = single_lora_ctx(&base_adapter, &dyn_guard, &engine.model.lora);
-                    if kv
-                        .ensure_capacity(&engine.dev, &mut sib_seq, base_prompt.len())
-                        .is_err()
-                        || engine
-                            .model
-                            .forward_tokens_gpu_with_lora(
-                                &base_prompt[start_pos..],
-                                &mut kv,
-                                &mut sib_seq,
-                                start_pos,
-                                &mut scratch,
-                                true,
-                                sib_ctx,
-                            )
-                            .is_err()
+                    if let Err(e) = kv.ensure_capacity(&engine.dev, &mut sib_seq, base_prompt.len())
                     {
-                        kv.free_sequence(&mut sib_seq);
-                        let mut g = grp
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        g.remaining = g.remaining.saturating_sub(1);
+                        abort_choice_sibling(&mut kv, &mut sib_seq, &grp, e.into());
                         continue;
                     }
-                    let raw_logits = engine.model.read_logits(&scratch).unwrap_or_default();
+                    if let Err(e) = engine.model.forward_tokens_gpu_with_lora(
+                        &base_prompt[start_pos..],
+                        &mut kv,
+                        &mut sib_seq,
+                        start_pos,
+                        &mut scratch,
+                        true,
+                        sib_ctx,
+                    ) {
+                        abort_choice_sibling(&mut kv, &mut sib_seq, &grp, e.into());
+                        continue;
+                    }
+                    let raw_logits = match engine.model.read_logits(&scratch) {
+                        Ok(logits) => logits,
+                        Err(e) => {
+                            abort_choice_sibling(&mut kv, &mut sib_seq, &grp, e.into());
+                            continue;
+                        }
+                    };
                     let sib_sampled = if uses_default_sampling(&base_params) {
                         let tok = if base_params.temperature <= 0.0 {
                             cpu_argmax(&raw_logits)
@@ -773,20 +711,25 @@ pub(super) fn step_prefill_chunk(
                             top_logprobs: Vec::new(),
                         }
                     } else {
-                        sib_sampler
-                            .sample(
-                                &raw_logits,
-                                &base_prompt,
-                                &mut sib_rng,
-                                sib_grammar.as_ref(),
-                                base_params.logprobs,
-                                base_params.top_logprobs,
-                            )
-                            .unwrap_or(SampledToken {
-                                token_id: 0,
-                                logprob: 0.0,
-                                top_logprobs: Vec::new(),
-                            })
+                        match sib_sampler.sample(
+                            &raw_logits,
+                            &base_prompt,
+                            &mut sib_rng,
+                            sib_grammar.as_ref(),
+                            base_params.logprobs,
+                            base_params.top_logprobs,
+                        ) {
+                            Ok(sampled) => sampled,
+                            Err(e) => {
+                                abort_choice_sibling(
+                                    &mut kv,
+                                    &mut sib_seq,
+                                    &grp,
+                                    crate::models::ModelError::Unsupported(e.to_string()).into(),
+                                );
+                                continue;
+                            }
+                        }
                     };
                     let sib_tok = sib_sampled.token_id;
                     if let Some(ref mut gr) = sib_grammar {
@@ -959,7 +902,11 @@ pub(super) fn step_prefill_chunk(
                         0,
                         0,
                     );
-                    let choices = vec![generated.clone()];
+                    let choices = if reply.is_detailed() {
+                        vec![generated.clone()]
+                    } else {
+                        Vec::new()
+                    };
                     reply.send_ok(SequenceOutput {
                         tokens: generated,
                         stats,

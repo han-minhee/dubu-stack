@@ -1,4 +1,4 @@
-use super::pool::{BreakerState, Node, Pool};
+use super::pool::{BreakerState, Node, Pool, StickyMap};
 use super::*;
 use std::sync::{
     Mutex,
@@ -371,6 +371,29 @@ async fn prefix_affinity_sticky_responses_query_and_metrics() {
         .unwrap();
     assert!(prom.contains("dubu:gateway_node_requests_total"));
     assert!(prom.contains("dubu:gateway_node_prefix_hits_total"));
+}
+
+#[test]
+fn sticky_map_remove_clears_order_and_preserves_eviction_order() {
+    let mut map = StickyMap::new(16);
+    for i in 0..16u32 {
+        map.insert(format!("id{i}"), format!("origin{i}"));
+    }
+    map.remove("id5");
+    assert!(map.get("id5").is_none());
+    map.insert("id5".into(), "origin5".into());
+    for i in 16..24u32 {
+        map.insert(format!("id{i}"), format!("origin{i}"));
+    }
+    assert_eq!(map.get("id5").as_deref(), Some("origin5"));
+    assert!(map.get("id0").is_none());
+    assert!(map.get("id8").is_none());
+    for i in 9..16u32 {
+        assert!(map.get(&format!("id{i}")).is_some(), "lost id{i}");
+    }
+    for i in 16..24u32 {
+        assert!(map.get(&format!("id{i}")).is_some(), "lost id{i}");
+    }
 }
 
 #[test]

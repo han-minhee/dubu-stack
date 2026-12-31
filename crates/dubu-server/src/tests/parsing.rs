@@ -1,4 +1,5 @@
 use super::*;
+use crate::parsing::{find_stop_match, safe_char_split};
 
 #[test]
 fn parse_minimax_think_tool_calls_and_sse_streaming() {
@@ -46,6 +47,18 @@ fn parse_minimax_think_tool_calls_and_sse_streaming() {
     assert!(stopped);
     assert_eq!(r_all, "reason");
     assert_eq!(c_all, "answer ");
+}
+
+#[test]
+fn find_stop_match_picks_earliest_and_safe_char_split_stays_utf8() {
+    let stops = vec!["STOP".to_string(), "TOP".to_string()];
+    assert_eq!(
+        find_stop_match("answer STOP TOP", &stops).map(|(pos, _)| pos),
+        Some(7)
+    );
+    let text = "안녕";
+    assert_eq!(safe_char_split(text, 4), 3);
+    assert_eq!(safe_char_split(text, 100), text.len());
 }
 
 #[test]

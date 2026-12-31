@@ -296,6 +296,10 @@ impl BatcherReply {
         }
     }
 
+    pub(super) fn is_detailed(&self) -> bool {
+        matches!(self, Self::Detailed(_))
+    }
+
     pub(super) fn send_ok(self, output: SequenceOutput) {
         match self {
             Self::Basic(tx) => {
@@ -326,6 +330,7 @@ pub(super) struct ChoiceGroup {
     pub(super) prompt_logprobs: Vec<Option<TopLogprob>>,
     pub(super) reply: Option<BatcherReply>,
     pub(super) primary_stats: Option<GenerationStats>,
+    pub(super) failed: Option<EngineError>,
 }
 
 pub(super) struct PendingRequest {
@@ -782,6 +787,29 @@ fn build_stats(
     }
 }
 
+/// Stats for requests that finish before any prefill/decode work (cancelled, preflight-limited).
+pub(super) fn zero_timing_stats(
+    engine: &Engine,
+    prompt_tokens: usize,
+    prefix_reused_tokens: usize,
+    generated_len: usize,
+) -> GenerationStats {
+    build_stats(
+        engine,
+        prompt_tokens,
+        prefix_reused_tokens,
+        generated_len,
+        0.0,
+        0.0,
+        0.0,
+        Vec::new(),
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
 fn send_token(
     engine: &Engine,
     stream_tx: &Option<mpsc::UnboundedSender<TokenEvent>>,
@@ -857,40 +885,33 @@ pub(super) fn finish_slot_output(slot: ActiveSlot, engine: &Engine) {
         grp.choices[slot.choice_idx] = slot.generated;
         grp.choice_logprobs[slot.choice_idx] = slot.token_logprobs;
         if slot.choice_idx == 0 {
-            grp.primary_stats = Some(stats);
+            grp.primary_stats = Some(stats.clone());
         }
         grp.remaining = grp.remaining.saturating_sub(1);
         if grp.remaining == 0
             && let Some(reply) = grp.reply.take()
         {
-            let primary_tokens = grp.choices.first().cloned().unwrap_or_default();
-            let primary_lps = grp.choice_logprobs.first().cloned().unwrap_or_default();
-            let primary_stats = grp.primary_stats.take().unwrap_or_else(|| {
-                build_stats(
-                    engine,
-                    slot.prompt_tokens,
-                    slot.prefix_reused_tokens,
-                    primary_tokens.len(),
-                    slot.ttft_ms,
-                    slot.prefill_tok_s,
-                    0.0,
-                    Vec::new(),
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-            });
-            reply.send_ok(SequenceOutput {
-                tokens: primary_tokens,
-                stats: primary_stats,
-                token_logprobs: primary_lps,
-                prompt_logprobs: std::mem::take(&mut grp.prompt_logprobs),
-                choices: std::mem::take(&mut grp.choices),
-            });
+            if let Some(err) = grp.failed.take() {
+                reply.send_err(err);
+            } else {
+                let primary_tokens = grp.choices.first().cloned().unwrap_or_default();
+                let primary_lps = grp.choice_logprobs.first().cloned().unwrap_or_default();
+                let primary_stats = grp.primary_stats.take().unwrap_or(stats);
+                reply.send_ok(SequenceOutput {
+                    tokens: primary_tokens,
+                    stats: primary_stats,
+                    token_logprobs: primary_lps,
+                    prompt_logprobs: std::mem::take(&mut grp.prompt_logprobs),
+                    choices: std::mem::take(&mut grp.choices),
+                });
+            }
         }
     } else if let Some(reply) = slot.reply {
-        let choices = vec![slot.generated.clone()];
+        let choices = if reply.is_detailed() {
+            vec![slot.generated.clone()]
+        } else {
+            Vec::new()
+        };
         reply.send_ok(SequenceOutput {
             tokens: slot.generated,
             stats,
