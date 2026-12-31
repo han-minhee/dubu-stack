@@ -2,8 +2,10 @@ mod sse;
 #[cfg(test)]
 mod tests;
 
+use self::sse::SseParsed;
 pub(crate) use self::sse::{
-    ChatStreamEvent, ChatTurn, StreamUsage, format_turn_stats, parse_sse_data_line,
+    ChatStreamEvent, ChatTurn, StreamUsage, format_turn_stats, parse_sse_buffer_lines,
+    parse_sse_buffer_tail,
 };
 
 use std::sync::Arc;
@@ -719,6 +721,36 @@ impl ServerClient {
         let mut buf: Vec<u8> = Vec::new();
         let mut emitted_chunks = 0usize;
         let mut last_usage: Option<StreamUsage> = None;
+        let mut handle_parsed = |parsed: SseParsed,
+                                 last_usage: &mut Option<StreamUsage>,
+                                 emitted_chunks: &mut usize|
+         -> bool {
+            if let Some(usage) = parsed.usage {
+                *last_usage = Some(usage);
+            }
+            if let Some(text) = parsed.reasoning {
+                *emitted_chunks += 1;
+                on_event(ChatStreamEvent::Reasoning(text));
+            }
+            if let Some(text) = parsed.content {
+                *emitted_chunks += 1;
+                on_event(ChatStreamEvent::Content(text));
+            }
+            if parsed.done {
+                let usage = last_usage.take();
+                let tokens = usage
+                    .as_ref()
+                    .filter(|u| u.completion_tokens > 0)
+                    .map_or(*emitted_chunks, |u| u.completion_tokens);
+                on_event(ChatStreamEvent::Done {
+                    tokens,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    usage,
+                });
+                return true;
+            }
+            false
+        };
 
         while let Some(item) = stream.next().await {
             if cancel.load(Ordering::Relaxed) {
@@ -732,34 +764,25 @@ impl ServerClient {
                 }
             };
             buf.extend_from_slice(&bytes);
-            while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                let raw_line: Vec<u8> = buf.drain(..=nl).collect();
-                let line = String::from_utf8_lossy(&raw_line);
-                let parsed = parse_sse_data_line(&line);
-                if let Some(usage) = parsed.usage {
-                    last_usage = Some(usage);
+            let mut done = false;
+            parse_sse_buffer_lines(&mut buf, |parsed| {
+                if !done {
+                    done = handle_parsed(parsed, &mut last_usage, &mut emitted_chunks);
                 }
-                if let Some(text) = parsed.reasoning {
-                    emitted_chunks += 1;
-                    on_event(ChatStreamEvent::Reasoning(text));
-                }
-                if let Some(text) = parsed.content {
-                    emitted_chunks += 1;
-                    on_event(ChatStreamEvent::Content(text));
-                }
-                if parsed.done {
-                    let tokens = last_usage
-                        .as_ref()
-                        .filter(|u| u.completion_tokens > 0)
-                        .map_or(emitted_chunks, |u| u.completion_tokens);
-                    on_event(ChatStreamEvent::Done {
-                        tokens,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        usage: last_usage,
-                    });
-                    return;
-                }
+            });
+            if done {
+                return;
             }
+        }
+
+        let mut done = false;
+        parse_sse_buffer_tail(&mut buf, |parsed| {
+            if !done {
+                done = handle_parsed(parsed, &mut last_usage, &mut emitted_chunks);
+            }
+        });
+        if done {
+            return;
         }
 
         let tokens = last_usage
@@ -768,7 +791,7 @@ impl ServerClient {
             .map_or(emitted_chunks, |u| u.completion_tokens);
         on_event(ChatStreamEvent::Done {
             tokens,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             usage: last_usage,
         });
     }

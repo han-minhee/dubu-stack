@@ -40,6 +40,7 @@ const HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 async fn authorize(State(pool): State<Arc<Pool>>, mut req: Request, next: Next) -> Response {
     let req_id = extract_or_new_request_id(req.headers());
+    let req_id_header = HeaderValue::from_str(&req_id).ok();
     let started = Instant::now();
     if let Some(key) = &pool.key {
         let bearer = format!("Bearer {key}");
@@ -50,17 +51,17 @@ async fn authorize(State(pool): State<Arc<Pool>>, mut req: Request, next: Next) 
                 "unauthorized",
                 "invalid or missing API key",
             );
-            if let Ok(v) = HeaderValue::from_str(&req_id) {
+            if let Some(v) = req_id_header {
                 resp.headers_mut().insert("x-request-id", v);
             }
             return resp;
         }
     }
-    if let Ok(v) = HeaderValue::from_str(&req_id) {
+    if let Some(v) = req_id_header.clone() {
         req.headers_mut().entry("x-request-id").or_insert(v);
     }
     let mut resp = next.run(req).await;
-    if let Ok(v) = HeaderValue::from_str(&req_id) {
+    if let Some(v) = req_id_header {
         resp.headers_mut().insert("x-request-id", v);
     }
     if let Ok(v) = HeaderValue::from_str(&format!(

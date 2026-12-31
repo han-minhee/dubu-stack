@@ -421,13 +421,7 @@ impl Engine {
             }
             let using_ngram_spec = use_ngram || use_ngram_stochastic;
             if using_ngram_spec {
-                let requested = if params.speculative.draft_k() > 0 {
-                    params.speculative.draft_k()
-                } else if greedy {
-                    5
-                } else {
-                    3
-                };
+                let requested = ngram_draft_k;
                 let capped =
                     crate::spec::clamp_draft_k_for_model(self.model.config.arch, requested);
                 if capped < requested {
@@ -442,13 +436,7 @@ impl Engine {
             }
             let mut adaptive_controller =
                 if adaptive_ngram && !sparse_moe_ngram_gate && adaptive_ngram_max_k > 0 {
-                    let initial_k = if params.speculative.draft_k() > 0 {
-                        params.speculative.draft_k()
-                    } else if greedy {
-                        5
-                    } else {
-                        3
-                    };
+                    let initial_k = ngram_draft_k;
                     Some(crate::spec::AdaptiveKController::for_model(
                         self.model.config.arch,
                         self.model.quant_tier(),

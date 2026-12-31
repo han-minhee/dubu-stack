@@ -18,13 +18,30 @@ use super::{
 };
 use crate::compact::{ReceiverStream, epoch_secs};
 use crate::metrics::{build_timings_json, push_json_str};
-use crate::parsing::{StopParam, apply_stop_strings, validate_stops};
+use crate::parsing::{
+    StopParam, apply_stop_strings, find_stop_match, safe_char_split, validate_stops,
+};
 use crate::state::{
     GenerationCallError, ServerState, run_token_generation_with_timeout, timeout_error_response,
     validate_sampling_params,
 };
 use crate::tool_parsers::Utf8StreamGuard;
 use crate::utility::format_fim_prompt_from_engine;
+
+fn stream_flush_plan(
+    emitted: &str,
+    stops: &[String],
+    holdback_bytes: usize,
+    finished: bool,
+) -> (usize, bool) {
+    let stop_at = find_stop_match(emitted, stops).map(|(pos, _)| pos);
+    let flush_len = if finished || stop_at.is_some() {
+        stop_at.unwrap_or(emitted.len())
+    } else {
+        safe_char_split(emitted, emitted.len().saturating_sub(holdback_bytes))
+    };
+    (flush_len, stop_at.is_some())
+}
 
 #[derive(Deserialize)]
 pub(crate) struct CompletionReq {
@@ -168,7 +185,7 @@ pub(crate) async fn openai_completions(
                 "usage": {
                     "prompt_tokens": stats.prompt_tokens,
                     "completion_tokens": stats.generated_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    "total_tokens": stats.prompt_tokens.saturating_add(stats.generated_tokens),
                     "prompt_tokens_details": {
                         "cached_tokens": stats.prefix_reused_tokens,
                     },
@@ -228,7 +245,14 @@ fn stream_completion_sse(
     tokio::spawn(async move {
         let mut utf8 = Utf8StreamGuard::default();
         let mut emitted = String::new();
+        let mut sent_len = 0usize;
         let mut hit_stop = false;
+        let holdback_bytes = stops
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
         let mut chunk_prefix = String::with_capacity(112 + req_id.len() + model_id.len());
         chunk_prefix.push_str(r#"{"id":"#);
         push_json_str(&mut chunk_prefix, &req_id);
@@ -253,7 +277,36 @@ fn stream_completion_sse(
                     return;
                 }
                 maybe = rx.recv() => {
-                    let Some(ev) = maybe else { break; };
+                    let Some(ev) = maybe else {
+                        // Flush any UTF-8/stop-holdback tail buffered before the channel closed.
+                        let safe = utf8.push_str("", true);
+                        if !safe.is_empty() {
+                            emitted.push_str(&safe);
+                        }
+                        if !hit_stop && sent_len < emitted.len() {
+                            let (flush_len, stopped) =
+                                stream_flush_plan(&emitted, &stops, holdback_bytes, true);
+                            if flush_len > sent_len {
+                                sse_buf.clear();
+                                sse_buf.push_str(&chunk_prefix);
+                                push_json_str(&mut sse_buf, &emitted[sent_len..flush_len]);
+                                sse_buf.push_str(chunk_suffix);
+                                if ev_tx
+                                    .send(Ok(Event::default().data(sse_buf.as_str())))
+                                    .await
+                                    .is_err()
+                                {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            if stopped {
+                                hit_stop = true;
+                            }
+                        }
+                        break;
+                    };
                     let mut raw_text = ev.text;
                     let mut finished = ev.finished;
                     let mut coalesced = 0usize;
@@ -270,28 +323,30 @@ fn stream_completion_sse(
                     let safe = utf8.push_str(&raw_text, finished);
                     if !safe.is_empty() {
                         emitted.push_str(&safe);
-                        let (clipped, stopped) = apply_stop_strings(&emitted, &stops);
-                        if stopped {
-                            let prev_len = emitted.len() - safe.len();
-                            if clipped.len() > prev_len {
-                                sse_buf.clear();
-                                sse_buf.push_str(&chunk_prefix);
-                                push_json_str(&mut sse_buf, &clipped[prev_len..]);
-                                sse_buf.push_str(chunk_suffix);
-                                let _ = ev_tx.send(Ok(Event::default().data(sse_buf.as_str()))).await;
+                    }
+                    if !safe.is_empty() || finished {
+                        let (flush_len, stopped) =
+                            stream_flush_plan(&emitted, &stops, holdback_bytes, finished);
+                        if flush_len > sent_len {
+                            sse_buf.clear();
+                            sse_buf.push_str(&chunk_prefix);
+                            push_json_str(&mut sse_buf, &emitted[sent_len..flush_len]);
+                            sse_buf.push_str(chunk_suffix);
+                            if ev_tx
+                                .send(Ok(Event::default().data(sse_buf.as_str())))
+                                .await
+                                .is_err()
+                            {
+                                cancel.store(true, Ordering::Relaxed);
+                                state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+                                return;
                             }
+                            sent_len = flush_len;
+                        }
+                        if stopped {
                             hit_stop = true;
                             cancel.store(true, Ordering::Relaxed);
                             break;
-                        }
-                        sse_buf.clear();
-                        sse_buf.push_str(&chunk_prefix);
-                        push_json_str(&mut sse_buf, &safe);
-                        sse_buf.push_str(chunk_suffix);
-                        if ev_tx.send(Ok(Event::default().data(sse_buf.as_str()))).await.is_err() {
-                            cancel.store(true, Ordering::Relaxed);
-                            state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
-                            return;
                         }
                     }
                     if finished {
@@ -300,54 +355,83 @@ fn stream_completion_sse(
                 }
             }
         }
-        if let Ok(Ok(Ok(stats))) = tokio::time::timeout_at(deadline, stats_rx).await {
-            state.metrics_registry.record_generation_with_elapsed(
-                &model_id,
-                &stats,
-                Some(req_started.elapsed().as_secs_f64()),
-            );
-            let finish_reason = if !hit_stop && stats.generated_tokens >= max_tokens {
-                "length"
-            } else {
-                "stop"
-            };
-            let finish_chunk = json!({
-                "id": req_id,
-                "object": "text_completion",
-                "created": now,
-                "model": model_id,
-                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
-            });
-            if ev_tx
-                .send(Ok(Event::default().data(finish_chunk.to_string())))
-                .await
-                .is_err()
-            {
+        let final_stats = tokio::select! {
+            _ = ev_tx.closed() => {
+                cancel.store(true, Ordering::Relaxed);
+                state.metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            if emit_usage_chunk {
-                let usage_chunk = json!({
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.store(true, Ordering::Relaxed);
+                state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
+                return;
+            }
+            res = stats_rx => res,
+        };
+        match final_stats {
+            Ok(Ok(stats)) => {
+                state.metrics_registry.record_generation_with_elapsed(
+                    &model_id,
+                    &stats,
+                    Some(req_started.elapsed().as_secs_f64()),
+                );
+                let finish_reason = if !hit_stop && stats.generated_tokens >= max_tokens {
+                    "length"
+                } else {
+                    "stop"
+                };
+                let finish_chunk = json!({
                     "id": req_id,
                     "object": "text_completion",
                     "created": now,
                     "model": model_id,
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": stats.prompt_tokens,
-                        "completion_tokens": stats.generated_tokens,
-                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
-                        "prompt_tokens_details": {
-                            "cached_tokens": stats.prefix_reused_tokens,
-                        },
-                    },
-                    "timings": build_timings_json(&stats),
+                    "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
                 });
-                let _ = ev_tx
-                    .send(Ok(Event::default().data(usage_chunk.to_string())))
-                    .await;
+                if ev_tx
+                    .send(Ok(Event::default().data(finish_chunk.to_string())))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if emit_usage_chunk {
+                    let usage_chunk = json!({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": now,
+                        "model": model_id,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": stats.prompt_tokens,
+                            "completion_tokens": stats.generated_tokens,
+                            "total_tokens": stats.prompt_tokens.saturating_add(stats.generated_tokens),
+                            "prompt_tokens_details": {
+                                "cached_tokens": stats.prefix_reused_tokens,
+                            },
+                        },
+                        "timings": build_timings_json(&stats),
+                    });
+                    if ev_tx
+                        .send(Ok(Event::default().data(usage_chunk.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
+            }
+            Ok(Err(err)) => send_sse_error_and_done(&ev_tx, &err, "server_error").await,
+            Err(_) => {
+                send_sse_error_and_done(
+                    &ev_tx,
+                    "generation stream terminated unexpectedly",
+                    "server_error",
+                )
+                .await;
             }
         }
-        let _ = ev_tx.send(Ok(Event::default().data("[DONE]"))).await;
     });
 
     Sse::new(ReceiverStream(ev_rx)).keep_alive(
@@ -355,4 +439,24 @@ fn stream_completion_sse(
             .interval(Duration::from_secs(15))
             .text("keepalive"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_stream_holds_back_partial_stop_and_flushes_clean_prefix() {
+        let stops = vec!["STOP".to_string()];
+        let holdback = stops.iter().map(String::len).max().unwrap_or(0) - 1;
+        let (flush_len, stopped) = stream_flush_plan("answer ST", &stops, holdback, false);
+        assert_eq!(flush_len, 6);
+        assert!(!stopped);
+        let (flush_len, stopped) = stream_flush_plan("answer STOP tail", &stops, holdback, false);
+        assert_eq!(flush_len, 7);
+        assert!(stopped);
+        let (flush_len, stopped) = stream_flush_plan("answer ST", &stops, holdback, true);
+        assert_eq!(flush_len, 9);
+        assert!(!stopped);
+    }
 }

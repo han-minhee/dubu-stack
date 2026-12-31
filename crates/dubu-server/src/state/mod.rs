@@ -1193,6 +1193,15 @@ impl ServerState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(rec) = store.iter_mut().rev().find(|r| r.id == id) {
+            let already_cancelled = rec
+                .body
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s == "cancelled");
+            // Do not let a racing completion/timeout overwrite an explicit cancellation.
+            if already_cancelled {
+                return;
+            }
             rec.body = body;
             rec.messages = messages;
             rec.cancel = None;

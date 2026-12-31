@@ -1,3 +1,4 @@
+use super::sse::parse_sse_data_line;
 use super::*;
 
 #[test]
@@ -64,6 +65,27 @@ fn parses_openai_sse_lines_and_usage_timings() {
         format_turn_stats(5, 500, None),
         "5 chunks · 500 ms · 10.0 tok/s"
     );
+}
+
+#[test]
+fn drains_sse_lines_with_crlf_and_unterminated_tail() {
+    let mut buf =
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r\n: keepalive\ndata: [DONE]"
+            .to_vec();
+    let mut content = String::new();
+    let mut done = false;
+    parse_sse_buffer_lines(&mut buf, |parsed| {
+        if let Some(text) = parsed.content {
+            content.push_str(&text);
+        }
+        done |= parsed.done;
+    });
+    assert_eq!(content, "a");
+    assert!(!done, "unterminated final line must stay buffered");
+    assert_eq!(buf, b"data: [DONE]");
+    parse_sse_buffer_tail(&mut buf, |parsed| done |= parsed.done);
+    assert!(done);
+    assert!(buf.is_empty());
 }
 
 #[test]

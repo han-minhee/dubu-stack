@@ -19,6 +19,10 @@ pub(crate) const MIN_SPARSE_MOE_EXPERTS: usize = 32;
 /// Minimum routed experts activated per token for the same fan-out condition.
 pub(crate) const MIN_SPARSE_MOE_FANOUT: usize = 4;
 
+fn is_high_fanout_sparse_moe(n_experts: usize, n_experts_used: usize) -> bool {
+    n_experts >= MIN_SPARSE_MOE_EXPERTS && n_experts_used >= MIN_SPARSE_MOE_FANOUT
+}
+
 /// Whether verifying `1 + draft_k` positions on a model with `n_experts`/`n_experts_used`
 /// should be disabled in favor of plain decode.
 ///
@@ -36,9 +40,7 @@ pub(crate) fn sparse_moe_ngram_gated(
     if expert_budget.is_some() {
         return false;
     }
-    let high_fanout_moe =
-        n_experts >= MIN_SPARSE_MOE_EXPERTS && n_experts_used >= MIN_SPARSE_MOE_FANOUT;
-    if !high_fanout_moe {
+    if !is_high_fanout_sparse_moe(n_experts, n_experts_used) {
         return false;
     }
     draft_k.saturating_add(1) > max_graphed_verify_batch
@@ -62,9 +64,8 @@ pub(crate) fn sparse_moe_ngram_draft_cap(
     if expert_budget.is_some() {
         return None;
     }
-    let high_fanout_moe =
-        n_experts >= MIN_SPARSE_MOE_EXPERTS && n_experts_used >= MIN_SPARSE_MOE_FANOUT;
-    high_fanout_moe.then(|| max_graphed_verify_batch.saturating_sub(1))
+    is_high_fanout_sparse_moe(n_experts, n_experts_used)
+        .then(|| max_graphed_verify_batch.saturating_sub(1))
 }
 
 /// Adaptive-mode counterpart of [`sparse_moe_ngram_gated`]: returns the largest

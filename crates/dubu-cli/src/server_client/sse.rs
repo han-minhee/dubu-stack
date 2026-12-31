@@ -129,6 +129,35 @@ fn parse_stream_usage(json: &Value) -> Option<StreamUsage> {
     })
 }
 
+/// Parse and drain all complete newline-terminated SSE lines from `buf` without
+/// allocating a temporary `Vec<u8>` per line.
+pub(crate) fn parse_sse_buffer_lines<F>(buf: &mut Vec<u8>, mut on_parsed: F)
+where
+    F: FnMut(SseParsed),
+{
+    while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+        let parsed = {
+            let line = String::from_utf8_lossy(&buf[..=nl]);
+            parse_sse_data_line(&line)
+        };
+        buf.drain(..=nl);
+        on_parsed(parsed);
+    }
+}
+
+/// Parse and clear a final SSE line that arrived without a trailing newline.
+pub(crate) fn parse_sse_buffer_tail<F>(buf: &mut Vec<u8>, mut on_parsed: F)
+where
+    F: FnMut(SseParsed),
+{
+    if buf.is_empty() {
+        return;
+    }
+    let parsed = parse_sse_data_line(&String::from_utf8_lossy(buf));
+    buf.clear();
+    on_parsed(parsed);
+}
+
 pub(crate) fn parse_sse_data_line(line: &str) -> SseParsed {
     let trimmed = line.trim();
     let Some(payload) = trimmed.strip_prefix("data:") else {

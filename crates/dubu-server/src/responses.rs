@@ -429,7 +429,7 @@ pub(crate) async fn responses_handler(
                 "usage": {
                     "input_tokens": stats.prompt_tokens,
                     "output_tokens": stats.generated_tokens,
-                    "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    "total_tokens": stats.prompt_tokens.saturating_add(stats.generated_tokens),
                     "input_tokens_details": {
                         "cached_tokens": stats.prefix_reused_tokens,
                     },
@@ -466,6 +466,17 @@ pub(crate) async fn responses_handler(
                 .into_response()
         }
     }
+}
+
+fn timeout_failed_response_body(resp_id: &str, created_at: u64, model: &str) -> Value {
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "failed",
+        "model": model,
+        "error": { "message": "request timed out", "type": "timeout_error" },
+    })
 }
 
 fn sse_event(name: &str, mut data: Value, seq: &mut u64) -> Event {
@@ -663,14 +674,10 @@ fn stream_responses_sse(
                 _ = tokio::time::sleep_until(deadline) => {
                     cancel.store(true, Ordering::Relaxed);
                     state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
-                    let failed = json!({
-                        "id": resp_id,
-                        "object": "response",
-                        "created_at": now,
-                        "status": "failed",
-                        "model": model_id,
-                        "error": { "message": "request timed out", "type": "timeout_error" },
-                    });
+                    let failed = timeout_failed_response_body(&resp_id, now, &model_id);
+                    if store {
+                        state.update_stored_response(&resp_id, failed.clone(), messages.clone());
+                    }
                     let _ = ev_tx.send(Ok(sse_event("response.failed", json!({"type": "response.failed", "response": failed}), &mut seq))).await;
                     return;
                 }
@@ -960,14 +967,10 @@ fn stream_responses_sse(
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.store(true, Ordering::Relaxed);
                 state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
-                let failed = json!({
-                    "id": resp_id,
-                    "object": "response",
-                    "created_at": now,
-                    "status": "failed",
-                    "model": model_id,
-                    "error": { "message": "request timed out", "type": "timeout_error" },
-                });
+                let failed = timeout_failed_response_body(&resp_id, now, &model_id);
+                if store {
+                    state.update_stored_response(&resp_id, failed.clone(), messages.clone());
+                }
                 let _ = ev_tx.send(Ok(sse_event("response.failed", json!({"type": "response.failed", "response": failed}), &mut seq))).await;
                 return;
             }
@@ -991,7 +994,7 @@ fn stream_responses_sse(
                     json!({
                         "input_tokens": stats.prompt_tokens,
                         "output_tokens": stats.generated_tokens,
-                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens.saturating_add(stats.generated_tokens),
                         "input_tokens_details": {
                             "cached_tokens": stats.prefix_reused_tokens,
                         },
