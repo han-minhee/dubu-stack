@@ -29,12 +29,26 @@ impl TransformerModel {
             self.config.arch == ModelArch::Gemma4,
         ));
         let batch = tokens.len();
-        assert!(batch > 0 && batch <= scratch.max_batch);
+        if batch == 0 || batch > scratch.max_batch {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "invalid batch size {batch} (expected 1..={})",
+                scratch.max_batch
+            )));
+        }
+        if kv.config.dtype.uses_fwht() {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "Standard architecture does not support rotated KV dtype {:?}; use f16 or q8",
+                kv.config.dtype
+            )));
+        }
         let t_total = Instant::now();
         let launches_start = self.dev.launch_count();
         let sync_prof = ctrl.opts.sync_profile;
         if batched_decode.is_none() {
-            kv.ensure_capacity(&self.dev, seq, start_pos + batch)?;
+            let end_pos = start_pos.checked_add(batch).ok_or_else(|| {
+                crate::models::config::ModelError::Unsupported("sequence position overflow".into())
+            })?;
+            kv.ensure_capacity(&self.dev, seq, end_pos)?;
         }
 
         let pp_dist = self.dist.as_ref().filter(|d| d.is_pp());
@@ -71,13 +85,6 @@ impl TransformerModel {
                 self.dev.sync()?;
                 ctrl.profile.embed_ms = t_e.elapsed().as_secs_f64() * 1000.0;
             }
-        }
-
-        if kv.config.dtype.uses_fwht() {
-            return Err(crate::models::config::ModelError::Unsupported(format!(
-                "Standard architecture does not support rotated KV dtype {:?}; use f16 or q8",
-                kv.config.dtype
-            )));
         }
         let eps = self.config.rms_norm_eps;
         let local_n_heads = self.config.n_heads / tp_ws;
@@ -642,11 +649,14 @@ impl TransformerModel {
                     )
                 }
                 FfnWeights::Moe { router, experts } => {
+                    if experts.is_empty() {
+                        return Err(crate::models::config::ModelError::Unsupported(
+                            "MoE layer has zero experts".into(),
+                        ));
+                    }
+                    let tok_tmp = (batch > 1).then(|| self.dev.empty_f32(h));
                     for t in 0..batch {
-                        let tok_norm = if batch == 1 {
-                            scratch.normed.clone()
-                        } else {
-                            let tmp = self.dev.empty_f32(h);
+                        let tok_norm = if let Some(tmp) = &tok_tmp {
                             unsafe {
                                 slice_last_row_kernel::launch_unchecked(
                                     &self.dev.client,
@@ -658,7 +668,9 @@ impl TransformerModel {
                                     h as u32,
                                 );
                             }
-                            tmp
+                            tmp.clone()
+                        } else {
+                            scratch.normed.clone()
                         };
                         router.linear(
                             &self.dev,

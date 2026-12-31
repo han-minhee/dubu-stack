@@ -24,7 +24,8 @@ pub(crate) const SAFE_ELEM_CHUNK: usize = 8 * 1024 * 1024;
 pub use fp8_w8a8::{gemm_fp8_e4m3_gpu, gemm_w8a8_per_row_f32_gpu};
 pub use io::{
     StTensorMeta, decode_st_bytes_to_f32, dequant_gguf_matrix_f32, read_gguf_f32_vec,
-    read_safetensors_header, read_st_f32, read_st_raw_bytes,
+    read_opt_st_f32, read_safetensors_header, read_safetensors_header_with_limit, read_st_f32,
+    read_st_raw_bytes,
 };
 pub use kernels::{
     add_bias_rows, add_inplace_gpu, bidirectional_attention_gpu, concat_rows_gpu, copy_gpu,

@@ -157,6 +157,11 @@ impl TransformerModel {
         verify_k: usize,
     ) -> Result<Vec<u32>> {
         let batch = tokens.len();
+        if batch == 0 {
+            return Err(crate::models::config::ModelError::Unsupported(
+                "forward_logits_last_k_gpu requires non-empty tokens".into(),
+            ));
+        }
         let verify_k = verify_k
             .clamp(1, batch)
             .min(crate::models::scratch::MAX_SPEC_VERIFY);

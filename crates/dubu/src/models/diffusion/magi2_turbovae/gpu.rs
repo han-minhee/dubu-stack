@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use cubecl::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -8,7 +8,7 @@ use crate::core::f32_to_f16_bits;
 use crate::kernels::{Device, GpuBuffer, gemm};
 use crate::models::diffusion::gpu_ops::{grid_2d, norm_cube_dim};
 
-use super::cpu::{concat_time, pad_last_latent_frame, slice_time};
+use super::cpu::concat_time;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use super::hip_wmma;
 use super::{
@@ -1017,81 +1017,19 @@ impl GpuMagi2TurboVaed {
         h: usize,
         w: usize,
     ) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
-        #[cfg(all(feature = "hip", target_os = "linux"))]
-        if let TurboVaedGpuBackend::HipWmma(hw) = &self.backend {
-            return hw.decode(latents, b, frames, h, w);
-        }
-        let c = self.config.latent_channels;
-        ensure!(
-            latents.len() == b * c * frames * h * w,
-            "latent buffer len mismatch"
-        );
-        let mut z = vec![0.0f32; latents.len()];
-        for bi in 0..b {
-            for ci in 0..c {
-                let m = self.mean[ci];
-                let s = self.std[ci];
-                let off = (bi * c + ci) * frames * h * w;
-                for i in 0..(frames * h * w) {
-                    z[off + i] = latents[off + i] * s + m;
-                }
-            }
-        }
-        let first = self.config.first_chunk_size;
-        let step = self.config.step_size;
-        let t_ratio = self.config.temporal_compression_ratio;
-        let overlap_px = t_ratio;
-        let pad_frames = if frames < first {
-            first - frames
-        } else if !(frames - first).is_multiple_of(step) {
-            step - (frames - first) % step
-        } else {
-            0
-        };
-        let total_t = frames + pad_frames;
-        let z_pad = pad_last_latent_frame(&z, b, c, frames, h, w, pad_frames);
-
-        if total_t == first {
-            let (mut out, oc, ot, oh, ow) =
-                self.decode_chunk_gpu(&z_pad, b, total_t, h, w, true)?;
-            if pad_frames > 0 {
-                let keep_t = ot.saturating_sub(pad_frames * t_ratio);
-                out = slice_time(&out, b, oc, ot, oh, ow, 0, keep_t);
-                return Ok((out, oc, keep_t, oh, ow));
-            }
-            return Ok((out, oc, ot, oh, ow));
-        }
-
         let mut chunks: Vec<(Vec<f32>, usize)> = Vec::new();
-        let (c0, oc, t0, oh, ow) = {
-            let sub = slice_time(&z_pad, b, c, total_t, h, w, 0, first + 1);
-            self.decode_chunk_gpu(&sub, b, first + 1, h, w, true)?
-        };
-        let keep0 = t0 - overlap_px;
-        chunks.push((slice_time(&c0, b, oc, t0, oh, ow, 0, keep0), keep0));
-
-        let mut i = first;
-        while i < total_t {
-            let is_last = i + step == total_t;
-            let left = i - 1;
-            let right = if is_last { i + step } else { i + step + 1 };
-            let sub_t = right - left;
-            let sub = slice_time(&z_pad, b, c, total_t, h, w, left, right);
-            let (ck, _, tk, _, _) = self.decode_chunk_gpu(&sub, b, sub_t, h, w, false)?;
-            let end_t = if is_last { tk } else { tk - overlap_px };
-            let keep = end_t - overlap_px;
-            chunks.push((slice_time(&ck, b, oc, tk, oh, ow, overlap_px, end_t), keep));
-            i += step;
-        }
-
-        let mut out_t: usize = chunks.iter().map(|(_, tk)| *tk).sum();
-        let mut out = concat_time(&chunks, b, oc, oh, ow);
-        if pad_frames > 0 {
-            let trim = pad_frames * t_ratio;
-            let keep_t = out_t.saturating_sub(trim);
-            out = slice_time(&out, b, oc, out_t, oh, ow, 0, keep_t);
-            out_t = keep_t;
-        }
+        let (oc, out_t, oh, ow) = self.decode_chunked_with_callback(
+            latents,
+            b,
+            frames,
+            h,
+            w,
+            |_, pixels, _, chunk_t, _, _| {
+                chunks.push((pixels, chunk_t));
+                Ok(())
+            },
+        )?;
+        let out = concat_time(&chunks, b, oc, oh, ow);
         Ok((out, oc, out_t, oh, ow))
     }
 

@@ -30,19 +30,26 @@ impl TransformerModel {
             self.config.arch == ModelArch::Gemma4,
         ));
         let batch = tokens.len();
-        assert!(batch > 0 && batch <= scratch.max_batch);
-        kv.ensure_capacity(&self.dev, seq, start_pos + batch)?;
-
-        self.weights
-            .token_embd
-            .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
-
+        if batch == 0 || batch > scratch.max_batch {
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "invalid batch size {batch} (expected 1..={})",
+                scratch.max_batch
+            )));
+        }
         if kv.config.dtype.uses_fwht() {
             return Err(crate::models::config::ModelError::Unsupported(format!(
                 "Standard architecture does not support rotated KV dtype {:?}; use f16 or q8",
                 kv.config.dtype
             )));
         }
+        let end_pos = start_pos.checked_add(batch).ok_or_else(|| {
+            crate::models::config::ModelError::Unsupported("sequence position overflow".into())
+        })?;
+        kv.ensure_capacity(&self.dev, seq, end_pos)?;
+
+        self.weights
+            .token_embd
+            .embed_gather_tokens(&self.dev, tokens, &scratch.residual);
         let h = self.config.hidden_size;
         let eps = self.config.rms_norm_eps;
         let q_dim = self.config.q_dim();
@@ -280,12 +287,15 @@ impl TransformerModel {
                     }
                 }
                 FfnWeights::Moe { router, experts } => {
+                    if experts.is_empty() {
+                        return Err(crate::models::config::ModelError::Unsupported(
+                            "MoE layer has zero experts".into(),
+                        ));
+                    }
+                    let tok_tmp = (batch > 1).then(|| self.dev.empty_f32(h));
                     // Process MoE token-by-token using top-k routed experts.
                     for t in 0..batch {
-                        let tok_norm = if batch == 1 {
-                            scratch.normed.clone()
-                        } else {
-                            let tmp = self.dev.empty_f32(h);
+                        let tok_norm = if let Some(tmp) = &tok_tmp {
                             unsafe {
                                 slice_last_row_kernel::launch_unchecked(
                                     &self.dev.client,
@@ -297,7 +307,9 @@ impl TransformerModel {
                                     h as u32,
                                 );
                             }
-                            tmp
+                            tmp.clone()
+                        } else {
+                            scratch.normed.clone()
                         };
                         router.linear(
                             &self.dev,
@@ -412,10 +424,15 @@ impl TransformerModel {
     ) -> Result<String> {
         let adapter = LoraAdapter::load(&self.dev, path, name, user_scale, mode, dtype)?;
         let adapter_name = adapter.name.clone();
-        if mode.is_merged()
-            && let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant
-        {
-            w.merge_lora(&self.dev, &adapter, mode)?;
+        if mode.is_merged() {
+            if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
+                w.merge_lora(&self.dev, &adapter, mode)?;
+            } else {
+                return Err(crate::models::config::ModelError::Unsupported(format!(
+                    "merged LoRA mode is not supported for {:?}",
+                    self.config.arch
+                )));
+            }
         }
         self.lora.insert(&self.dev, adapter)?;
         self.lora.active_default = Some(adapter_name.clone());
@@ -428,7 +445,11 @@ impl TransformerModel {
         {
             w.unmerge_lora();
         }
-        Ok(self.lora.remove(&self.dev, name)?.is_some())
+        let removed = self.lora.remove(&self.dev, name)?.is_some();
+        if removed && self.lora.active_default.as_deref() == Some(name) {
+            self.lora.active_default = None;
+        }
+        Ok(removed)
     }
 
     pub fn set_active_lora(
@@ -437,8 +458,16 @@ impl TransformerModel {
         mode: Option<LoraExecMode>,
     ) -> Result<()> {
         if let Some(n) = &name {
-            let m = mode
-                .unwrap_or_else(|| self.lora.get(n).map_or(LoraExecMode::Auto, |a| a.exec_mode));
+            let ad_mode = self
+                .lora
+                .get(n)
+                .ok_or_else(|| {
+                    crate::models::config::ModelError::Unsupported(format!(
+                        "LoRA adapter '{n}' is not loaded"
+                    ))
+                })?
+                .exec_mode;
+            let m = mode.unwrap_or(ad_mode);
             if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
                 if m.is_merged() {
                     if let Some(ad) = self.lora.get(n) {
@@ -447,6 +476,11 @@ impl TransformerModel {
                 } else {
                     w.unmerge_lora();
                 }
+            } else if m.is_merged() {
+                return Err(crate::models::config::ModelError::Unsupported(format!(
+                    "merged LoRA mode is not supported for {:?}",
+                    self.config.arch
+                )));
             }
             if let Some(ad) = self.lora.adapters.get_mut(n) {
                 ad.exec_mode = m;
