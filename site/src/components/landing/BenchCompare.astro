@@ -2,23 +2,33 @@
 import { withBase } from '../../lib/paths';
 
 const servingStats = [
-  { value: 1.92, decimals: 2, prefix: '', suffix: '×', label: 'C=4 vs llama-server' },
+  { value: 67.4, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B B=64' },
   { value: 62, decimals: 0, prefix: '+', suffix: '%', label: 'C=1 vs vLLM' },
   { value: 3.0, decimals: 1, prefix: '', suffix: '×', label: 'Less VRAM vs SGLang' },
-  { value: 3.07, decimals: 2, prefix: '', suffix: '×', label: 'TTFT vs llama-server' },
+  { value: 1.92, decimals: 2, prefix: '', suffix: '×', label: 'C=4 vs llama-server' },
 ];
 
 const fleetStats = [
-  { value: 1.33, decimals: 2, prefix: '', suffix: '×', label: 'Prefill vs llama.cpp' },
-  { value: 1.19, decimals: 2, prefix: '', suffix: '×', label: '.dubu vs Q8_0' },
-  { value: 1.81, decimals: 2, prefix: '', suffix: '×', label: 'DiT vs PyTorch' },
-  { value: 7.5, decimals: 1, prefix: '', suffix: '×', label: 'Cold start vs SGLang' },
+  { value: 1.67, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
+  { value: 1102, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill' },
+  { value: 7.23, decimals: 2, prefix: '', suffix: '×', label: 'MAGI-2 W8A8 DiT' },
+  { value: 50, decimals: 0, prefix: '−', suffix: '%', label: 'MiniMax-H3 VRAM' },
 ];
 
 const servingGroups = [
   {
-    host: 'NVIDIA',
-    model: 'L4 Qwen2.5-7B',
+    host: 'AMD Strix Halo',
+    model: 'Qwen4 35B A3B',
+    bars: [
+      { label: 'B=64 batch (tok/s)', delta: '67.4 peak', items: [{ name: 'B=64', val: '67.4', pct: 100, accent: true }, { name: 'B=1', val: '58.2', pct: 86.4 }] },
+      { label: 'Server C=64 (tok/s)', delta: '1.96×', items: [{ name: 'C=64', val: '51.9', pct: 100, accent: true }, { name: 'C=1', val: '26.5', pct: 51.1 }] },
+      { label: 'Resident RAM (GiB)', delta: '−47.9%', items: [{ name: 'dubu 20gb', val: '17.6', pct: 52.1, accent: true }, { name: 'Q4_K', val: '33.8', pct: 100 }] },
+      { label: 'Kernel launches', delta: '−74.4%', items: [{ name: 'graph', val: '14.1k', pct: 25.6, accent: true }, { name: 'no graph', val: '55.0k', pct: 100 }] },
+    ],
+  },
+  {
+    host: 'NVIDIA L4',
+    model: 'vs vLLM & SGLang',
     bars: [
       { label: 'C=1 tok/s', delta: '+62%', items: [{ name: 'dubu', val: '27.9', pct: 100, accent: true }, { name: 'vLLM', val: '17.2', pct: 61.6 }] },
       { label: 'C=4 shared', delta: '+30–33%', items: [{ name: 'dubu', val: '85.6', pct: 100, accent: true }, { name: 'SGLang', val: '65.9', pct: 77.0 }] },
@@ -26,43 +36,33 @@ const servingGroups = [
       { label: 'Cold start (s)', delta: '7.5× faster', items: [{ name: 'dubu', val: '25', pct: 13.3, accent: true }, { name: 'SGLang', val: '188', pct: 100 }] },
     ],
   },
-  {
-    host: 'AMD Strix Halo',
-    model: 'Gemma 4 31B',
-    bars: [
-      { label: 'C=4 shared', delta: '1.92×', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama-server', val: '10.1', pct: 52.1 }] },
-      { label: 'C=8 TTFT (s)', delta: '1.85×', items: [{ name: 'dubu', val: '6.13', pct: 54.2, accent: true }, { name: 'llama-server', val: '11.32', pct: 100 }] },
-      { label: 'C=4 TTFT (s)', delta: '3.07×', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama-server', val: '8.71', pct: 100 }] },
-      { label: 'RSS (GiB)', delta: '19× lower', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama-server', val: '12.33', pct: 100 }] },
-    ],
-  },
 ];
 
 const sameGgufBars = [
   {
-    label: 'Q8_0 prefill (tok/s)',
-    delta: '+33.1%',
+    label: 'NemoChonk 95B decode (tok/s)',
+    delta: '1.67×',
     items: [
-      { name: 'dubu', val: '265.4', pct: 100, accent: true },
-      { name: 'llama.cpp', val: '199.4', pct: 75.1 },
+      { name: 'dubu 42gb', val: '39.9', pct: 100, accent: true },
+      { name: 'MXFP4', val: '23.9', pct: 59.9 },
     ],
   },
   {
-    label: 'Q4_K_M prefill (tok/s)',
-    delta: '+31.5%',
+    label: 'Muse Glimmer 30B (GiB)',
+    delta: '−26.8%',
     items: [
-      { name: 'dubu', val: '279.4', pct: 100, accent: true },
-      { name: 'llama.cpp', val: '212.5', pct: 76.1 },
+      { name: 'dubu 20gb', val: '17.9', pct: 73.4, accent: true },
+      { name: 'Q6_K_XL', val: '24.4', pct: 100 },
     ],
   },
 ];
 
 const platformStackRows = [
-  { host: 'AMD Strix Halo', peer: 'llama.cpp', result: '1.33× prefill · 1.92× C=4' },
-  { host: 'NVIDIA L4', peer: 'vLLM / SGLang', result: '+62% C=1 · 3.0× less VRAM' },
-  { host: 'Intel GPU', peer: 'llama.cpp', result: '1.09–1.18× decode' },
-  { host: 'Apple Silicon', peer: 'llama.cpp', result: '1.00× parity' },
-  { host: 'Snapdragon X Series', peer: 'llama.cpp', result: '31B stable' },
+  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,102 pp · 58.2 t/s' },
+  { host: '2× Strix Halo', peer: 'DeepSeek V4.1', result: '19.1 t/s · USB4-RDMA' },
+  { host: 'Apple M4', peer: 'Muse Glimmer', result: '5.95 t/s · 8.97 spec' },
+  { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '5.60 t/s · +86% pp' },
+  { host: 'Intel GPU', peer: 'Muse Glimmer', result: '3.83 t/s · 35.9 pp' },
 ];
 
 const mediaStackBars = [
@@ -75,21 +75,21 @@ const mediaStackBars = [
     ],
   },
   {
-    label: 'FLUX.3 DiT (TF/s)',
-    delta: '1.50×',
+    label: 'MiniMax-H3 W8A8 (TF/s)',
+    delta: '−50% VRAM',
     items: [
-      { name: 'dubu', val: '11.73', pct: 100, accent: true },
-      { name: 'PyTorch', val: '7.83', pct: 66.8 },
+      { name: 'W8A8', val: '19.79', pct: 100, accent: true },
+      { name: 'BF16', val: '19.20', pct: 97.0 },
     ],
   },
 ];
 
 const dubuRows = [
-  { name: 'Gemma 4 31B · 28gb', col1: '+3.3 pt eval', col2: '1.19× decode', col3: '−20.8% RAM' },
-  { name: 'Gemma 4 31B · 20gb', col1: '−19.3% PPL', col2: '1.26× prefill', col3: '−7.3% GPU' },
-  { name: 'NemoChonk 95B · 42gb', col1: '1.67× decode', col2: '1.12× prefill', col3: '−28.7% RAM' },
-  { name: 'Muse Glimmer 30B · 20gb', col1: 'Beats Q6_K_XL', col2: '24 GiB fit', col3: '−26.8% RAM' },
-  { name: 'Qwen4 35B A3B · 20gb', col1: '−47.9% RAM', col2: 'SSD offload', col3: 'B=64' },
+  { name: 'Qwen4 35B A3B · 20gb', col1: '58.2 tok/s', col2: '1,102 pp512', col3: '−47.9% RAM' },
+  { name: 'NemoChonk 95B · 42gb', col1: '1.67× decode', col2: '591 pp512', col3: '−28.7% RAM' },
+  { name: 'DeepSeek V4.1 · 200gb', col1: '19.1 tok/s', col2: 'TP2 RDMA', col3: '−19.7% size' },
+  { name: 'HY4.1 Flash · 84gb', col1: '12.1 tok/s', col2: 'SSD Engram', col3: '81.4 GiB' },
+  { name: 'Muse Glimmer · 20gb', col1: 'Beats Q6_K_XL', col2: '326 pp512', col3: '−26.8% RAM' },
 ];
 ---
 
@@ -122,7 +122,7 @@ const dubuRows = [
         <div class="dk-stat-item">
           <dt>{s.label}</dt>
           <dd data-stat-num data-target={s.value} data-decimals={s.decimals} data-prefix={s.prefix} data-suffix={s.suffix}>
-            {`${s.prefix}${s.value.toFixed(s.decimals)}${s.suffix}`}
+            {`${s.prefix}${s.value.toLocaleString('en-US', { minimumFractionDigits: s.decimals, maximumFractionDigits: s.decimals })}${s.suffix}`}
           </dd>
         </div>
       ))}
@@ -133,7 +133,7 @@ const dubuRows = [
         <div class="dk-stat-item">
           <dt>{s.label}</dt>
           <dd data-stat-num data-target={s.value} data-decimals={s.decimals} data-prefix={s.prefix} data-suffix={s.suffix}>
-            {`${s.prefix}${s.value.toFixed(s.decimals)}${s.suffix}`}
+            {`${s.prefix}${s.value.toLocaleString('en-US', { minimumFractionDigits: s.decimals, maximumFractionDigits: s.decimals })}${s.suffix}`}
           </dd>
         </div>
       ))}
@@ -206,8 +206,8 @@ const dubuRows = [
             <div class="dk-ratio-list" role="list">
               <div class="dk-ratio-head" aria-hidden="true">
                 <span>Platform</span>
-                <span>vs</span>
-                <span>dubu</span>
+                <span>Model</span>
+                <span>Result</span>
               </div>
               {platformStackRows.map((row) => (
                 <div class="dk-ratio-row" role="listitem">
