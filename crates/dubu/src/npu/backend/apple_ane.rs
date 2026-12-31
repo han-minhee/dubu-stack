@@ -518,11 +518,21 @@ pub mod macos_coreml {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct ResidentWeightKey {
+        ptr: usize,
         cols: usize,
         rows: usize,
         len: usize,
         h0: u64,
         h1: u64,
+    }
+
+    fn resident_weight_key_matches_header(
+        key: ResidentWeightKey,
+        w: &[u16],
+        cols: usize,
+        rows: usize,
+    ) -> bool {
+        key.ptr == w.as_ptr() as usize && key.cols == cols && key.rows == rows && key.len == w.len()
     }
 
     fn resident_weight_key(w: &[u16], cols: usize, rows: usize) -> ResidentWeightKey {
@@ -549,6 +559,7 @@ pub mod macos_coreml {
             h1 = (h1 ^ word.rotate_left(23)).wrapping_mul(0x94d0_49bb_1331_11eb);
         }
         ResidentWeightKey {
+            ptr: w.as_ptr() as usize,
             cols,
             rows,
             len: w.len(),
@@ -560,6 +571,7 @@ pub mod macos_coreml {
     struct AnePlanHandle {
         raw: *mut DubuAneCompiledPlan,
         resident_w: Option<ResidentWeightKey>,
+        resident_run_id: Option<u64>,
     }
 
     struct AnePlanSlot {
@@ -808,6 +820,7 @@ pub mod macos_coreml {
                 handle: Mutex::new(AnePlanHandle {
                     raw,
                     resident_w: None,
+                    resident_run_id: None,
                 }),
                 surface_op: Mutex::new(()),
             });
@@ -867,6 +880,7 @@ pub mod macos_coreml {
                     .lock()
                     .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
                 h.resident_w = None;
+                h.resident_run_id = None;
                 h.raw
             };
             let mut out = vec![0u16; batch * rows];
@@ -900,19 +914,51 @@ pub mod macos_coreml {
             cols: usize,
             rows: usize,
         ) -> Result<()> {
+            self.run_tile_f32_f16_into_inner(x_f32, w_kn_f16, out, batch, cols, rows, None)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_tile_f32_f16_into_inner(
+            &self,
+            x_f32: &[f32],
+            w_kn_f16: &[u16],
+            out: &mut [f32],
+            batch: usize,
+            cols: usize,
+            rows: usize,
+            tile_run_id: Option<u64>,
+        ) -> Result<()> {
+            // Avoid hashing large single-shot weights across distinct layers on M=1-tile prefills;
+            // multi-M-tile loops authenticate consecutive M-tiles via `tile_run_id` under `_op`.
+            const MAX_AUTO_HASH_ELEMS: usize = 4 * 1024 * 1024;
             let plan = self.get_or_compile_plan(batch, cols, rows, false)?;
             let _op = plan
                 .surface_op
                 .lock()
                 .map_err(|_| NpuError::ExecutionFailed("ANE surface mutex poisoned".into()))?;
-            let w_key = resident_weight_key(w_kn_f16, cols, rows);
-            let (raw, resident) = {
+            let (raw, run_hit, header_match, prev_key) = {
                 let h = plan
                     .handle
                     .lock()
                     .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
-                (h.raw, h.resident_w == Some(w_key))
+                let rhit = tile_run_id.is_some() && h.resident_run_id == tile_run_id;
+                let matched = !rhit
+                    && h.resident_w.is_some_and(|k| {
+                        resident_weight_key_matches_header(k, w_kn_f16, cols, rows)
+                    });
+                (h.raw, rhit, matched, h.resident_w)
             };
+            let computed_key = if run_hit {
+                None
+            } else if tile_run_id.is_none()
+                && (header_match || w_kn_f16.len() <= MAX_AUTO_HASH_ELEMS)
+            {
+                Some(resident_weight_key(w_kn_f16, cols, rows))
+            } else {
+                None
+            };
+            let resident =
+                run_hit || (header_match && prev_key == computed_key && computed_key.is_some());
             let mut err_buf = [0 as core::ffi::c_char; 512];
             let t_ane = std::time::Instant::now();
             // SAFETY: caller verified slice bounds; `_op` serializes IOSurface access.
@@ -940,6 +986,7 @@ pub mod macos_coreml {
             if rc != 0 && resident {
                 if let Ok(mut h) = plan.handle.lock() {
                     h.resident_w = None;
+                    h.resident_run_id = None;
                 }
                 used_resident = false;
                 // SAFETY: fall back once to full W0 upload after a resident-W error.
@@ -957,6 +1004,7 @@ pub mod macos_coreml {
             if rc != 0 {
                 if let Ok(mut h) = plan.handle.lock() {
                     h.resident_w = None;
+                    h.resident_run_id = None;
                 }
                 return Err(NpuError::ExecutionFailed(format!(
                     "ANE gemm_f32_with_f16_weights failed: {}",
@@ -964,7 +1012,8 @@ pub mod macos_coreml {
                 )));
             }
             if !used_resident && let Ok(mut h) = plan.handle.lock() {
-                h.resident_w = Some(w_key);
+                h.resident_w = computed_key;
+                h.resident_run_id = tile_run_id;
             }
             if crate::npu::backend::npu_profile_enabled() {
                 let us = t_ane.elapsed().as_micros() as u64;
@@ -1072,27 +1121,41 @@ pub mod macos_coreml {
             let k_tiles = super::ane_tile_ranges(cols, super::ANE_MAX_SURFACE_DIM);
             let n_tiles = super::ane_tile_ranges(rows, super::ANE_MAX_SURFACE_DIM);
             let mut out = vec![0.0f32; batch * rows];
-            for &(m0, m_len) in &m_tiles {
-                for &(k0, k_len) in &k_tiles {
-                    let x_sub: &[f32] = if k0 == 0 && k_len == cols {
-                        &x_f32[m0 * cols..(m0 + m_len) * cols]
+            // Iterate `k -> n -> m` so consecutive M-tiles of the same `(k_len, n_len)` plan
+            // reuse the already-populated `w0` IOSurface with zero hashing.
+            for &(k0, k_len) in &k_tiles {
+                for &(n0, n_len) in &n_tiles {
+                    let w_sub: &[u16] = if n0 == 0 && n_len == rows {
+                        &w_kn_f16[k0 * rows..(k0 + k_len) * rows]
                     } else {
                         AneConversionScratch::copy_tile_into(
-                            x_scratch, x_f32, cols, m0, m_len, k0, k_len,
+                            w_scratch, w_kn_f16, rows, k0, k_len, n0, n_len,
                         );
-                        x_scratch.as_slice()
+                        w_scratch.as_slice()
                     };
-                    for &(n0, n_len) in &n_tiles {
-                        let w_sub: &[u16] = if n0 == 0 && n_len == rows {
-                            &w_kn_f16[k0 * rows..(k0 + k_len) * rows]
+                    static NEXT_TILE_RUN_ID: core::sync::atomic::AtomicU64 =
+                        core::sync::atomic::AtomicU64::new(1);
+                    let run_id =
+                        NEXT_TILE_RUN_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    for &(m0, m_len) in &m_tiles {
+                        let x_sub: &[f32] = if k0 == 0 && k_len == cols {
+                            &x_f32[m0 * cols..(m0 + m_len) * cols]
                         } else {
                             AneConversionScratch::copy_tile_into(
-                                w_scratch, w_kn_f16, rows, k0, k_len, n0, n_len,
+                                x_scratch, x_f32, cols, m0, m_len, k0, k_len,
                             );
-                            w_scratch.as_slice()
+                            x_scratch.as_slice()
                         };
                         AneConversionScratch::resize_zeroed(y_scratch, m_len * n_len);
-                        self.run_tile_f32_f16_into(x_sub, w_sub, y_scratch, m_len, k_len, n_len)?;
+                        self.run_tile_f32_f16_into_inner(
+                            x_sub,
+                            w_sub,
+                            y_scratch,
+                            m_len,
+                            k_len,
+                            n_len,
+                            Some(run_id),
+                        )?;
                         for r in 0..m_len {
                             let dst_off = (m0 + r) * rows + n0;
                             let src_off = r * n_len;
