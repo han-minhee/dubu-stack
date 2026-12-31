@@ -10,6 +10,8 @@ use crate::objects::representation::PlacementUnit;
 pub enum ObjectError {
     #[error("duplicate object id {0:?}")]
     DuplicateObject(ObjectId),
+    #[error("duplicate object key {0:?}")]
+    DuplicateKey(ObjectKey),
     #[error("unknown object id {0:?}")]
     UnknownObject(ObjectId),
     #[error("refinement {obj:?} references missing base object {base:?}")]
@@ -42,6 +44,9 @@ impl ObjectCatalog {
     pub fn register(&mut self, unit: PlacementUnit) -> Result<(), ObjectError> {
         if self.units.contains_key(&unit.id) {
             return Err(ObjectError::DuplicateObject(unit.id));
+        }
+        if self.by_key.contains_key(&unit.key) {
+            return Err(ObjectError::DuplicateKey(unit.key));
         }
         if unit.allow_storage_spill && !unit.key.default_allow_storage_spill() {
             return Err(ObjectError::SpillForbidden(unit.id));

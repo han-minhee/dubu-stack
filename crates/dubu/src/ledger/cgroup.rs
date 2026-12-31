@@ -45,8 +45,17 @@ impl Default for PageCacheBudgetController {
 
 impl PageCacheBudgetController {
     pub fn new(sample_interval_ms: u64, high_watermark: f64, low_watermark: f64) -> Self {
-        let hi = high_watermark.clamp(0.50, 0.98);
-        let lo = low_watermark.clamp(0.20, hi - 0.05);
+        let hi = if high_watermark.is_finite() {
+            high_watermark.clamp(0.50, 0.98)
+        } else {
+            0.85
+        };
+        let lo_bound = (hi - 0.05).max(0.20);
+        let lo = if low_watermark.is_finite() {
+            low_watermark.clamp(0.20, lo_bound)
+        } else {
+            0.70_f64.clamp(0.20, lo_bound)
+        };
         Self {
             sample_interval_ms: sample_interval_ms.max(100),
             high_watermark: hi,

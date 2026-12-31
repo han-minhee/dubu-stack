@@ -96,8 +96,13 @@ impl BootstrapPeer {
     }
 }
 
+fn frame_len_u32(len: usize) -> Result<u32> {
+    u32::try_from(len).map_err(|_| DistError::Protocol(format!("frame length {len} exceeds u32")))
+}
+
 fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
-    stream.write_all(&(data.len() as u32).to_le_bytes())?;
+    let len = frame_len_u32(data.len())?;
+    stream.write_all(&len.to_le_bytes())?;
     stream.write_all(data)?;
     stream.flush()?;
     Ok(())
@@ -118,7 +123,42 @@ fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>> {
 /// Persistent TCP control channels retained from bootstrap for long-timeout barriers.
 pub struct BootstrapCtrl {
     rank: usize,
+    world_size: usize,
     streams: Mutex<Vec<TcpStream>>,
+}
+
+fn decode_all_gather_payload(payload: &[u8], world_size: usize) -> Result<Vec<Vec<u8>>> {
+    if payload.len() < 4 {
+        return Err(DistError::Protocol(
+            "truncated all_gather_bytes payload".into(),
+        ));
+    }
+    let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    if n != world_size || n > (payload.len() - 4) / 4 {
+        return Err(DistError::Protocol(format!(
+            "invalid all_gather_bytes item count {n} for world_size {world_size} / payload {}",
+            payload.len()
+        )));
+    }
+    let mut off = 4usize;
+    let mut items = Vec::with_capacity(n);
+    for _ in 0..n {
+        if payload.len() < off + 4 {
+            return Err(DistError::Protocol(
+                "truncated all_gather_bytes item".into(),
+            ));
+        }
+        let len = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if payload.len() < off + len {
+            return Err(DistError::Protocol(
+                "truncated all_gather_bytes data".into(),
+            ));
+        }
+        items.push(payload[off..off + len].to_vec());
+        off += len;
+    }
+    Ok(items)
 }
 
 impl BootstrapCtrl {
@@ -194,31 +234,7 @@ impl BootstrapCtrl {
             stream.set_read_timeout(Some(io_timeout))?;
             let payload = read_frame(stream)?;
             stream.set_read_timeout(None)?;
-            if payload.len() < 4 {
-                return Err(DistError::Protocol(
-                    "truncated all_gather_bytes payload".into(),
-                ));
-            }
-            let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-            let mut off = 4usize;
-            let mut items = Vec::with_capacity(n);
-            for _ in 0..n {
-                if payload.len() < off + 4 {
-                    return Err(DistError::Protocol(
-                        "truncated all_gather_bytes item".into(),
-                    ));
-                }
-                let len = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
-                if payload.len() < off + len {
-                    return Err(DistError::Protocol(
-                        "truncated all_gather_bytes data".into(),
-                    ));
-                }
-                items.push(payload[off..off + len].to_vec());
-                off += len;
-            }
-            Ok(items)
+            decode_all_gather_payload(&payload, self.world_size)
         } else {
             Ok(vec![local.to_vec()])
         }
@@ -355,6 +371,7 @@ pub fn exchange_peers_with_ctrl(
             ordered,
             BootstrapCtrl {
                 rank,
+                world_size,
                 streams: Mutex::new(conns),
             },
         ))
@@ -402,6 +419,7 @@ pub fn exchange_peers_with_ctrl(
             ordered,
             BootstrapCtrl {
                 rank,
+                world_size,
                 streams: Mutex::new(vec![stream]),
             },
         ))
@@ -547,5 +565,42 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn bootstrap_write_frame_rejects_length_above_u32_max() {
+        assert_eq!(frame_len_u32(16).unwrap(), 16);
+        if let Some(too_big) = (u32::MAX as usize).checked_add(1) {
+            assert!(matches!(
+                frame_len_u32(too_big),
+                Err(DistError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn bootstrap_all_gather_rejects_oversized_item_count_before_alloc() {
+        assert!(matches!(
+            decode_all_gather_payload(&0xFFFF_FFFFu32.to_le_bytes(), 2),
+            Err(DistError::Protocol(_))
+        ));
+        assert!(matches!(
+            decode_all_gather_payload(&2u32.to_le_bytes(), 1),
+            Err(DistError::Protocol(_))
+        ));
+        assert!(matches!(
+            decode_all_gather_payload(&[], 2),
+            Err(DistError::Protocol(_))
+        ));
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&2u32.to_le_bytes());
+        valid.extend_from_slice(&1u32.to_le_bytes());
+        valid.push(b'a');
+        valid.extend_from_slice(&1u32.to_le_bytes());
+        valid.push(b'b');
+        assert_eq!(
+            decode_all_gather_payload(&valid, 2).unwrap(),
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
     }
 }

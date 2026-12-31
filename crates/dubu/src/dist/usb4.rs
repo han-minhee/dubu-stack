@@ -11,9 +11,10 @@ use usb4_rdma_core::{
 use crate::dist::bootstrap::{BootstrapCtrl, BootstrapPeer, exchange_peers_with_ctrl};
 use crate::dist::{
     AtomicCommStats, CommBackend, CommStats, DistError, NodeCapability, Result, WireDType,
-    add_wire_floats, decode_cmd_frame_len, encode_argmax_pair, pack_argmax_batch, pack_wire_floats,
-    peer_slot_layout, peer_slot_offset, reduce_argmax_batch, reduce_argmax_pair,
-    sum_bf16_slices_to_bf16, unpack_wire_floats, validate_argmax_batch, wire_elem_bytes,
+    add_wire_floats, decode_cmd_frame_len, encode_argmax_pair, pack_and_round_wire_floats_in_place,
+    pack_argmax_batch, pack_wire_floats, peer_slot_layout, peer_slot_offset, reduce_argmax_batch,
+    reduce_argmax_pair, sum_bf16_slices_to_bf16, unpack_wire_floats, validate_argmax_batch,
+    wire_elem_bytes,
 };
 
 mod comm_impl;
@@ -23,6 +24,88 @@ const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
 const STANDING_IMM_RECVS: u32 = 6;
 const STANDING_IMM_REFILL_AT: u32 = 3;
+const DEFAULT_SPIN_US: u64 = 100;
+const DEFAULT_IDLE_SLEEP_US: u64 = 500;
+const MAX_SPIN_US: u64 = 50_000;
+const MAX_IDLE_SLEEP_US: u64 = 10_000;
+
+#[inline]
+fn parse_micros(raw: Option<&str>, default_us: u64, min_us: u64, max_us: u64) -> u64 {
+    let value = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default_us);
+    value.clamp(min_us, max_us)
+}
+
+#[inline]
+fn env_duration_micros(name: &str, default_us: u64, min_us: u64, max_us: u64) -> Duration {
+    let raw = std::env::var(name).ok();
+    Duration::from_micros(parse_micros(raw.as_deref(), default_us, min_us, max_us))
+}
+
+#[inline]
+fn resolve_spin_budget() -> Duration {
+    static CACHED: OnceLock<Duration> = OnceLock::new();
+    *CACHED
+        .get_or_init(|| env_duration_micros("DUBU_USB4_SPIN_US", DEFAULT_SPIN_US, 0, MAX_SPIN_US))
+}
+
+#[inline]
+fn resolve_idle_sleep() -> Duration {
+    static CACHED: OnceLock<Duration> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        env_duration_micros(
+            "DUBU_USB4_IDLE_SLEEP_US",
+            DEFAULT_IDLE_SLEEP_US,
+            50,
+            MAX_IDLE_SLEEP_US,
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffAction {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+#[inline]
+fn escalating_backoff(elapsed: Duration, spin_budget: Duration) -> BackoffAction {
+    if elapsed < spin_budget {
+        return BackoffAction::Spin;
+    }
+    let over = elapsed - spin_budget;
+    if over < Duration::from_micros(25) {
+        BackoffAction::Yield
+    } else if over < Duration::from_millis(1) {
+        BackoffAction::Sleep(Duration::from_micros(50))
+    } else if over < Duration::from_millis(5) {
+        BackoffAction::Sleep(Duration::from_micros(200))
+    } else {
+        BackoffAction::Sleep(Duration::from_micros(500))
+    }
+}
+
+#[inline]
+fn validate_slot_capacity(eff_cap: usize, payload_bytes: usize, op: &str) -> Result<()> {
+    if payload_bytes > eff_cap {
+        return Err(DistError::InvalidArg(format!(
+            "{op} payload {payload_bytes} exceeds recv slot {eff_cap}"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn decrement_posted_imm_recv(counter: &AtomicU32) -> Result<u32> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            (cur > 0).then(|| cur - 1)
+        })
+        .map(|prev| prev - 1)
+        .map_err(|_| DistError::Protocol("usb4 imm recv underflow: posted counter is zero".into()))
+}
 
 #[inline]
 fn resolve_standing_imm_watermarks() -> (u32, u32) {
@@ -461,5 +544,89 @@ mod tests {
         assert!(is_send_opcode(WcOpcode::RdmaRead));
         assert!(!is_send_opcode(WcOpcode::Recv));
         assert!(!is_send_opcode(WcOpcode::RecvRdmaWithImm));
+    }
+
+    #[test]
+    fn usb4_slot_capacity_guard_rejects_zero_and_sub_element_slots() {
+        assert_eq!(peer_slot_layout(0, 0, 2), (0, 0));
+        assert!(matches!(
+            validate_slot_capacity(0, wire_elem_bytes(WireDType::Bf16), "all_reduce_sum_f32"),
+            Err(DistError::InvalidArg(_))
+        ));
+        assert_eq!(peer_slot_layout(8, 8, 8).1, 0);
+        assert!(matches!(
+            validate_slot_capacity(0, 8, "all_reduce_argmax"),
+            Err(DistError::InvalidArg(_))
+        ));
+        assert!(validate_slot_capacity(8, 8, "all_reduce_argmax").is_ok());
+        assert!(validate_slot_capacity(4, 2, "all_reduce_sum_f32").is_ok());
+    }
+
+    #[test]
+    fn imm_recv_counter_rejects_underflow_without_wrapping() {
+        let counter = AtomicU32::new(0);
+        assert!(matches!(
+            decrement_posted_imm_recv(&counter),
+            Err(DistError::Protocol(_))
+        ));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        counter.store(2, Ordering::Relaxed);
+        assert_eq!(decrement_posted_imm_recv(&counter).unwrap(), 1);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert_eq!(decrement_posted_imm_recv(&counter).unwrap(), 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            decrement_posted_imm_recv(&counter),
+            Err(DistError::Protocol(_))
+        ));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn poll_backoff_defaults_escalate_and_cap() {
+        assert_eq!(parse_micros(None, DEFAULT_SPIN_US, 0, MAX_SPIN_US), 100);
+        assert_eq!(
+            parse_micros(Some("250"), DEFAULT_SPIN_US, 0, MAX_SPIN_US),
+            250
+        );
+        assert_eq!(
+            parse_micros(Some("bad"), DEFAULT_SPIN_US, 0, MAX_SPIN_US),
+            100
+        );
+        assert_eq!(
+            parse_micros(Some("999999"), DEFAULT_SPIN_US, 0, MAX_SPIN_US),
+            MAX_SPIN_US
+        );
+        assert_eq!(
+            parse_micros(None, DEFAULT_IDLE_SLEEP_US, 50, MAX_IDLE_SLEEP_US),
+            500
+        );
+
+        let budget = Duration::from_micros(DEFAULT_SPIN_US);
+        assert_eq!(
+            escalating_backoff(Duration::from_micros(99), budget),
+            BackoffAction::Spin
+        );
+        assert_eq!(
+            escalating_backoff(Duration::from_micros(100), budget),
+            BackoffAction::Yield
+        );
+        assert_eq!(
+            escalating_backoff(Duration::from_micros(150), budget),
+            BackoffAction::Sleep(Duration::from_micros(50))
+        );
+        assert_eq!(
+            escalating_backoff(Duration::from_millis(2), budget),
+            BackoffAction::Sleep(Duration::from_micros(200))
+        );
+        assert_eq!(
+            escalating_backoff(Duration::from_millis(10), budget),
+            BackoffAction::Sleep(Duration::from_micros(500))
+        );
+        assert_eq!(
+            escalating_backoff(Duration::from_secs(1), budget),
+            BackoffAction::Sleep(Duration::from_micros(500))
+        );
     }
 }

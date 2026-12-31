@@ -695,3 +695,36 @@ fn heterogeneous_3_node_future_cluster_and_calibrated_link_selection() {
         ParallelMode::PipelineParallel
     );
 }
+
+#[test]
+fn pack_and_round_in_place_matches_out_of_place_and_nan_bits() {
+    let src = vec![
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.5,
+        std::f32::consts::PI,
+        1e-6,
+        65504.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x3F80_8000),
+        f32::from_bits(0x3F81_8000),
+    ];
+    for wire in [WireDType::F32, WireDType::Bf16] {
+        let nbytes = src.len() * wire_elem_bytes(wire);
+        let mut dst_ref = vec![0u8; nbytes];
+        let mut rounded_ref = vec![0.0f32; src.len()];
+        pack_and_round_wire_floats(&src, wire, &mut dst_ref, &mut rounded_ref);
+
+        let mut data = src.clone();
+        let mut dst = vec![0u8; nbytes];
+        pack_and_round_wire_floats_in_place(&mut data, wire, &mut dst);
+        assert_eq!(dst, dst_ref);
+        for (got, want) in data.iter().zip(rounded_ref.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+}

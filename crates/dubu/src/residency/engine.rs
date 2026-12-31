@@ -32,6 +32,11 @@ pub enum ResidencyError {
     Alloc(#[from] AllocError),
     #[error("format conversion failed: {0}")]
     ConversionFailed(String),
+    #[error("physical alloc {phys_id:?} already has a live alias in domain {domain:?}")]
+    DuplicateAlias {
+        phys_id: PhysicalAllocId,
+        domain: AllocDomainId,
+    },
 }
 
 /// Optional lossless decompression or layout conversion hook (e.g., GPU rANS decode).
@@ -194,7 +199,7 @@ impl ResidencyEngine {
         let phys_id = PhysicalAllocId(self.next_phys_alloc_id);
         self.next_phys_alloc_id += 1;
 
-        let _receipt = ledger.try_reserve(&ReservationTxn::new().push(
+        let receipt = ledger.try_reserve(&ReservationTxn::new().push(
             ReservationOp::AllocatePhysical {
                 phys_id,
                 domain,
@@ -202,6 +207,7 @@ impl ResidencyEngine {
                 kind,
             },
         ))?;
+        ledger.forget_receipt(&receipt);
 
         let offset = match self.allocator.allocate(domain, len, alignment) {
             Ok(off) => off,
@@ -264,17 +270,28 @@ impl ResidencyEngine {
             ));
         }
         let phys_id = src.phys_alloc_id;
+        if self
+            .instances
+            .values()
+            .any(|s| s.phys_alloc_id == phys_id && s.domain == alias_domain)
+        {
+            return Err(ResidencyError::DuplicateAlias {
+                phys_id,
+                domain: alias_domain,
+            });
+        }
         let obj = src.obj;
         let byte_offset = src.byte_offset;
         let len = src.len;
         let pinned = src.pinned;
         let refines_base = src.refines_base;
 
-        let _receipt =
+        let receipt =
             ledger.try_reserve(&ReservationTxn::new().push(ReservationOp::AttachAlias {
                 phys_id,
                 domain: alias_domain,
             }))?;
+        ledger.forget_receipt(&receipt);
 
         let id = self.next_instance_id;
         self.next_instance_id += 1;
@@ -487,7 +504,9 @@ impl ResidencyEngine {
             let candidates: Vec<CacheEntryMeta> = self
                 .instances
                 .values()
-                .filter(|s| s.domain == domain && s.state == InstanceState::Resident)
+                .filter(|s| {
+                    s.domain == domain && s.state == InstanceState::Resident && s.owns_pool_slot
+                })
                 .map(|s| CacheEntryMeta {
                     inst: s.inst,
                     freq_score: s.freq_score,
@@ -502,15 +521,33 @@ impl ResidencyEngine {
             let Some(victim) = self.policy.select_victim(&candidates) else {
                 break;
             };
-            let v_len = self.instances.get(&victim.id).map_or(0, |s| s.len);
+            let before = self
+                .allocator
+                .stats(domain)
+                .map_or(0, |s| s.allocated_bytes);
             if self.retire_instance(victim) {
                 self.stats.evictions += 1;
-                evicted_bytes = evicted_bytes.saturating_add(v_len);
+                let _ = self.poll_reclaim(hal, ledger);
+                let after = self
+                    .allocator
+                    .stats(domain)
+                    .map_or(0, |s| s.allocated_bytes);
+                let reclaimed = before.saturating_sub(after);
+                evicted_bytes = evicted_bytes.saturating_add(reclaimed);
             } else {
                 break;
             }
         }
+        let before = self
+            .allocator
+            .stats(domain)
+            .map_or(0, |s| s.allocated_bytes);
         let _ = self.poll_reclaim(hal, ledger);
+        let after = self
+            .allocator
+            .stats(domain)
+            .map_or(0, |s| s.allocated_bytes);
+        evicted_bytes = evicted_bytes.saturating_add(before.saturating_sub(after));
         Ok(evicted_bytes)
     }
 

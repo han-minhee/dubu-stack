@@ -2,14 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::hal::{HalProgress, StorageIoCompletion, StoragePathKind};
-use crate::ledger::{AllocationKind, BudgetLedger};
+use crate::ledger::{AllocationKind, BudgetLedger, PhysicalAllocId, ReservationOp, ReservationTxn};
 use crate::objects::{
-    AccessMode, FenceToken, LayoutEncoding, ObjectCatalog, ObjectId, ObjectKey, PlacementUnit,
-    QueueId, RefinesDependency, Representation,
+    AccessMode, FenceToken, InstanceRef, LayoutEncoding, ObjectCatalog, ObjectId, ObjectKey,
+    PlacementUnit, QueueId, RefinesDependency, Representation,
 };
-use crate::topo::{AllocDomainId, ProvenanceTag, strix_halo_128gb};
+use crate::topo::{AllocDomainId, BackingGroupId, ProvenanceTag, strix_halo_128gb};
 
+use crate::residency::allocator::PoolAllocator;
 use crate::residency::engine::{CompletionOutcome, ResidencyEngine, ResidencyError};
+use crate::residency::retire::{RetireQueue, RetiredSlot};
 
 struct FakeProgress {
     completed: Mutex<BTreeMap<QueueId, u64>>,
@@ -312,4 +314,332 @@ fn stale_cqe_dropped_and_refinement_evicts_before_base() {
     assert_eq!(outcome, CompletionOutcome::StaleDropped(restore_inst));
     assert_eq!(eng.stats().stale_cqes_dropped, 1);
     assert_eq!(eng.poll_reclaim(&hal, &mut ledger).reclaimed_slots, 1);
+}
+
+#[test]
+fn failed_pool_free_keeps_slot_pending_and_ledger_charged() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let domain = AllocDomainId(0);
+    let phys = PhysicalAllocId(42);
+    ledger
+        .try_reserve(
+            &ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id: phys,
+                domain,
+                bytes: 4096,
+                kind: AllocationKind::Weight,
+            }),
+        )
+        .unwrap();
+
+    let mut alloc = PoolAllocator::new();
+    alloc.register_domain(domain, 4096);
+    let mut queue = RetireQueue::new();
+    queue.push(RetiredSlot {
+        inst: InstanceRef {
+            id: 1,
+            generation: 1,
+        },
+        phys_alloc_id: phys,
+        domain,
+        byte_offset: 0,
+        len: 4096,
+        owns_pool_slot: true,
+        last_use_fences: Vec::new(),
+        inflight_io_refs: 0,
+        max_fence_epoch: 0,
+    });
+
+    let hal = FakeProgress::new();
+    let stats = queue.poll_reclaim(&hal, &mut alloc, &mut ledger);
+    assert_eq!(stats.reclaimed_slots, 0);
+    assert_eq!(stats.reclaimed_bytes, 0);
+    assert_eq!(stats.still_pending, 1);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        ledger
+            .backing_snapshot(BackingGroupId(0))
+            .unwrap()
+            .total_used_bytes,
+        4096
+    );
+    assert_eq!(
+        ledger.domain_snapshot(domain).unwrap().alloc_bytes_used,
+        4096
+    );
+    ledger.verify_invariants().unwrap();
+    alloc.verify_conservation().unwrap();
+}
+
+#[test]
+fn duplicate_uma_alias_is_rejected_and_owner_retire_defers_pool_free() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let mut catalog = ObjectCatalog::new();
+    let obj = ObjectId(1);
+    catalog
+        .register(unit(
+            1,
+            ObjectKey::DenseProjection {
+                layer: 0,
+                proj_hash: 1,
+                tp_rank: 0,
+            },
+            1 << 20,
+        ))
+        .unwrap();
+    let mut eng = ResidencyEngine::new(&graph);
+    let owner = eng
+        .allocate_resident(
+            obj,
+            AllocDomainId(0),
+            1 << 20,
+            4096,
+            AllocationKind::Weight,
+            false,
+            &catalog,
+            &mut ledger,
+        )
+        .unwrap();
+    let alias1 = eng
+        .register_resident_uma_alias(owner, AllocDomainId(1), &graph, &mut ledger)
+        .unwrap();
+    assert_ne!(alias1, owner);
+
+    let err = eng
+        .register_resident_uma_alias(owner, AllocDomainId(1), &graph, &mut ledger)
+        .unwrap_err();
+    assert!(matches!(err, ResidencyError::DuplicateAlias { .. }));
+    assert_eq!(
+        ledger
+            .backing_snapshot(BackingGroupId(0))
+            .unwrap()
+            .total_used_bytes,
+        1 << 20
+    );
+    assert_eq!(
+        ledger
+            .domain_snapshot(AllocDomainId(1))
+            .unwrap()
+            .total_used_bytes,
+        1 << 20
+    );
+
+    let alias2 = eng
+        .register_resident_uma_alias(owner, AllocDomainId(2), &graph, &mut ledger)
+        .unwrap();
+    assert_ne!(alias2, alias1);
+    assert_ne!(alias2, owner);
+    ledger.verify_invariants().unwrap();
+
+    let hal = FakeProgress::new();
+    assert!(eng.retire_instance(owner));
+    let r = eng.poll_reclaim(&hal, &mut ledger);
+    assert_eq!(r.reclaimed_slots, 0);
+    assert_eq!(r.still_pending, 1);
+    assert_eq!(
+        eng.allocator()
+            .stats(AllocDomainId(0))
+            .unwrap()
+            .allocated_bytes,
+        1 << 20
+    );
+    assert_eq!(
+        ledger
+            .domain_snapshot(AllocDomainId(0))
+            .unwrap()
+            .total_used_bytes,
+        1 << 20
+    );
+    assert!(eng.is_resident_in_accessible_domain(obj, AllocDomainId(1), &graph));
+    assert!(eng.is_resident_in_accessible_domain(obj, AllocDomainId(2), &graph));
+    ledger.verify_invariants().unwrap();
+
+    assert!(eng.retire_instance(alias1));
+    let r = eng.poll_reclaim(&hal, &mut ledger);
+    assert_eq!(r.reclaimed_slots, 1);
+    assert_eq!(r.still_pending, 1);
+    assert_eq!(
+        ledger
+            .domain_snapshot(AllocDomainId(1))
+            .unwrap()
+            .total_used_bytes,
+        0
+    );
+    assert_eq!(
+        ledger
+            .backing_snapshot(BackingGroupId(0))
+            .unwrap()
+            .total_used_bytes,
+        1 << 20
+    );
+    assert_eq!(
+        eng.allocator()
+            .stats(AllocDomainId(0))
+            .unwrap()
+            .allocated_bytes,
+        1 << 20
+    );
+    ledger.verify_invariants().unwrap();
+
+    assert!(eng.retire_instance(alias2));
+    let r = eng.poll_reclaim(&hal, &mut ledger);
+    assert_eq!(r.reclaimed_slots, 1);
+    assert_eq!(r.still_pending, 1);
+    assert_eq!(
+        ledger
+            .domain_snapshot(AllocDomainId(2))
+            .unwrap()
+            .total_used_bytes,
+        0
+    );
+    assert_eq!(
+        eng.allocator()
+            .stats(AllocDomainId(0))
+            .unwrap()
+            .allocated_bytes,
+        1 << 20
+    );
+    ledger.verify_invariants().unwrap();
+
+    let r = eng.poll_reclaim(&hal, &mut ledger);
+    assert_eq!(r.reclaimed_slots, 1);
+    assert_eq!(r.reclaimed_bytes, 1 << 20);
+    assert_eq!(r.still_pending, 0);
+    assert_eq!(
+        eng.allocator()
+            .stats(AllocDomainId(0))
+            .unwrap()
+            .allocated_bytes,
+        0
+    );
+    assert_eq!(
+        ledger
+            .backing_snapshot(BackingGroupId(0))
+            .unwrap()
+            .total_used_bytes,
+        0
+    );
+    assert_eq!(
+        ledger
+            .domain_snapshot(AllocDomainId(0))
+            .unwrap()
+            .total_used_bytes,
+        0
+    );
+    eng.allocator().verify_conservation().unwrap();
+    ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn evict_for_bytes_does_not_count_pending_fence_victim() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let mut catalog = ObjectCatalog::new();
+    let obj = ObjectId(1);
+    catalog
+        .register(unit(
+            1,
+            ObjectKey::DenseProjection {
+                layer: 0,
+                proj_hash: 1,
+                tp_rank: 0,
+            },
+            4096,
+        ))
+        .unwrap();
+    let mut eng = ResidencyEngine::new(&graph);
+    let inst = eng
+        .allocate_resident(
+            obj,
+            AllocDomainId(0),
+            4096,
+            4096,
+            AllocationKind::Weight,
+            false,
+            &catalog,
+            &mut ledger,
+        )
+        .unwrap();
+    let q = QueueId(0);
+    eng.stamp_use(
+        inst,
+        FenceToken {
+            queue_id: q,
+            value: 5,
+        },
+    );
+    let hal = FakeProgress::new();
+    let freed = eng
+        .evict_for_bytes(AllocDomainId(0), 4096, &hal, &mut ledger)
+        .unwrap();
+    assert_eq!(freed, 0);
+    assert_eq!(eng.stats().retired_pending, 1);
+    assert_eq!(
+        eng.allocator()
+            .stats(AllocDomainId(0))
+            .unwrap()
+            .allocated_bytes,
+        4096
+    );
+    ledger.verify_invariants().unwrap();
+
+    hal.advance(q, 5);
+    let r = eng.poll_reclaim(&hal, &mut ledger);
+    assert_eq!(r.reclaimed_bytes, 4096);
+    assert_eq!(
+        eng.allocator()
+            .stats(AllocDomainId(0))
+            .unwrap()
+            .allocated_bytes,
+        0
+    );
+    ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn evict_for_bytes_does_not_count_alias_views() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let mut catalog = ObjectCatalog::new();
+    let obj = ObjectId(1);
+    catalog
+        .register(unit(
+            1,
+            ObjectKey::DenseProjection {
+                layer: 0,
+                proj_hash: 1,
+                tp_rank: 0,
+            },
+            4096,
+        ))
+        .unwrap();
+    let mut eng = ResidencyEngine::new(&graph);
+    let owner = eng
+        .allocate_resident(
+            obj,
+            AllocDomainId(0),
+            4096,
+            4096,
+            AllocationKind::Weight,
+            false,
+            &catalog,
+            &mut ledger,
+        )
+        .unwrap();
+    let _alias = eng
+        .register_resident_uma_alias(owner, AllocDomainId(1), &graph, &mut ledger)
+        .unwrap();
+    let hal = FakeProgress::new();
+    let freed = eng
+        .evict_for_bytes(AllocDomainId(1), 4096, &hal, &mut ledger)
+        .unwrap();
+    assert_eq!(freed, 0);
+    assert_eq!(eng.retire_queue_len(), 0);
+    assert_eq!(eng.stats().evictions, 0);
+    assert!(eng.is_resident_in_accessible_domain(obj, AllocDomainId(0), &graph));
+    assert!(eng.is_resident_in_accessible_domain(obj, AllocDomainId(1), &graph));
+    eng.allocator().verify_conservation().unwrap();
+    ledger.verify_invariants().unwrap();
 }

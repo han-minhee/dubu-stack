@@ -42,6 +42,9 @@ impl CommBackend for Usb4Comm {
             slot_cap
         };
         let max_chunk_bytes = self.inner.send_mr.len().min(eff_cap);
+        if !data.is_empty() {
+            validate_slot_capacity(max_chunk_bytes, elem_sz, "all_reduce_sum_f32")?;
+        }
         let max_chunk_elems = (max_chunk_bytes / elem_sz).max(1);
 
         let mut tx = 0u64;
@@ -55,7 +58,7 @@ impl CommBackend for Usb4Comm {
                 let remote_off = self.inner.next_pingpong_offset(half_cap);
                 {
                     let smr = self.inner.send_mr_slice_mut(nbytes)?;
-                    pack_wire_floats(chunk, self.wire, smr);
+                    pack_and_round_wire_floats_in_place(chunk, self.wire, smr);
                 }
                 let wr_send = self.inner.alloc_wr();
                 p.qp.post_rdma_write_imm(
@@ -67,12 +70,6 @@ impl CommBackend for Usb4Comm {
                     wr_send,
                 )
                 .map_err(map_rdma_err)?;
-
-                // Overlap local BF16 round-trip unpack with RDMA wire flight.
-                if self.wire != WireDType::F32 {
-                    let smr = self.inner.send_mr_slice_mut(nbytes)?;
-                    unpack_wire_floats(smr, self.wire, chunk);
-                }
 
                 Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
                 let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
@@ -88,12 +85,8 @@ impl CommBackend for Usb4Comm {
                 let mut acc = vec![0.0f32; chunk.len()];
                 {
                     let smr = self.inner.send_mr_slice_mut(nbytes)?;
-                    pack_wire_floats(chunk, self.wire, smr);
-                    if self.wire == WireDType::F32 {
-                        acc.copy_from_slice(chunk);
-                    } else {
-                        unpack_wire_floats(smr, self.wire, &mut acc);
-                    }
+                    pack_and_round_wire_floats_in_place(chunk, self.wire, smr);
+                    acc.copy_from_slice(chunk);
                 }
                 let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
                 let remote_off = peer_slot_offset(self.rank, slot, slot_cap);
@@ -143,6 +136,19 @@ impl CommBackend for Usb4Comm {
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
+        let peer_limit = (0..self.world_size)
+            .filter(|&r| r != self.rank)
+            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
+            .min()
+            .unwrap_or(self.inner.recv_mr.len());
+        let (half_cap, slot_cap) =
+            peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
+        let eff_cap = if self.world_size <= 2 {
+            half_cap
+        } else {
+            slot_cap
+        };
+        validate_slot_capacity(eff_cap, 8, "all_reduce_argmax")?;
         {
             let smr = self.inner.send_mr_slice_mut(8)?;
             smr.copy_from_slice(&encode_argmax_pair(val, idx));
@@ -152,13 +158,6 @@ impl CommBackend for Usb4Comm {
         let mut tx = 0u64;
         let mut rx = 0u64;
 
-        let peer_limit = (0..self.world_size)
-            .filter(|&r| r != self.rank)
-            .filter_map(|r| self.inner.peers[r].as_ref().map(|p| p.remote_mr_len))
-            .min()
-            .unwrap_or(self.inner.recv_mr.len());
-        let (half_cap, slot_cap) =
-            peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
         let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         let (remote_off, use_per_rank_slots) = if self.world_size <= 2 {
             (slot * half_cap, false)
@@ -243,11 +242,7 @@ impl CommBackend for Usb4Comm {
         } else {
             slot_cap
         };
-        if nbytes > eff_cap {
-            return Err(DistError::InvalidArg(format!(
-                "all_reduce_argmax_batch payload {nbytes} exceeds recv slot {eff_cap}"
-            )));
-        }
+        validate_slot_capacity(eff_cap, nbytes, "all_reduce_argmax_batch")?;
         let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         let (remote_off, use_per_rank_slots) = if self.world_size <= 2 {
             (slot * half_cap, false)
@@ -332,11 +327,7 @@ impl CommBackend for Usb4Comm {
         } else {
             slot_cap
         };
-        if nbytes > eff_cap {
-            return Err(DistError::InvalidArg(format!(
-                "all_gather_f32 payload {nbytes} exceeds recv slot {eff_cap}"
-            )));
-        }
+        validate_slot_capacity(eff_cap, nbytes, "all_gather_f32")?;
         let slot = (self.inner.recv_slot.fetch_add(1, Ordering::Relaxed) & 1) as usize;
         let (remote_off, use_per_rank_slots) = if self.world_size <= 2 {
             (slot * half_cap, false)
@@ -720,6 +711,7 @@ impl CommBackend for Usb4Comm {
             .min()
             .unwrap_or(self.inner.recv_mr.len());
         let (_, slot_cap) = peer_slot_layout(self.inner.recv_mr.len(), peer_limit, self.world_size);
+        validate_slot_capacity(slot_cap, 2, "exchange_all_peers_bf16_sum_in_place")?;
         let chunk_cap = (self.inner.send_mr.len().min(slot_cap) & !1usize).max(2);
         let mut peer_sum_out = vec![0u8; send_bf16.len()];
         let mut tx = 0u64;

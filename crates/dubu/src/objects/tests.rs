@@ -125,3 +125,28 @@ fn catalog_enforces_refines_base_and_branch_rollback() {
     assert_eq!(rolled, vec![t1]);
     assert_eq!(cat.kv_state(t1), Some(KvState::Invalidated));
 }
+
+#[test]
+fn register_rejects_duplicate_object_key_without_mutating_state() {
+    let mut cat = ObjectCatalog::new();
+    let id1 = ObjectId(20);
+    let id2 = ObjectId(21);
+    let key = ObjectKey::KvPrefixBlock {
+        prefix_hash: 0x55,
+        layer_group: 1,
+    };
+    cat.register(PlacementUnit::new(id1, key.clone(), dummy_repr(1024)))
+        .unwrap();
+    assert_eq!(cat.prefix_refcount(0x55), 1);
+
+    let err = cat
+        .register(PlacementUnit::new(id2, key.clone(), dummy_repr(1024)))
+        .unwrap_err();
+    assert!(matches!(err, ObjectError::DuplicateKey(_)));
+    assert_eq!(cat.id_for_key(&key), Some(id1));
+    assert!(cat.get(id1).is_some());
+    assert!(cat.get(id2).is_none());
+    assert_eq!(cat.prefix_refcount(0x55), 1);
+    assert_eq!(cat.kv_state(id2), None);
+    assert_eq!(cat.units().count(), 1);
+}

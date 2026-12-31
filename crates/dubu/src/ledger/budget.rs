@@ -178,8 +178,8 @@ impl BackingState {
 struct DomainState {
     backing: BackingGroupId,
     domain_cap_bytes: Option<u64>,
-    /// `phys_id -> bytes` charged against this domain's quota (may alias another domain).
-    domain_allocs: BTreeMap<PhysicalAllocId, u64>,
+    /// `phys_id -> (bytes, reservation_refs)` charged against this domain's quota.
+    domain_allocs: BTreeMap<PhysicalAllocId, (u64, u32)>,
     scratch_bytes: u64,
     staging_bytes: u64,
 }
@@ -188,7 +188,7 @@ impl DomainState {
     fn alloc_bytes_used(&self) -> u64 {
         self.domain_allocs
             .values()
-            .fold(0u64, |acc, &b| acc.saturating_add(b))
+            .fold(0u64, |acc, &(bytes, _)| acc.saturating_add(bytes))
     }
 
     fn total_used_bytes(&self) -> u64 {
@@ -216,6 +216,7 @@ pub struct BudgetLedger {
     backings: BTreeMap<BackingGroupId, BackingState>,
     domains: BTreeMap<AllocDomainId, DomainState>,
     phys_to_backing: BTreeMap<PhysicalAllocId, BackingGroupId>,
+    outstanding: BTreeMap<u64, Vec<ReservationOp>>,
     next_txn_id: u64,
 }
 
@@ -253,6 +254,7 @@ impl BudgetLedger {
             backings,
             domains,
             phys_to_backing: BTreeMap::new(),
+            outstanding: BTreeMap::new(),
             next_txn_id: 1,
         })
     }
@@ -475,26 +477,28 @@ impl BudgetLedger {
                         .get(&phys_id)
                         .map_or(bytes, |&(existing, _)| existing);
                     let dom = self.domains.get_mut(&domain).expect("validated domain");
-                    let added_to_dom = dom.domain_allocs.insert(phys_id, canonical_bytes).is_none();
+                    let dom_entry = dom
+                        .domain_allocs
+                        .entry(phys_id)
+                        .or_insert((canonical_bytes, 0));
+                    dom_entry.1 = dom_entry.1.saturating_add(1);
                     let bg = self.backings.get_mut(&bg_id).expect("validated backing");
                     let entry = bg
                         .physical_allocs
                         .entry(phys_id)
                         .or_insert((canonical_bytes, 0));
-                    if added_to_dom {
-                        entry.1 = entry.1.saturating_add(1);
-                    }
+                    entry.1 = entry.1.saturating_add(1);
                     self.phys_to_backing.insert(phys_id, bg_id);
                 }
                 ReservationOp::AttachAlias { phys_id, domain } => {
                     let bg_id = self.domains[&domain].backing;
                     let bytes = self.backings[&bg_id].physical_allocs[&phys_id].0;
                     let dom = self.domains.get_mut(&domain).expect("validated domain");
-                    if dom.domain_allocs.insert(phys_id, bytes).is_none() {
-                        let bg = self.backings.get_mut(&bg_id).expect("validated backing");
-                        if let Some(entry) = bg.physical_allocs.get_mut(&phys_id) {
-                            entry.1 = entry.1.saturating_add(1);
-                        }
+                    let dom_entry = dom.domain_allocs.entry(phys_id).or_insert((bytes, 0));
+                    dom_entry.1 = dom_entry.1.saturating_add(1);
+                    let bg = self.backings.get_mut(&bg_id).expect("validated backing");
+                    if let Some(entry) = bg.physical_allocs.get_mut(&phys_id) {
+                        entry.1 = entry.1.saturating_add(1);
                     }
                 }
                 ReservationOp::ReserveScratch { domain, bytes } => {
@@ -516,6 +520,7 @@ impl BudgetLedger {
 
         let txn_id = self.next_txn_id;
         self.next_txn_id = self.next_txn_id.wrapping_add(1);
+        self.outstanding.insert(txn_id, txn.ops.clone());
         Ok(ReservationReceipt {
             txn_id,
             ops: txn.ops.clone(),
@@ -523,8 +528,13 @@ impl BudgetLedger {
     }
 
     /// Release all operations associated with a previously committed [`ReservationReceipt`].
+    /// Replaying a cloned receipt is an idempotent no-op because ownership is tracked by `txn_id`.
     pub fn release(&mut self, receipt: ReservationReceipt) {
-        for op in receipt.ops.into_iter().rev() {
+        let ReservationReceipt { txn_id, .. } = receipt;
+        let Some(ops) = self.outstanding.remove(&txn_id) else {
+            return;
+        };
+        for op in ops.into_iter().rev() {
             match op {
                 ReservationOp::AllocatePhysical {
                     phys_id, domain, ..
@@ -535,18 +545,24 @@ impl BudgetLedger {
                 ReservationOp::ReserveScratch { domain, bytes } => {
                     if let Some(dom) = self.domains.get_mut(&domain) {
                         let bg_id = dom.backing;
-                        dom.scratch_bytes = dom.scratch_bytes.saturating_sub(bytes);
-                        if let Some(bg) = self.backings.get_mut(&bg_id) {
-                            bg.scratch_bytes = bg.scratch_bytes.saturating_sub(bytes);
+                        if let Some(next_dom) = dom.scratch_bytes.checked_sub(bytes)
+                            && let Some(bg) = self.backings.get_mut(&bg_id)
+                            && let Some(next_bg) = bg.scratch_bytes.checked_sub(bytes)
+                        {
+                            dom.scratch_bytes = next_dom;
+                            bg.scratch_bytes = next_bg;
                         }
                     }
                 }
                 ReservationOp::ReserveStaging { domain, bytes } => {
                     if let Some(dom) = self.domains.get_mut(&domain) {
                         let bg_id = dom.backing;
-                        dom.staging_bytes = dom.staging_bytes.saturating_sub(bytes);
-                        if let Some(bg) = self.backings.get_mut(&bg_id) {
-                            bg.staging_bytes = bg.staging_bytes.saturating_sub(bytes);
+                        if let Some(next_dom) = dom.staging_bytes.checked_sub(bytes)
+                            && let Some(bg) = self.backings.get_mut(&bg_id)
+                            && let Some(next_bg) = bg.staging_bytes.checked_sub(bytes)
+                        {
+                            dom.staging_bytes = next_dom;
+                            bg.staging_bytes = next_bg;
                         }
                     }
                 }
@@ -554,27 +570,63 @@ impl BudgetLedger {
         }
     }
 
-    /// Detach one domain alias of `phys_id`; frees backing bytes only when the final alias drops.
+    /// Drop a committed receipt from outstanding release tracking without changing ledgers.
+    /// Used when ownership is instead released through [`Self::release_physical_alias`].
+    pub(crate) fn forget_receipt(&mut self, receipt: &ReservationReceipt) {
+        self.outstanding.remove(&receipt.txn_id);
+    }
+
+    /// Detach one reservation/instance alias of `phys_id`; frees backing bytes only when the final
+    /// domain reservation alias drops.
     pub fn release_physical_alias(&mut self, phys_id: PhysicalAllocId, domain: AllocDomainId) {
-        let Some(dom) = self.domains.get_mut(&domain) else {
+        let Some(dom) = self.domains.get(&domain) else {
             return;
         };
         let bg_id = dom.backing;
-        if dom.domain_allocs.remove(&phys_id).is_some()
-            && let Some(bg) = self.backings.get_mut(&bg_id)
-        {
-            let mut drop_backing = false;
-            if let Some(entry) = bg.physical_allocs.get_mut(&phys_id) {
-                entry.1 = entry.1.saturating_sub(1);
-                if entry.1 == 0 {
-                    drop_backing = true;
-                }
+        let remove_domain = {
+            let Some(dom) = self.domains.get_mut(&domain) else {
+                return;
+            };
+            let Some(entry) = dom.domain_allocs.get_mut(&phys_id) else {
+                return;
+            };
+            if entry.1 == 0 {
+                return;
             }
-            if drop_backing {
-                bg.physical_allocs.remove(&phys_id);
-                self.phys_to_backing.remove(&phys_id);
-            }
+            entry.1 -= 1;
+            entry.1 == 0
+        };
+        if remove_domain && let Some(dom) = self.domains.get_mut(&domain) {
+            dom.domain_allocs.remove(&phys_id);
         }
+        let drop_backing = {
+            let Some(bg) = self.backings.get_mut(&bg_id) else {
+                return;
+            };
+            let Some(entry) = bg.physical_allocs.get_mut(&phys_id) else {
+                return;
+            };
+            if entry.1 == 0 {
+                return;
+            }
+            entry.1 -= 1;
+            entry.1 == 0
+        };
+        if drop_backing {
+            if let Some(bg) = self.backings.get_mut(&bg_id) {
+                bg.physical_allocs.remove(&phys_id);
+            }
+            self.phys_to_backing.remove(&phys_id);
+        }
+    }
+
+    /// Number of live domain reservation aliases holding `phys_id` charged in the backing.
+    pub(crate) fn physical_alias_refcount(&self, phys_id: PhysicalAllocId) -> u32 {
+        self.phys_to_backing
+            .get(&phys_id)
+            .and_then(|bg_id| self.backings.get(bg_id))
+            .and_then(|bg| bg.physical_allocs.get(&phys_id))
+            .map_or(0, |&(_, refs)| refs)
     }
 
     /// Record bytes written to a non-volatile backing for daily NVMe TBW endurance enforcement.
@@ -684,14 +736,19 @@ impl BudgetLedger {
                 }
                 let mut dom_refs = 0u32;
                 for dom in self.domains.values().filter(|d| d.backing == bg_id) {
-                    if let Some(&dom_bytes) = dom.domain_allocs.get(&phys_id) {
+                    if let Some(&(dom_bytes, domain_refs)) = dom.domain_allocs.get(&phys_id) {
                         if dom_bytes != bytes {
                             return Err(format!(
                                 "backing {bg_id:?} alloc {phys_id:?} byte mismatch: domain={} != backing={bytes}",
                                 dom_bytes
                             ));
                         }
-                        dom_refs = dom_refs.saturating_add(1);
+                        if domain_refs == 0 {
+                            return Err(format!(
+                                "domain alloc {phys_id:?} retains zero-refcount entry"
+                            ));
+                        }
+                        dom_refs = dom_refs.saturating_add(domain_refs);
                     }
                 }
                 if dom_refs != refcnt {
@@ -702,6 +759,33 @@ impl BudgetLedger {
             }
         }
         for (&dom_id, dom) in &self.domains {
+            for (&phys_id, &(bytes, refs)) in &dom.domain_allocs {
+                if refs == 0 {
+                    return Err(format!(
+                        "domain {dom_id:?} retains zero-refcount alloc {phys_id:?}"
+                    ));
+                }
+                let Some(&bg_id) = self.phys_to_backing.get(&phys_id) else {
+                    return Err(format!(
+                        "domain {dom_id:?} alloc {phys_id:?} missing backing mapping"
+                    ));
+                };
+                if bg_id != dom.backing {
+                    return Err(format!(
+                        "domain {dom_id:?} alloc {phys_id:?} backing mismatch"
+                    ));
+                }
+                if let Some(bg) = self.backings.get(&bg_id) {
+                    match bg.physical_allocs.get(&phys_id) {
+                        Some(&(backing_bytes, _)) if backing_bytes == bytes => {}
+                        _ => {
+                            return Err(format!(
+                                "domain {dom_id:?} alloc {phys_id:?} not tracked by backing {bg_id:?}"
+                            ));
+                        }
+                    }
+                }
+            }
             if let Some(cap) = dom.domain_cap_bytes
                 && dom.total_used_bytes() > cap
             {
