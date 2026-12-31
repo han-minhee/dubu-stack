@@ -3056,8 +3056,9 @@ pub(crate) fn gpu_forward_qwen4_core(
         }
         if batch > 1
             && profile.is_none()
-            && dev.profile.needs_periodic_batch_sync()
-            && (local_il + 1).is_multiple_of(4)
+            && dev
+                .effective_periodic_batch_sync_stride()
+                .is_some_and(|s| (local_il + 1).is_multiple_of(s))
         {
             let _ = dev.sync();
         }

@@ -359,7 +359,7 @@ pub(super) fn gpu_forward_deepseek41_core(
     }
     let dsv41_graph_enabled =
         crate::kernels::env::env_bool("DUBU_DSV41_GPU_GRAPH", dev.recipe_gpu_graph());
-    let batch_sync_stride = dev.profile.periodic_batch_sync_stride();
+    let batch_sync_stride = dev.effective_periodic_batch_sync_stride();
     static DSV41_PROF_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let env_prof = batch == 1
         && tp_dist.is_none_or(|d| d.rank() == 0)

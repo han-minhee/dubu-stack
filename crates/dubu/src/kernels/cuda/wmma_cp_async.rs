@@ -3405,7 +3405,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
         Some(s) => (true, s),
         None => (false, x),
     };
-    if cfg.use_cp_async && cfg.tile_m == 64 && cfg.tile_n == 64 {
+    if cfg.use_cp_async && cfg.tile_m == 64 && matches!(cfg.tile_n, 64 | 128) {
         let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
         unsafe {
             gemm_f8_e4m3_cp_async_wmma_64x64_f16_cuda_kernel::launch_unchecked(
@@ -3542,7 +3542,11 @@ pub fn try_gemm_q8_0_cp_async_wmma_cuda(
         return false;
     }
     let cfg = caps.select_wmma_tile(batch, rows, cols, true);
-    if !cfg.use_cp_async || !cfg.use_bf16 || cfg.tile_m != 128 {
+    let smem_128 = 2 * (128 + 128) * (cfg.tile_k as usize) * 2;
+    if !cfg.use_cp_async
+        || !cfg.use_bf16
+        || (cfg.tile_m != 128 && smem_128 > caps.max_shared_mem_bytes)
+    {
         return false;
     }
     let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);

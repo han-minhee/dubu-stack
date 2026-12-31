@@ -63,7 +63,7 @@ pub(crate) static TEST_KV_GQA_OVERRIDE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
-fn kv_attn_override() -> Option<String> {
+fn kv_attn_override() -> Option<&'static str> {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     MODE.get_or_init(|| {
         std::env::var("DUBU_METAL_KV_ATTN")
@@ -71,7 +71,7 @@ fn kv_attn_override() -> Option<String> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
     })
-    .clone()
+    .as_deref()
 }
 
 #[inline]
@@ -80,7 +80,7 @@ fn kv_attn_enabled() -> bool {
     if TEST_BYPASS_KV_ATTN.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    !matches!(kv_attn_override().as_deref(), Some("0") | Some("off"))
+    !matches!(kv_attn_override(), Some("0") | Some("off"))
 }
 
 /// Choose the optimal GQA query-head grouping for register-only Wave32 rotated KV attention.
@@ -92,7 +92,7 @@ pub fn select_metal_kv_gqa_group(_head_dim: usize, gqa: usize) -> usize {
         if matches!(ov, 1 | 2 | 4) {
             ov
         } else {
-            match kv_attn_override().as_deref() {
+            match kv_attn_override() {
                 Some("gqa1") => 1usize,
                 Some("gqa2") => 2usize,
                 Some("gqa4") => 4usize,
@@ -101,7 +101,7 @@ pub fn select_metal_kv_gqa_group(_head_dim: usize, gqa: usize) -> usize {
         }
     };
     #[cfg(not(test))]
-    let max_grp = match kv_attn_override().as_deref() {
+    let max_grp = match kv_attn_override() {
         Some("gqa1") => 1usize,
         Some("gqa2") => 2usize,
         Some("gqa4") => 4usize,
@@ -841,9 +841,10 @@ pub(crate) fn flash_attention_kv_rot_prefill_cmma8_hd128_kernel(
         }
         sync_cube();
 
-        // 3. Causal + sliding-window online log2 softmax per Q row (threads 0..16).
-        if tid < 16usize {
-            let r = tid;
+        // 3. Causal + sliding-window online log2 softmax per Q row (16 rows x 8 threads/row = 128).
+        {
+            let r = tid / 8usize;
+            let t_in_row = tid % 8usize;
             let gb = b_base + r;
             let row_valid = gb < batch_u;
             let pos_q = pos_s + gb;
@@ -853,24 +854,30 @@ pub(crate) fn flash_attention_kv_rot_prefill_cmma8_hd128_kernel(
                 0usize
             };
             let s_row = r * 32usize;
-            let mut m_tile = f32::new(-1.0e30);
+            let j_base = t_in_row * 4usize;
+            let mut m_loc = f32::new(-1.0e30);
             #[unroll]
-            for j in 0..32usize {
+            for jj in 0..4usize {
+                let j = j_base + jj;
                 let kv_pos = t_base + j;
                 let ok = row_valid && (kv_pos < max_kv) && (kv_pos >= t_win_q) && (kv_pos <= pos_q);
                 let val = select(ok, sh_s[s_row + j], f32::new(-1.0e30));
-                m_tile = f32::max(m_tile, val);
+                m_loc = f32::max(m_loc, val);
             }
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 1u32));
+
             let m_old = sh_m[r];
-            let m_new = f32::max(m_old, m_tile);
+            let m_new = f32::max(m_old, m_loc);
             let old_valid = m_old > -1.0e29_f32;
             let alpha = select(old_valid, f32::exp2(m_old - m_new), 0.0f32);
-            sh_alpha[r] = alpha;
-
             let m_new_valid = m_new > -1.0e29_f32;
+
             let mut l_tile = 0.0f32;
             #[unroll]
-            for j in 0..32usize {
+            for jj in 0..4usize {
+                let j = j_base + jj;
                 let kv_pos = t_base + j;
                 let ok = row_valid
                     && m_new_valid
@@ -881,8 +888,15 @@ pub(crate) fn flash_attention_kv_rot_prefill_cmma8_hd128_kernel(
                 sh_p[s_row + j] = f16::cast_from(p_val);
                 l_tile += p_val;
             }
-            sh_m[r] = m_new;
-            sh_l[r] = sh_l[r] * alpha + l_tile;
+            l_tile += plane_shuffle_xor(l_tile, 4u32);
+            l_tile += plane_shuffle_xor(l_tile, 2u32);
+            l_tile += plane_shuffle_xor(l_tile, 1u32);
+
+            if t_in_row == 0usize {
+                sh_alpha[r] = alpha;
+                sh_m[r] = m_new;
+                sh_l[r] = sh_l[r] * alpha + l_tile;
+            }
         }
         sync_cube();
 
@@ -1303,9 +1317,10 @@ pub(crate) fn flash_attention_kv_rot_prefill_cmma8_hd256_512_kernel(
         }
         sync_cube();
 
-        // 3. Causal + sliding-window online log2 softmax per Q row (threads 0..8).
-        if tid < 8usize {
-            let r = tid;
+        // 3. Causal + sliding-window online log2 softmax per Q row (8 rows x 16 threads/row = 128).
+        {
+            let r = tid / 16usize;
+            let t_in_row = tid % 16usize;
             let gb = b_base + r;
             let row_valid = gb < batch_u;
             let pos_q = pos_s + gb;
@@ -1315,24 +1330,31 @@ pub(crate) fn flash_attention_kv_rot_prefill_cmma8_hd256_512_kernel(
                 0usize
             };
             let s_row = r * 32usize;
-            let mut m_tile = f32::new(-1.0e30);
+            let j_base = t_in_row * 2usize;
+            let mut m_loc = f32::new(-1.0e30);
             #[unroll]
-            for j in 0..32usize {
+            for jj in 0..2usize {
+                let j = j_base + jj;
                 let kv_pos = t_base + j;
                 let ok = row_valid && (kv_pos < max_kv) && (kv_pos >= t_win_q) && (kv_pos <= pos_q);
                 let val = select(ok, sh_s[s_row + j], f32::new(-1.0e30));
-                m_tile = f32::max(m_tile, val);
+                m_loc = f32::max(m_loc, val);
             }
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 8u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 4u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 2u32));
+            m_loc = f32::max(m_loc, plane_shuffle_xor(m_loc, 1u32));
+
             let m_old = sh_m[r];
-            let m_new = f32::max(m_old, m_tile);
+            let m_new = f32::max(m_old, m_loc);
             let old_valid = m_old > -1.0e29_f32;
             let alpha = select(old_valid, f32::exp2(m_old - m_new), 0.0f32);
-            sh_alpha[r] = alpha;
-
             let m_new_valid = m_new > -1.0e29_f32;
+
             let mut l_tile = 0.0f32;
             #[unroll]
-            for j in 0..32usize {
+            for jj in 0..2usize {
+                let j = j_base + jj;
                 let kv_pos = t_base + j;
                 let ok = row_valid
                     && m_new_valid
@@ -1343,8 +1365,16 @@ pub(crate) fn flash_attention_kv_rot_prefill_cmma8_hd256_512_kernel(
                 sh_p[s_row + j] = f16::cast_from(p_val);
                 l_tile += p_val;
             }
-            sh_m[r] = m_new;
-            sh_l[r] = sh_l[r] * alpha + l_tile;
+            l_tile += plane_shuffle_xor(l_tile, 8u32);
+            l_tile += plane_shuffle_xor(l_tile, 4u32);
+            l_tile += plane_shuffle_xor(l_tile, 2u32);
+            l_tile += plane_shuffle_xor(l_tile, 1u32);
+
+            if t_in_row == 0usize {
+                sh_alpha[r] = alpha;
+                sh_m[r] = m_new;
+                sh_l[r] = sh_l[r] * alpha + l_tile;
+            }
         }
         sync_cube();
 

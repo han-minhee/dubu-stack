@@ -630,11 +630,21 @@ pub(super) fn qwen4_linear_prequantized_fwht_q8_1_blocksum(
     out: &GpuBuffer,
 ) -> bool {
     #[cfg(all(feature = "hip", target_os = "linux"))]
+    let hiprtc_gemv_on = {
+        static NO_HIPRTC_GEMV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*NO_HIPRTC_GEMV.get_or_init(|| std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_some())
+    };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    let u24_hiprtc_on = {
+        static U24_HIPRTC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *U24_HIPRTC.get_or_init(|| crate::kernels::env::env_bool("DUBU_QWEN4_U24_HIPRTC", false))
+    };
+    #[cfg(all(feature = "hip", target_os = "linux"))]
     if dev.supports_native_dp4a
         && dev.supports_f16
         && dev.plane_size_min >= 32
         && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
-        && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+        && hiprtc_gemv_on
     {
         let cols = mat.cols();
         match mat {
@@ -644,9 +654,7 @@ pub(super) fn qwen4_linear_prequantized_fwht_q8_1_blocksum(
                 scales,
                 rows,
                 ..
-            } if (*rows <= 512 && cols >= 2048)
-                || crate::kernels::env::env_bool("DUBU_QWEN4_U24_HIPRTC", false) =>
-            {
+            } if (*rows <= 512 && cols >= 2048) || u24_hiprtc_on => {
                 if crate::kernels::hiprtc::try_gemv_uprog24_sdot4(
                     dev,
                     plane_hi,

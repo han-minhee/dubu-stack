@@ -342,7 +342,7 @@ impl HardwareCapabilities {
                     2048
                 };
                 if self.max_shared_memory_size >= 49152 {
-                    ram_tier.max(roofline_batch.min(ram_tier))
+                    ram_tier.max(roofline_batch)
                 } else {
                     ram_tier.min(512)
                 }

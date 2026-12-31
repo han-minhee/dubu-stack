@@ -1311,17 +1311,26 @@ fn get_or_register_rdma_mrs_explicit(
 /// execute Wave64 MFMA and must never enter RDNA Wave32 HIPRTC kernel paths.
 #[inline]
 fn is_amd_cdna_profile(profile: &crate::core::DeviceProfile) -> bool {
-    let lower = profile.name.to_ascii_lowercase();
-    lower.contains("instinct")
-        || lower.contains("mi300")
-        || lower.contains("mi325")
-        || lower.contains("mi350")
-        || lower.contains("mi355")
-        || lower.contains("mi250")
-        || lower.contains("mi210")
-        || lower.contains("gfx90")
-        || lower.contains("gfx94")
-        || lower.contains("gfx95")
+    if let Some(arch) = profile.arch_gen {
+        return arch.is_amd_cdna();
+    }
+    let contains_ci = |hay: &str, needle: &str| {
+        hay.len() >= needle.len()
+            && hay
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    };
+    contains_ci(&profile.name, "instinct")
+        || contains_ci(&profile.name, "mi300")
+        || contains_ci(&profile.name, "mi325")
+        || contains_ci(&profile.name, "mi350")
+        || contains_ci(&profile.name, "mi355")
+        || contains_ci(&profile.name, "mi250")
+        || contains_ci(&profile.name, "mi210")
+        || contains_ci(&profile.name, "gfx90")
+        || contains_ci(&profile.name, "gfx94")
+        || contains_ci(&profile.name, "gfx95")
 }
 
 /// True when `profile` + runtime plane configuration supports RDNA3/3.5/4 Wave32 HIPRTC.

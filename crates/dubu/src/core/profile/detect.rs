@@ -513,7 +513,7 @@ impl DeviceProfile {
                 name: name.to_owned(),
                 family: TargetFamily::AmdRdnaUma,
                 backend_name: backend_name.to_owned(),
-                plane_dim: if plane_dim == 0 { 64 } else { plane_dim },
+                plane_dim: if plane_dim == 0 { 32 } else { plane_dim },
                 max_shared_mem_bytes: max_shared_mem_bytes.max(32768),
                 estimated_bandwidth_gbs: bw,
                 estimated_tflops_fp16: tflops,
@@ -932,6 +932,11 @@ impl DeviceProfile {
                 Some(89)
             } else if has_token(&lower, "orin") {
                 Some(87)
+            } else if contains_any(
+                &lower,
+                &["3090", "3080", "3070", "3060", "a6000", "a40", "a30", "a10"],
+            ) {
+                Some(86)
             } else if lower.contains("a100") {
                 Some(80)
             } else if has_token(&lower, "t4") {
@@ -1000,6 +1005,18 @@ impl DeviceProfile {
             (960.0, 220.0, 84)
         } else if lower.contains("5070") {
             (896.0, 180.0, 64)
+        } else if lower.contains("3090") {
+            (936.0, 142.0, 82)
+        } else if lower.contains("3080") {
+            (760.0, 119.0, 68)
+        } else if lower.contains("a6000") {
+            (768.0, 155.0, 84)
+        } else if lower.contains("a40") {
+            (696.0, 150.0, 84)
+        } else if lower.contains("3070") {
+            (448.0, 81.0, 46)
+        } else if lower.contains("3060") {
+            (360.0, 51.0, 28)
         } else {
             (504.0, 110.0, 48)
         };
@@ -1017,6 +1034,10 @@ impl DeviceProfile {
             48 * 1024 * 1024
         } else if lower.contains("a100") {
             40 * 1024 * 1024
+        } else if contains_any(&lower, &["3090", "3080", "a6000", "a40", "a30", "a10"]) {
+            6 * 1024 * 1024
+        } else if contains_any(&lower, &["3070", "3060"]) {
+            4 * 1024 * 1024
         } else if contains_any(&lower, &["gb10", "dgx spark", "rtx spark"]) {
             24 * 1024 * 1024
         } else if has_token(&lower, "orin") || has_token(&lower, "t4") {

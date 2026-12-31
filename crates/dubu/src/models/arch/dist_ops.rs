@@ -134,6 +134,13 @@ pub fn dist_exchange_gpu_bf16_peer(
 
 /// Zero-allocation in-place GPU Tensor Parallel AllReduce (`buf += peer_sums`) over `WireDType`.
 /// Uses compact fixed `h`-sized staging buffers on `b=1` decode so prefill does not bloat readbacks.
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[inline]
+fn dist_tile_tp_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DUBU_DIST_TILE_TP").ok().as_deref() == Some("1"))
+}
+
 pub fn dist_tp_allreduce_gpu_inplace(
     dev: &Device,
     comm: &dyn CommBackend,
@@ -159,7 +166,7 @@ pub fn dist_tp_allreduce_gpu_inplace(
                     Ok(Some(false)) | Ok(None) => {}
                     Err(e) => return Err(ModelError::Unsupported(e)),
                 }
-            } else if std::env::var("DUBU_DIST_TILE_TP").ok().as_deref() == Some("1") {
+            } else if dist_tile_tp_enabled() {
                 match crate::kernels::hiprtc::try_dist_exchange_bf16_tiled_hip(dev, comm, buf, len)
                 {
                     Ok(Some(true)) => return Ok(()),
@@ -312,7 +319,7 @@ pub(crate) fn tp_allreduce_f32_inplace(
                     Ok(Some(false)) | Ok(None) => {}
                     Err(e) => return Err(ModelError::Unsupported(e)),
                 }
-            } else if std::env::var("DUBU_DIST_TILE_TP").ok().as_deref() == Some("1") {
+            } else if dist_tile_tp_enabled() {
                 match crate::kernels::hiprtc::try_dist_exchange_bf16_tiled_hip(
                     dev, &*d.comm, buf, len,
                 ) {

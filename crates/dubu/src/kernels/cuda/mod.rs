@@ -265,11 +265,13 @@ pub fn cuda_cp_async_enabled() -> bool {
         2 => return true,
         _ => {}
     }
-    std::env::var("DUBU_CUDA_CP_ASYNC").ok().as_deref() != Some("0")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DUBU_CUDA_CP_ASYNC").ok().as_deref() != Some("0"))
 }
 
 /// Escape hatch (`DUBU_CUDA_FUSED_DP4A=0`) to disable CUDA fused Warp32 DP4A `gate_up_act` for A/B tests.
 #[inline]
 pub fn cuda_fused_dp4a_enabled() -> bool {
-    std::env::var("DUBU_CUDA_FUSED_DP4A").ok().as_deref() != Some("0")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DUBU_CUDA_FUSED_DP4A").ok().as_deref() != Some("0"))
 }

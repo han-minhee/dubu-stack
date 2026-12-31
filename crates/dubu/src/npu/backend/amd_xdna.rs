@@ -2121,18 +2121,23 @@ pub mod linux_xrt {
             ((rounds as u64) << 48) | ((kc as u64) << 32) | ((nb as u64) << 16) | (ldy as u64)
         }
 
+        fn outlier_guard_enabled() -> bool {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var_os("DUBU_XDNA_DISABLE_OUTLIER_GUARD").is_none())
+        }
+
         fn weight_key(w: &[u16], cols: usize, rows: usize) -> u64 {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             let mix = |h: &mut u64, v: u64| {
                 *h ^= v;
                 *h = h.wrapping_mul(0x0100_0000_01b3);
             };
-            mix(&mut h, w.as_ptr() as u64);
             mix(&mut h, cols as u64);
             mix(&mut h, rows as u64);
             let n = w.len();
             if n > 0 {
-                let step = (n / 16).max(1);
+                // Content-only deterministic sample hash (no ASLR pointer!) so disk cache hits across runs.
+                let step = (n / 64).max(1);
                 let mut i = 0;
                 while i < n {
                     mix(&mut h, w[i] as u64);
@@ -2159,7 +2164,7 @@ pub mod linux_xrt {
                     "XDNA2 GEMM buffer size mismatch".into(),
                 ));
             }
-            if std::env::var_os("DUBU_XDNA_DISABLE_OUTLIER_GUARD").is_none() {
+            if Self::outlier_guard_enabled() {
                 super::check_bfp16_activation_range(x_f32)?;
             }
             let k_pad = super::bfp16_k_pad(cols);
@@ -2182,7 +2187,7 @@ pub mod linux_xrt {
 
             let w_bytes = bfp16_w_bytes(n_pad, k_pad);
             let w_key = Self::weight_key(w_kn_f16, cols, rows);
-            const MAX_CACHE_ENTRIES: usize = 16;
+            const MAX_CACHE_ENTRIES: usize = 256;
             const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
             let w_handle = if let Some(pos) = st.w_cache.iter().position(|(k, _)| *k == w_key) {
                 let entry = st.w_cache.remove(pos);
@@ -2411,7 +2416,7 @@ pub mod linux_xrt {
                 }
             }
 
-            let check_outliers = std::env::var_os("DUBU_XDNA_DISABLE_OUTLIER_GUARD").is_none();
+            let check_outliers = Self::outlier_guard_enabled();
             if check_outliers && !st.outlier_stats_init_attempted {
                 st.outlier_stats_init_attempted = true;
                 st.outlier_stats = PersistentOutlierStats::try_new(api);
@@ -2486,7 +2491,7 @@ pub mod linux_xrt {
                 let cur_w_handle = if let Some(h) = w_handle {
                     h
                 } else {
-                    const MAX_CACHE_ENTRIES: usize = 16;
+                    const MAX_CACHE_ENTRIES: usize = 256;
                     const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
                     let h = if let Some(pos) = st.w_cache.iter().position(|(k, _)| *k == w_key) {
                         let entry = st.w_cache.remove(pos);
@@ -2531,7 +2536,14 @@ pub mod linux_xrt {
                         st.w_cache.push((w_key, slot));
                         h
                     } else {
-                        return Ok(false);
+                        st.bo_w.ensure(&fns, ctx, grp_w, w_bytes)?;
+                        let w_slice =
+                            unsafe { core::slice::from_raw_parts_mut(st.bo_w.ptr, w_bytes) };
+                        pack_w_bfp16_from_kn_f16(w_slice, w_kn_f16, cols, rows, k_pad, n_pad);
+                        if unsafe { (fns.bo_sync)(st.bo_w.handle, 1) } != 0 {
+                            return Ok(false);
+                        }
+                        st.bo_w.handle
                     };
                     w_handle = Some(h);
                     h

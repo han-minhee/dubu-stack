@@ -235,13 +235,27 @@ pub(super) fn rms_norm_or_fwht_q8_1_blocksum(
     }
 }
 
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[inline]
+fn gemma4_fp16_128_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DUBU_DEV_NO_GEMMA4_FP16_128").is_none())
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+#[inline]
+fn gemma4_hiprtc_gemv_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none())
+}
+
 /// Whether `try_linear_pre_fwht_fp16_128` is expected to succeed for `(dev, w, batch)`
 /// before any destructive in-place `GeGLU + FWHT` overwrite of `scratch.gate`.
 #[cfg(all(feature = "hip", target_os = "linux"))]
 pub(super) fn can_linear_pre_fwht_fp16_128(dev: &Device, w: &WeightMatrix, batch: usize) -> bool {
     if batch < 128
         || dev.profile.backend_name != "rocm-hip"
-        || std::env::var_os("DUBU_DEV_NO_GEMMA4_FP16_128").is_some()
+        || !gemma4_fp16_128_enabled()
         || !crate::kernels::hiprtc::can_use_hiprtc(dev)
     {
         return false;
@@ -262,7 +276,7 @@ pub(super) fn can_linear_pre_fwht_fp16_128(dev: &Device, w: &WeightMatrix, batch
         } => {
             dev.recipe_coalesced_dq3x_outlier()
                 && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
-                && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                && gemma4_hiprtc_gemv_enabled()
                 && outliers.len >= *rows * 16
                 && *rows >= 64
                 && *cols >= 64
@@ -285,7 +299,7 @@ pub(super) fn try_linear_pre_fwht_fp16_128(
     out: &GpuBuffer,
     batch: usize,
 ) -> bool {
-    if batch < 128 || std::env::var_os("DUBU_DEV_NO_GEMMA4_FP16_128").is_some() {
+    if batch < 128 || !gemma4_fp16_128_enabled() {
         return false;
     }
     match w {
@@ -437,7 +451,7 @@ pub(super) fn can_linear_pre_fwht_preq_i8(dev: &Device, w: &WeightMatrix, batch:
         } => {
             dev.recipe_coalesced_dq3x_outlier()
                 && dev.recipe_hiprtc_gemv_policy() != crate::core::HiprtcGemvPolicy::Off
-                && std::env::var_os("DUBU_DEV_NO_HIPRTC_GEMV").is_none()
+                && gemma4_hiprtc_gemv_enabled()
                 && outliers.len >= *rows * 16
                 && *rows >= 128
                 && *cols >= 64

@@ -2446,13 +2446,31 @@ pub(crate) fn gpu_forward_minimax_m3_core(
         } else {
             &scratch.logits
         };
-        output_head.linear(
-            dev,
-            &scratch.normed,
-            logits_dst,
-            &scratch.partial_scratch,
-            lm_batch,
-        );
+        if output_head.supports_fwht_q8_1_dp4a(dev) && h.is_multiple_of(32) {
+            scratch.ensure_x_q8_1(dev, lm_batch, h);
+            output_head.linear_with_q8_1_blocksum(
+                dev,
+                &scratch.normed,
+                if lm_batch > 1 {
+                    &scratch.verify_logits
+                } else {
+                    &scratch.logits
+                },
+                &scratch.partial_scratch,
+                &scratch.x_q8_qs,
+                &scratch.x_q8_scales,
+                &scratch.x_q8_sums,
+                lm_batch,
+            );
+        } else {
+            output_head.linear(
+                dev,
+                &scratch.normed,
+                logits_dst,
+                &scratch.partial_scratch,
+                lm_batch,
+            );
+        }
         if let Some(p) = profile.as_deref_mut() {
             let _ = dev.sync();
             p.lm_head_ms += t_lm.elapsed().as_secs_f64() * 1e3;

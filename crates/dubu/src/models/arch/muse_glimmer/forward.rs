@@ -349,7 +349,7 @@ fn gpu_forward_muse_glimmer_core(
     }
     let muse_graph_enabled =
         crate::kernels::env::env_bool("DUBU_MUSE_GPU_GRAPH", dev.recipe_gpu_graph());
-    let batch_sync_stride = dev.profile.periodic_batch_sync_stride();
+    let batch_sync_stride = dev.effective_periodic_batch_sync_stride();
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let post_eps = if cfg.frontier.post_norm_eps > 0.0 {

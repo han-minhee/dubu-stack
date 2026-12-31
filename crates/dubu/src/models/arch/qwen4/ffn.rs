@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::kernels::{Device, GpuBuffer, activation, gemv, lora, moe, quant};
-use crate::models::arch::{PackedMoeProj, add_inplace, copy_slice};
+use crate::models::arch::{PackedMoeProj, add_inplace};
 use crate::models::config::ModelConfig;
 use crate::models::lora::{LoraExecMode, LoraRuntimeContext};
 pub(super) use crate::models::lora::{apply_lora_2d, has_lora_target, lora_pair_single};
@@ -3009,8 +3009,8 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
             handle.join().ok().flatten()
         });
         if let Some(sh_host) = sh_res {
-            let tmp_sh = dev.create_f32(&sh_host);
-            copy_slice(dev, &tmp_sh, &scratch.q4_moe_sh_out, 0, 0, sh_host.len());
+            let n_write = sh_host.len().min(scratch.q4_moe_sh_out.len);
+            dev.write_f32_inplace(&scratch.q4_moe_sh_out, &sh_host[..n_write]);
             if ffn.router_has_shared_gate || sh.gate_inp.is_some() {
                 moe::add_sigmoid_gated_inplace(
                     dev,

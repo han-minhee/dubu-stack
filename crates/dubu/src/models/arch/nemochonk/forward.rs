@@ -294,7 +294,7 @@ pub(super) fn gpu_forward_nemochonk_core(
     });
     let graph_enabled =
         crate::kernels::env::env_bool("DUBU_NEMOCHONK_GPU_GRAPH", dev.recipe_gpu_graph());
-    let batch_sync_stride = dev.profile.periodic_batch_sync_stride();
+    let batch_sync_stride = dev.effective_periodic_batch_sync_stride();
     if batch == 0 {
         return Ok(());
     }

@@ -2202,9 +2202,39 @@ impl GpuGroupedLinear {
         let mut row_off = 0usize;
         for (m, &cnt) in sizes.iter().enumerate() {
             if cnt > 0 {
-                let x_s = x.slice_elems(row_off * self.in_features, cnt * self.in_features);
-                let o_s = out.slice_elems(row_off * self.out_features, cnt * self.out_features);
-                self.mats[m].forward(dev, &x_s, &o_s, scratch, cnt);
+                let x_off = row_off * self.in_features;
+                let x_len = cnt * self.in_features;
+                let o_off = row_off * self.out_features;
+                let o_len = cnt * self.out_features;
+                // Ensure storage-buffer bind offsets satisfy wgpu/Vulkan/DX12/Metal alignment (256 B).
+                let x_aligned = (x_off * 4).is_multiple_of(256);
+                let o_aligned = (o_off * 4).is_multiple_of(256);
+                let x_tmp = if x_aligned {
+                    None
+                } else {
+                    let t = dev.empty_f32(x_len);
+                    crate::models::arch::copy_slice(dev, x, &t, x_off, 0, x_len);
+                    Some(t)
+                };
+                let o_tmp = if o_aligned {
+                    None
+                } else {
+                    Some(dev.empty_f32(o_len))
+                };
+                let x_slice_opt = x_aligned.then(|| x.slice_elems(x_off, x_len));
+                let o_slice_opt = o_aligned.then(|| out.slice_elems(o_off, o_len));
+                let x_s = x_tmp
+                    .as_ref()
+                    .or(x_slice_opt.as_ref())
+                    .expect("x buffer slice");
+                let o_s = o_tmp
+                    .as_ref()
+                    .or(o_slice_opt.as_ref())
+                    .expect("o buffer slice");
+                self.mats[m].forward(dev, x_s, o_s, scratch, cnt);
+                if let Some(t) = o_tmp {
+                    crate::models::arch::copy_slice(dev, &t, out, 0, o_off, o_len);
+                }
             }
             row_off += cnt;
         }
@@ -3988,49 +4018,80 @@ impl GpuMagi2Model {
                 .max(cfg.moe_mid_dim()),
             w.max(qkv_sz).max(2 * cfg.intermediate_size),
         );
-        let mut text_idx = 0usize;
-        for r in 0..seq_len {
-            let emb = match modality[r] {
-                MODALITY_VIDEO => {
-                    let x_buf = self
-                        .dev
-                        .create_f32(&latents[r * out_c..r * out_c + cfg.video_in_channels]);
-                    let o_buf = self.dev.empty_f32(w);
-                    self.video_embedder
-                        .forward(&self.dev, &x_buf, &o_buf, &scratch, 1);
-                    self.dev
-                        .read_f32(&o_buf)
-                        .map_err(|e| anyhow::anyhow!("read_f32 video_embedder: {e}"))?
-                }
-                MODALITY_AUDIO => {
-                    let x_buf = self
-                        .dev
-                        .create_f32(&latents[r * out_c..r * out_c + cfg.audio_in_channels]);
-                    let o_buf = self.dev.empty_f32(w);
-                    self.audio_embedder
-                        .forward(&self.dev, &x_buf, &o_buf, &scratch, 1);
-                    self.dev
-                        .read_f32(&o_buf)
-                        .map_err(|e| anyhow::anyhow!("read_f32 audio_embedder: {e}"))?
-                }
-                MODALITY_TEXT => {
-                    let x_buf = self.dev.create_f32(
-                        &text[text_idx * cfg.text_in_channels
-                            ..(text_idx + 1) * cfg.text_in_channels],
-                    );
-                    text_idx += 1;
-                    let o_buf = self.dev.empty_f32(w);
-                    self.text_embedder
-                        .forward(&self.dev, &x_buf, &o_buf, &scratch, 1);
-                    self.dev
-                        .read_f32(&o_buf)
-                        .map_err(|e| anyhow::anyhow!("read_f32 text_embedder: {e}"))?
-                }
+        // Group tokens by modality and execute 3 batched GEMMs (video, audio, text) instead of
+        // per-token synchronous GPU roundtrips.
+        let mut vid_pos = Vec::new();
+        let mut aud_pos = Vec::new();
+        let mut txt_pos = Vec::new();
+        for (r, &m) in modality.iter().enumerate() {
+            match m {
+                MODALITY_VIDEO => vid_pos.push(r),
+                MODALITY_AUDIO => aud_pos.push(r),
+                MODALITY_TEXT => txt_pos.push(r),
                 other => bail!("invalid modality {other}"),
-            };
-            hidden_seq[r * w..(r + 1) * w].copy_from_slice(&emb);
-            hidden_seq[r * w..r * w + time_channel_dim]
-                .copy_from_slice(&time_features[r * time_channel_dim..(r + 1) * time_channel_dim]);
+            }
+        }
+        if !vid_pos.is_empty() {
+            let n_v = vid_pos.len();
+            let vc = cfg.video_in_channels;
+            let mut x_v = Vec::with_capacity(n_v * vc);
+            for &r in &vid_pos {
+                x_v.extend_from_slice(&latents[r * out_c..r * out_c + vc]);
+            }
+            let x_buf = self.dev.create_f32(&x_v);
+            let o_buf = self.dev.empty_f32(n_v * w);
+            self.video_embedder
+                .forward(&self.dev, &x_buf, &o_buf, &scratch, n_v);
+            let y_v = self
+                .dev
+                .read_f32(&o_buf)
+                .map_err(|e| anyhow::anyhow!("read_f32 video_embedder: {e}"))?;
+            for (i, &r) in vid_pos.iter().enumerate() {
+                hidden_seq[r * w..(r + 1) * w].copy_from_slice(&y_v[i * w..(i + 1) * w]);
+                hidden_seq[r * w..r * w + time_channel_dim].copy_from_slice(
+                    &time_features[r * time_channel_dim..(r + 1) * time_channel_dim],
+                );
+            }
+        }
+        if !aud_pos.is_empty() {
+            let n_a = aud_pos.len();
+            let ac = cfg.audio_in_channels;
+            let mut x_a = Vec::with_capacity(n_a * ac);
+            for &r in &aud_pos {
+                x_a.extend_from_slice(&latents[r * out_c..r * out_c + ac]);
+            }
+            let x_buf = self.dev.create_f32(&x_a);
+            let o_buf = self.dev.empty_f32(n_a * w);
+            self.audio_embedder
+                .forward(&self.dev, &x_buf, &o_buf, &scratch, n_a);
+            let y_a = self
+                .dev
+                .read_f32(&o_buf)
+                .map_err(|e| anyhow::anyhow!("read_f32 audio_embedder: {e}"))?;
+            for (i, &r) in aud_pos.iter().enumerate() {
+                hidden_seq[r * w..(r + 1) * w].copy_from_slice(&y_a[i * w..(i + 1) * w]);
+                hidden_seq[r * w..r * w + time_channel_dim].copy_from_slice(
+                    &time_features[r * time_channel_dim..(r + 1) * time_channel_dim],
+                );
+            }
+        }
+        if !txt_pos.is_empty() {
+            let n_t = txt_pos.len();
+            let tc = cfg.text_in_channels;
+            let x_buf = self.dev.create_f32(&text[..n_t * tc]);
+            let o_buf = self.dev.empty_f32(n_t * w);
+            self.text_embedder
+                .forward(&self.dev, &x_buf, &o_buf, &scratch, n_t);
+            let y_t = self
+                .dev
+                .read_f32(&o_buf)
+                .map_err(|e| anyhow::anyhow!("read_f32 text_embedder: {e}"))?;
+            for (i, &r) in txt_pos.iter().enumerate() {
+                hidden_seq[r * w..(r + 1) * w].copy_from_slice(&y_t[i * w..(i + 1) * w]);
+                hidden_seq[r * w..r * w + time_channel_dim].copy_from_slice(
+                    &time_features[r * time_channel_dim..(r + 1) * time_channel_dim],
+                );
+            }
         }
 
         let mut hidden_mod = vec![0.0f32; seq_len * w];
@@ -4078,6 +4139,35 @@ impl GpuMagi2Model {
         let attn_seq = self.dev.empty_f32(seq_len * q_sz);
         let gated_mod = self.dev.empty_f32(seq_len * q_sz);
         let branch_out = self.dev.empty_f32(seq_len * c);
+        // Hoist Dense / MoE MLP scratch buffers once outside the layer loop.
+        let has_dense_mlp = self
+            .layers
+            .iter()
+            .any(|l| matches!(l.mlp, GpuMagi2Mlp::Dense(_)));
+        let has_moe_mlp = self
+            .layers
+            .iter()
+            .any(|l| matches!(l.mlp, GpuMagi2Mlp::Moe(_)));
+        let mc = &cfg.moe_config;
+        let max_mlp_d = if has_dense_mlp {
+            cfg.intermediate_size
+        } else {
+            0
+        }
+        .max(if has_moe_mlp {
+            mc.shared_expert_intermediate_size
+                .max(mc.modality_specific_expert_intermediate_size)
+        } else {
+            0
+        });
+        let mlp_gu_buf = (max_mlp_d > 0).then(|| self.dev.empty_f32(seq_len * 2 * max_mlp_d));
+        let mlp_act_buf = (max_mlp_d > 0).then(|| self.dev.empty_f32(seq_len * max_mlp_d));
+        let moe_mid_dim = cfg.moe_mid_dim();
+        let moe_split_buf =
+            (has_moe_mlp && moe_mid_dim > 0).then(|| self.dev.empty_f32(seq_len * moe_mid_dim));
+        let moe_mid_buf =
+            (has_moe_mlp && moe_mid_dim > 0).then(|| self.dev.empty_f32(seq_len * moe_mid_dim));
+        let moe_exp_out_buf = has_moe_mlp.then(|| self.dev.empty_f32(seq_len * c));
 
         let wg = self.dev.cube_dim_1d(256);
         let scale = 1.0 / (hd as f32).sqrt();
@@ -4274,15 +4364,15 @@ impl GpuMagi2Model {
                         c,
                         dense.pre_norm_per_mod,
                     );
-                    let gu = self.dev.empty_f32(seq_len * 2 * cfg.intermediate_size);
-                    let act = self.dev.empty_f32(seq_len * cfg.intermediate_size);
+                    let gu = mlp_gu_buf.as_ref().expect("hoisted mlp_gu_buf");
+                    let act = mlp_act_buf.as_ref().expect("hoisted mlp_act_buf");
                     dense
                         .gate_up_proj
-                        .forward(&self.dev, &xn, &gu, &scratch, seq_len, &ctx.sizes);
-                    magi2_swiglu7_gpu(&self.dev, &gu, &act, seq_len, cfg.intermediate_size);
+                        .forward(&self.dev, &xn, gu, &scratch, seq_len, &ctx.sizes);
+                    magi2_swiglu7_gpu(&self.dev, gu, act, seq_len, cfg.intermediate_size);
                     dense.down_proj.forward(
                         &self.dev,
-                        &act,
+                        act,
                         &branch_out,
                         &scratch,
                         seq_len,
@@ -4307,10 +4397,10 @@ impl GpuMagi2Model {
                         c,
                         true,
                     );
-                    let split = self.dev.empty_f32(seq_len * mid);
-                    let moe_mid = self.dev.empty_f32(seq_len * mid);
+                    let split = moe_split_buf.as_ref().expect("hoisted moe_split_buf");
+                    let moe_mid = moe_mid_buf.as_ref().expect("hoisted moe_mid_buf");
                     moe.split_linear
-                        .forward(&self.dev, &xn, &split, &scratch, seq_len, &ctx.sizes);
+                        .forward(&self.dev, &xn, split, &scratch, seq_len, &ctx.sizes);
 
                     let moe_dim = self
                         .dev
@@ -4343,7 +4433,7 @@ impl GpuMagi2Model {
 
                     moe.merge_linear.forward(
                         &self.dev,
-                        &moe_mid,
+                        moe_mid,
                         &branch_out,
                         &scratch,
                         seq_len,
@@ -4351,26 +4441,23 @@ impl GpuMagi2Model {
                     );
 
                     let sh_d = mc.shared_expert_intermediate_size;
-                    let sh_gu = self.dev.empty_f32(seq_len * 2 * sh_d);
-                    let sh_act = self.dev.empty_f32(seq_len * sh_d);
-                    let sh_out = self.dev.empty_f32(seq_len * c);
+                    let gu = mlp_gu_buf.as_ref().expect("hoisted mlp_gu_buf");
+                    let act = mlp_act_buf.as_ref().expect("hoisted mlp_act_buf");
+                    let exp_out = moe_exp_out_buf.as_ref().expect("hoisted moe_exp_out_buf");
                     moe.shared_gate_up_proj
-                        .forward(&self.dev, &xn, &sh_gu, &scratch, seq_len, &ctx.sizes);
-                    magi2_swiglu7_gpu(&self.dev, &sh_gu, &sh_act, seq_len, sh_d);
+                        .forward(&self.dev, &xn, gu, &scratch, seq_len, &ctx.sizes);
+                    magi2_swiglu7_gpu(&self.dev, gu, act, seq_len, sh_d);
                     moe.shared_down_proj
-                        .forward(&self.dev, &sh_act, &sh_out, &scratch, seq_len, &ctx.sizes);
-                    add_inplace_gpu(&self.dev, &branch_out, &sh_out, seq_len * c);
+                        .forward(&self.dev, act, exp_out, &scratch, seq_len, &ctx.sizes);
+                    add_inplace_gpu(&self.dev, &branch_out, exp_out, seq_len * c);
 
                     let sp_d = mc.modality_specific_expert_intermediate_size;
-                    let sp_gu = self.dev.empty_f32(seq_len * 2 * sp_d);
-                    let sp_act = self.dev.empty_f32(seq_len * sp_d);
-                    let sp_out = self.dev.empty_f32(seq_len * c);
                     moe.modality_gate_up_proj
-                        .forward(&self.dev, &xn, &sp_gu, &scratch, seq_len, &ctx.sizes);
-                    magi2_swiglu7_gpu(&self.dev, &sp_gu, &sp_act, seq_len, sp_d);
+                        .forward(&self.dev, &xn, gu, &scratch, seq_len, &ctx.sizes);
+                    magi2_swiglu7_gpu(&self.dev, gu, act, seq_len, sp_d);
                     moe.modality_down_proj
-                        .forward(&self.dev, &sp_act, &sp_out, &scratch, seq_len, &ctx.sizes);
-                    add_inplace_gpu(&self.dev, &branch_out, &sp_out, seq_len * c);
+                        .forward(&self.dev, act, exp_out, &scratch, seq_len, &ctx.sizes);
+                    add_inplace_gpu(&self.dev, &branch_out, exp_out, seq_len * c);
                 }
             }
 
@@ -4406,30 +4493,42 @@ impl GpuMagi2Model {
             .read_f32(&normed_out)
             .map_err(|e| anyhow::anyhow!("read_f32 post_norm: {e}"))?;
         let mut out = vec![0.0f32; seq_len * out_c];
-        for r in 0..seq_len {
-            let xr = self.dev.create_f32(&normed_host[r * w..(r + 1) * w]);
-            match modality[r] {
-                MODALITY_VIDEO => {
-                    let ob = self.dev.empty_f32(cfg.video_in_channels);
-                    self.final_linear_video
-                        .forward(&self.dev, &xr, &ob, &scratch, 1);
-                    let y = self
-                        .dev
-                        .read_f32(&ob)
-                        .map_err(|e| anyhow::anyhow!("read_f32 final_video: {e}"))?;
-                    out[r * out_c..r * out_c + cfg.video_in_channels].copy_from_slice(&y);
-                }
-                MODALITY_AUDIO => {
-                    let ob = self.dev.empty_f32(cfg.audio_in_channels);
-                    self.final_linear_audio
-                        .forward(&self.dev, &xr, &ob, &scratch, 1);
-                    let y = self
-                        .dev
-                        .read_f32(&ob)
-                        .map_err(|e| anyhow::anyhow!("read_f32 final_audio: {e}"))?;
-                    out[r * out_c..r * out_c + cfg.audio_in_channels].copy_from_slice(&y);
-                }
-                _ => {}
+        if !vid_pos.is_empty() {
+            let n_v = vid_pos.len();
+            let vc = cfg.video_in_channels;
+            let mut x_v = Vec::with_capacity(n_v * w);
+            for &r in &vid_pos {
+                x_v.extend_from_slice(&normed_host[r * w..(r + 1) * w]);
+            }
+            let xb = self.dev.create_f32(&x_v);
+            let ob = self.dev.empty_f32(n_v * vc);
+            self.final_linear_video
+                .forward(&self.dev, &xb, &ob, &scratch, n_v);
+            let y_v = self
+                .dev
+                .read_f32(&ob)
+                .map_err(|e| anyhow::anyhow!("read_f32 final_video: {e}"))?;
+            for (i, &r) in vid_pos.iter().enumerate() {
+                out[r * out_c..r * out_c + vc].copy_from_slice(&y_v[i * vc..(i + 1) * vc]);
+            }
+        }
+        if !aud_pos.is_empty() {
+            let n_a = aud_pos.len();
+            let ac = cfg.audio_in_channels;
+            let mut x_a = Vec::with_capacity(n_a * w);
+            for &r in &aud_pos {
+                x_a.extend_from_slice(&normed_host[r * w..(r + 1) * w]);
+            }
+            let xb = self.dev.create_f32(&x_a);
+            let ob = self.dev.empty_f32(n_a * ac);
+            self.final_linear_audio
+                .forward(&self.dev, &xb, &ob, &scratch, n_a);
+            let y_a = self
+                .dev
+                .read_f32(&ob)
+                .map_err(|e| anyhow::anyhow!("read_f32 final_audio: {e}"))?;
+            for (i, &r) in aud_pos.iter().enumerate() {
+                out[r * out_c..r * out_c + ac].copy_from_slice(&y_a[i * ac..(i + 1) * ac]);
             }
         }
         Ok(out)

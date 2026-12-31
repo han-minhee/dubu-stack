@@ -589,6 +589,23 @@ pub(crate) fn gemv_uprog24_q8_1_batch_cuda_kernel(
             let l0 = lv.extract(0usize);
             let l1 = lv.extract(1usize);
             let ws = unpack_ue5m3(scales[sc_base + k_blk] >> s_sh);
+            // Hoist 2-bit plane unpacking out of the token loop (saves up to 16x ALU ops).
+            let wh0 = i32::reinterpret(spread_2bit_x4(h0));
+            let wh1 = i32::reinterpret(spread_2bit_x4(h0 >> 8u32));
+            let wh2 = i32::reinterpret(spread_2bit_x4(h0 >> 16u32));
+            let wh3 = i32::reinterpret(spread_2bit_x4(h0 >> 24u32));
+            let wl0 = i32::reinterpret(spread_2bit_x4(l0));
+            let wl1 = i32::reinterpret(spread_2bit_x4(l0 >> 8u32));
+            let wl2 = i32::reinterpret(spread_2bit_x4(l0 >> 16u32));
+            let wl3 = i32::reinterpret(spread_2bit_x4(l0 >> 24u32));
+            let wh4 = i32::reinterpret(spread_2bit_x4(h1));
+            let wh5 = i32::reinterpret(spread_2bit_x4(h1 >> 8u32));
+            let wh6 = i32::reinterpret(spread_2bit_x4(h1 >> 16u32));
+            let wh7 = i32::reinterpret(spread_2bit_x4(h1 >> 24u32));
+            let wl4 = i32::reinterpret(spread_2bit_x4(l1));
+            let wl5 = i32::reinterpret(spread_2bit_x4(l1 >> 8u32));
+            let wl6 = i32::reinterpret(spread_2bit_x4(l1 >> 16u32));
+            let wl7 = i32::reinterpret(spread_2bit_x4(l1 >> 24u32));
 
             #[unroll]
             for b in 0..tile_b {
@@ -600,22 +617,33 @@ pub(crate) fn gemv_uprog24_q8_1_batch_cuda_kernel(
                 let xd = x_scales[blk_off + k_blk];
                 let x_bias = 7.5f32 * f32::cast_from(x_sums[blk_off + k_blk]);
 
+                let xw0 = i32::reinterpret(xv0.extract(0usize));
+                let xw1 = i32::reinterpret(xv0.extract(1usize));
+                let xw2 = i32::reinterpret(xv0.extract(2usize));
+                let xw3 = i32::reinterpret(xv0.extract(3usize));
+                let xw4 = i32::reinterpret(xv1.extract(0usize));
+                let xw5 = i32::reinterpret(xv1.extract(1usize));
+                let xw6 = i32::reinterpret(xv1.extract(2usize));
+                let xw7 = i32::reinterpret(xv1.extract(3usize));
+
                 let mut hi_dot = 0i32;
                 let mut lo_dot = 0i32;
-                #[unroll]
-                for k4 in 0..4usize {
-                    let xw = i32::reinterpret(xv0.extract(k4));
-                    let sh = (k4 * 8usize) as u32;
-                    hi_dot = dp4a(i32::reinterpret(spread_2bit_x4(h0 >> sh)), xw, hi_dot);
-                    lo_dot = dp4a(i32::reinterpret(spread_2bit_x4(l0 >> sh)), xw, lo_dot);
-                }
-                #[unroll]
-                for k4 in 0..4usize {
-                    let xw = i32::reinterpret(xv1.extract(k4));
-                    let sh = (k4 * 8usize) as u32;
-                    hi_dot = dp4a(i32::reinterpret(spread_2bit_x4(h1 >> sh)), xw, hi_dot);
-                    lo_dot = dp4a(i32::reinterpret(spread_2bit_x4(l1 >> sh)), xw, lo_dot);
-                }
+                hi_dot = dp4a(wh0, xw0, hi_dot);
+                lo_dot = dp4a(wl0, xw0, lo_dot);
+                hi_dot = dp4a(wh1, xw1, hi_dot);
+                lo_dot = dp4a(wl1, xw1, lo_dot);
+                hi_dot = dp4a(wh2, xw2, hi_dot);
+                lo_dot = dp4a(wl2, xw2, lo_dot);
+                hi_dot = dp4a(wh3, xw3, hi_dot);
+                lo_dot = dp4a(wl3, xw3, lo_dot);
+                hi_dot = dp4a(wh4, xw4, hi_dot);
+                lo_dot = dp4a(wl4, xw4, lo_dot);
+                hi_dot = dp4a(wh5, xw5, hi_dot);
+                lo_dot = dp4a(wl5, xw5, lo_dot);
+                hi_dot = dp4a(wh6, xw6, hi_dot);
+                lo_dot = dp4a(wl6, xw6, lo_dot);
+                hi_dot = dp4a(wh7, xw7, hi_dot);
+                lo_dot = dp4a(wl7, xw7, lo_dot);
                 acc[b] = fma(
                     ws * xd,
                     f32::cast_from((hi_dot << 2i32) + lo_dot) - x_bias,

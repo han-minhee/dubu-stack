@@ -204,11 +204,12 @@ mod native {
                     .enumerate()
                     .for_each(|(r, dst)| *dst = dot(r)[0]);
             } else {
-                let block: Vec<_> = (0..rows)
-                    .into_par_iter()
+                let mut block = vec![[0.0f32; N]; rows];
+                block
+                    .par_iter_mut()
                     .with_min_len(32)
-                    .map(dot)
-                    .collect();
+                    .enumerate()
+                    .for_each(|(r, dst)| *dst = dot(r));
                 for i in 0..N {
                     for (dst, src) in y[i * rows..].iter_mut().zip(&block) {
                         *dst = src[i];

@@ -20,7 +20,7 @@ pub(super) fn try_linear(
 ) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if dev.profile.backend_name != "cpu"
-        || !(1..=32).contains(&batch)
+        || !(1..=512).contains(&batch)
         || rows < 8
         // For tiny decode and prompt matrices, fetching three resources
         // separately costs more than the CubeCL CPU projection.
@@ -148,6 +148,33 @@ impl Matrix<'_> {
 
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dot256<const B: usize>(q: &[u8], s: &[u8], x: &[f32]) -> [f32; B] {
+    if B >= 2 {
+        // 2 accumulators per lane keep B=4 at 8 live YMM registers (no AVX2 stack spills).
+        let mut acc = [[_mm256_setzero_ps(); 2]; B];
+        for (k, block) in q.as_chunks::<32>().0.iter().enumerate() {
+            let d = u16::from_le_bytes([s[k * 2], s[k * 2 + 1]]);
+            let scale = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(d))));
+            for i in 0..4 {
+                // SAFETY: four 8-byte loads partition the block. The caller
+                // supplies B complete input rows with the same width as q.
+                unsafe {
+                    let bytes = _mm_loadl_epi64(block.as_ptr().add(i * 8).cast());
+                    let w = _mm256_mul_ps(scale, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes)));
+                    let slot = i & 1;
+                    for (b, a) in acc.iter_mut().enumerate() {
+                        let v = _mm256_loadu_ps(x.as_ptr().add(b * q.len() + k * 32 + i * 8));
+                        a[slot] = _mm256_fmadd_ps(w, v, a[slot]);
+                    }
+                }
+            }
+        }
+        return acc.map(|a| {
+            let v = _mm256_add_ps(a[0], a[1]);
+            let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+            let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+            _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps::<0x55>(v, v)))
+        });
+    }
     let mut acc = [[_mm256_setzero_ps(); 4]; B];
     for (k, block) in q.as_chunks::<32>().0.iter().enumerate() {
         let d = u16::from_le_bytes([s[k * 2], s[k * 2 + 1]]);
