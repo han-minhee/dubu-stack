@@ -255,7 +255,7 @@ impl NativeEngineTarget {
         let t0 = Instant::now();
         let (token_ids, text, stats) = if let Some(ids) = &req.token_ids {
             let (out_ids, st) = self.engine.generate_tokens_isolated(ids, &params, None)?;
-            let decoded = self.engine.tokenizer.decode(&out_ids, true);
+            let decoded = self.engine.tokenizer.decode_preserving_reasoning(&out_ids);
             (out_ids, decoded, st)
         } else if let Some(msgs) = &req.messages {
             let formatted = self.engine.format_chat(msgs);
@@ -264,7 +264,7 @@ impl NativeEngineTarget {
                 .tokenizer
                 .encode(&formatted, self.engine.tokenizer.add_bos_token);
             let (out_ids, st) = self.engine.generate_tokens_isolated(&ids, &params, None)?;
-            let decoded = self.engine.tokenizer.decode(&out_ids, true);
+            let decoded = self.engine.tokenizer.decode_preserving_reasoning(&out_ids);
             (out_ids, decoded, st)
         } else {
             let prompt = req.raw_prompt.as_deref().unwrap_or("");
@@ -273,7 +273,7 @@ impl NativeEngineTarget {
                 .tokenizer
                 .encode(prompt, self.engine.tokenizer.add_bos_token);
             let (out_ids, st) = self.engine.generate_tokens_isolated(&ids, &params, None)?;
-            let decoded = self.engine.tokenizer.decode(&out_ids, true);
+            let decoded = self.engine.tokenizer.decode_preserving_reasoning(&out_ids);
             (out_ids, decoded, st)
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;

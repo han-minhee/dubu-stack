@@ -675,28 +675,32 @@ fn qwen3_think_marker_template_streaming_and_parser_boundaries() {
         let prompt = tok.apply_chat_template(&msgs, true);
         assert_eq!(
             prompt,
-            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         );
         let reason_prompt = tok.apply_chat_template_with_reasoning(&msgs, true, true);
         assert!(reason_prompt.starts_with("<|im_start|>user\nhi<|im_end|>\n"));
-        assert!(reason_prompt.ends_with("<|im_start|>assistant\n"));
+        assert!(reason_prompt.ends_with("<|im_start|>assistant\n<think>"));
 
         // Token IDs: 3 = <think>, 4 = </think>, 5/6 = h/i, 7 = Okay.
         let ids = [3u32, 5, 6, 4, 7];
         let keep = tok.decode(&ids, false);
         let strip = tok.decode(&ids, true);
         assert_eq!(keep, "<think>hi</think>Okay");
-        // `<think>`/`</think>` are classified as control tokens regardless of GGUF
-        // token_type (is_deepseek_v41_control_token), so skip_special decoding drops
-        // them. The bench local target decodes with skip_special=true, which strips
-        // think tags from scored text and leaves raw CoT as the answer.
-        assert_eq!(strip, "hiOkay");
+        // `<think>`/`</think>` are special only when GGUF token_type=CONTROL in this
+        // fixture; regular decode(skip_special) drops them only in that case, while
+        // StreamingDecoder preserves reasoning delimiters even when special.
+        let expected_strip = if control_think {
+            "hiOkay"
+        } else {
+            "<think>hi</think>Okay"
+        };
+        assert_eq!(strip, expected_strip);
 
         let mut stream = StreamingDecoder::new(&tok, false);
         assert_eq!(stream.push_batch(&ids), keep);
         assert_eq!(stream.flush(), "");
         let mut stream_skip = StreamingDecoder::new(&tok, true);
-        assert_eq!(stream_skip.push_batch(&ids), strip);
+        assert_eq!(stream_skip.push_batch(&ids), keep);
         assert_eq!(stream_skip.flush(), "");
     }
 

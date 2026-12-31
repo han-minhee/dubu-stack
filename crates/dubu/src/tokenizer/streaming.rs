@@ -58,13 +58,13 @@ impl<'a> StreamingDecoder<'a> {
     }
 
     fn push_into(&mut self, token_id: u32, out: &mut String) {
-        let is_special = self.special_ids.contains(&token_id);
-        if is_special && self.skip_special {
-            return;
-        }
         let Some(tok_str) = self.tok.tokens.get(token_id as usize) else {
             return;
         };
+        let is_special = self.special_ids.contains(&token_id);
+        if is_special && self.skip_special && !is_reasoning_delimiter_token(tok_str) {
+            return;
+        }
         if is_special {
             self.flush_into(out);
             out.push_str(tok_str);
