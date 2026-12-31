@@ -362,8 +362,13 @@ pub fn flash_attention_ex_with_split(
             dev.record_launch();
             return;
         }
-        if dev.profile.backend_name == "rocm-hip"
+        if (dev.profile.backend_name == "rocm-hip"
+            || (dev.profile.backend_name == "cuda"
+                && dev.has_fixed_plane_dim(32)
+                && !dev.is_capturing()))
             && (2..=8).contains(&batch)
+            && n_kv_heads > 0
+            && n_heads.is_multiple_of(n_kv_heads)
             && kv_span >= 256
             && batch * n_heads < 256
             && words_per_lane <= 4
@@ -595,8 +600,13 @@ pub fn flash_attention_decode_batched(
         && (head_dim == 4 * plane_dim || head_dim == 8 * plane_dim || head_dim == 16 * plane_dim)
     {
         let words_per_lane = (head_dim / (4 * plane_dim)) as u32;
-        if dev.profile.backend_name == "rocm-hip"
+        if (dev.profile.backend_name == "rocm-hip"
+            || (dev.profile.backend_name == "cuda"
+                && dev.has_fixed_plane_dim(32)
+                && !dev.is_capturing()))
             && (2..=8).contains(&batch)
+            && n_kv_heads > 0
+            && n_heads.is_multiple_of(n_kv_heads)
             && batch * n_heads < 256
             && words_per_lane <= 4
             && std::env::var_os("DUBU_DEV_NO_BATCHED_SPLIT_KV").is_none()

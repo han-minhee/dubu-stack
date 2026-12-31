@@ -110,7 +110,10 @@ impl ModelConfig {
                         n_kv_heads: n_kv,
                         head_dim: hd,
                         shared_source,
-                        kv_tied_k_v: g4.has_alternative_attn,
+                        // Separate K/V buffers are required even with alternative attention
+                        // because the RoPE/KV-write kernel writes K (normed+RoPE) and V
+                        // (weightless norm, no RoPE) to distinct buffers.
+                        kv_tied_k_v: false,
                         is_recurrent: !owned_layer,
                         window_size: if is_swa {
                             self.frontier.sliding_window

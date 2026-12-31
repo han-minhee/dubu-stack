@@ -188,8 +188,14 @@ pub fn try_gemm_bf16_cp_async_wmma_cuda(
         return true;
     }
     if caps.sm_version >= 80 && cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
+        const BK64_64X64_SMEM: usize = 2 * 64 * 72 * 2 + 1024 * 4;
+        const BK64_128X128_SMEM: usize = 2 * 128 * 72 * 2 + 2048 * 4;
+        let use_128 = cfg.tile_m == 128 && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
+        if !use_128 && BK64_64X64_SMEM > caps.max_shared_mem_bytes {
+            return false;
+        }
         unsafe {
-            if cfg.tile_m == 64 && cfg.tile_n == 64 {
+            if !use_128 {
                 let count =
                     CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
                 gemm_half_bk64_wmma_64x64_cuda_kernel::launch_unchecked::<bf16>(
@@ -278,8 +284,14 @@ pub fn try_gemm_f16_cp_async_wmma_cuda(
         return true;
     }
     if caps.sm_version >= 80 && cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
+        const BK64_64X64_SMEM: usize = 2 * 64 * 72 * 2 + 1024 * 4;
+        const BK64_128X128_SMEM: usize = 2 * 128 * 72 * 2 + 2048 * 4;
+        let use_128 = cfg.tile_m == 128 && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
+        if !use_128 && BK64_64X64_SMEM > caps.max_shared_mem_bytes {
+            return false;
+        }
         unsafe {
-            if cfg.tile_m == 64 && cfg.tile_n == 64 {
+            if !use_128 {
                 let count =
                     CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
                 gemm_half_bk64_wmma_64x64_cuda_kernel::launch_unchecked::<f16>(
@@ -417,8 +429,14 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
         return true;
     }
     if cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
+        const BK64_64X64_SMEM: usize = 2 * 64 * 72 * 2 + 1024 * 4;
+        const BK64_128X128_SMEM: usize = 2 * 128 * 72 * 2 + 2048 * 4;
+        let use_128 = cfg.tile_m == 128 && BK64_128X128_SMEM <= caps.max_shared_mem_bytes;
+        if !use_128 && BK64_64X64_SMEM > caps.max_shared_mem_bytes {
+            return false;
+        }
         unsafe {
-            if cfg.tile_m == 64 && cfg.tile_n == 64 {
+            if !use_128 {
                 let count64 =
                     CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
                 gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel::launch_unchecked(
@@ -490,13 +508,22 @@ pub fn try_gemm_q8_0_cp_async_wmma_cuda(
         return false;
     }
     let cfg = caps.select_wmma_tile(batch, rows, cols, true);
-    let smem_128 = 2 * (128 + 128) * (cfg.tile_k as usize) * 2;
-    if !cfg.use_cp_async
-        || !cfg.use_bf16
-        || (cfg.tile_m != 128 && smem_128 > caps.max_shared_mem_bytes)
-    {
+    if !cfg.use_cp_async || !cfg.use_bf16 {
         return false;
     }
+    // Exact footprint of gemm_q8_0_cp_async_wmma_128x128_cuda_kernel:
+    // sh_qs (2 * 128 * tile_k B) + sh_w (128 * stride * 2 B) + sh_x (2 * 128 * stride * 2 B)
+    // + sh_out (2048 * 4 B) + barriers (64 B).
+    let q8_smem =
+        |tk: usize, stride: usize| -> usize { 2 * 128 * tk + 3 * 128 * stride * 2 + 2048 * 4 + 64 };
+    let (tile_k, stride) =
+        if q8_smem(cfg.tile_k, cfg.smem_stride_elems) <= caps.max_shared_mem_bytes {
+            (cfg.tile_k, cfg.smem_stride_elems)
+        } else if cfg.tile_k > 32 && q8_smem(32, 40) <= caps.max_shared_mem_bytes {
+            (32, 40)
+        } else {
+            return false;
+        };
     let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
     let dim = CubeDim::new_1d(256);
     unsafe {
@@ -515,8 +542,8 @@ pub fn try_gemm_q8_0_cp_async_wmma_cuda(
             (scales_per_row_u32 * 2) as u32,
             x_scale,
             inv_x_scale,
-            cfg.tile_k,
-            cfg.smem_stride_elems,
+            tile_k,
+            stride,
         );
     }
     dev.record_launch();

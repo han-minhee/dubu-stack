@@ -26,7 +26,8 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write(
     neox: bool,
     kv_q8: bool,
 ) {
-    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
     let qn = q_norm_w.unwrap_or(v);
     let kn = k_norm_w.unwrap_or(v);
     let max_heads = n_heads.max(n_kv_heads) as u32;
@@ -58,7 +59,8 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write(
             rope_theta,
             rms_eps,
             neox,
-            has_qk_norm,
+            has_q_norm,
+            has_k_norm,
             kv_q8,
             false,
         );
@@ -95,7 +97,8 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
     neox: bool,
     kv_q8: bool,
 ) {
-    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
     let qn = q_norm_w.unwrap_or(v);
     let kn = k_norm_w.unwrap_or(v);
     let max_heads = n_heads.max(n_kv_heads) as u32;
@@ -127,7 +130,8 @@ pub fn fused_qwen4_qsa_qkv_norm_rope_kv_write_batched(
             rope_theta,
             rms_eps,
             neox,
-            has_qk_norm,
+            has_q_norm,
+            has_k_norm,
             kv_q8,
             true,
         );
@@ -306,7 +310,8 @@ pub fn fused_rope_kv_write_packed_qkv(
     kv_q8: bool,
     cfg: RopeConfig<'_>,
 ) {
-    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
     let qn = q_norm_w.unwrap_or(qkv);
     let kn = k_norm_w.unwrap_or(qkv);
     let has_custom = cfg.custom_freqs.is_some();
@@ -348,7 +353,8 @@ pub fn fused_rope_kv_write_packed_qkv(
             cfg.neox,
             cfg.inverse,
             has_custom,
-            has_qk_norm,
+            has_q_norm,
+            has_k_norm,
             cfg.v_rms_norm,
             cfg.tie_k_v,
             cfg.write_kv,
@@ -381,7 +387,8 @@ pub fn fused_rope_kv_write_packed_qkv_batched(
     kv_q8: bool,
     cfg: RopeConfig<'_>,
 ) {
-    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
     let qn = q_norm_w.unwrap_or(qkv);
     let kn = k_norm_w.unwrap_or(qkv);
     let has_custom = cfg.custom_freqs.is_some();
@@ -423,7 +430,8 @@ pub fn fused_rope_kv_write_packed_qkv_batched(
             cfg.neox,
             cfg.inverse,
             has_custom,
-            has_qk_norm,
+            has_q_norm,
+            has_k_norm,
             cfg.v_rms_norm,
             cfg.tie_k_v,
             cfg.write_kv,
@@ -456,7 +464,8 @@ pub fn fused_rope_kv_write_ex(
     kv_q8: bool,
     cfg: RopeConfig<'_>,
 ) {
-    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
     let qn = q_norm_w.unwrap_or(v);
     let kn = k_norm_w.unwrap_or(v);
     let has_custom = cfg.custom_freqs.is_some();
@@ -498,7 +507,8 @@ pub fn fused_rope_kv_write_ex(
             cfg.neox,
             cfg.inverse,
             has_custom,
-            has_qk_norm,
+            has_q_norm,
+            has_k_norm,
             cfg.v_rms_norm,
             cfg.tie_k_v,
             cfg.write_kv,
@@ -533,7 +543,8 @@ pub fn fused_rope_kv_write_ex_batched(
     kv_q8: bool,
     cfg: RopeConfig<'_>,
 ) {
-    let has_qk_norm = q_norm_w.is_some() && k_norm_w.is_some();
+    let has_q_norm = q_norm_w.is_some();
+    let has_k_norm = k_norm_w.is_some();
     let qn = q_norm_w.unwrap_or(v);
     let kn = k_norm_w.unwrap_or(v);
     let has_custom = cfg.custom_freqs.is_some();
@@ -575,7 +586,8 @@ pub fn fused_rope_kv_write_ex_batched(
             cfg.neox,
             cfg.inverse,
             has_custom,
-            has_qk_norm,
+            has_q_norm,
+            has_k_norm,
             cfg.v_rms_norm,
             cfg.tie_k_v,
             cfg.write_kv,
