@@ -288,8 +288,8 @@ impl Magi2Config {
         ensure!(self.hidden_size > 0, "hidden_size must be > 0");
         ensure!(self.head_dim > 0, "head_dim must be > 0");
         ensure!(
-            self.head_dim.is_multiple_of(8),
-            "head_dim ({}) must be a multiple of 8 for 4-axis FourierRoPE",
+            self.head_dim.is_multiple_of(8) && self.head_dim <= 128,
+            "head_dim ({}) must be a multiple of 8 and <= 128 for 4-axis FourierRoPE and attention kernel shared memory",
             self.head_dim
         );
         ensure!(self.num_heads_kv > 0, "num_heads_kv must be > 0");
@@ -399,7 +399,13 @@ impl Magi2Schedule {
     }
 
     fn shifted_sigmas(&self, shift: f32) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.steps + 1);
+        if self.steps == 0 || !shift.is_finite() || shift <= 0.0 {
+            return vec![0.0];
+        }
+        let Some(cap) = self.steps.checked_add(1) else {
+            return vec![0.0];
+        };
+        let mut out = Vec::with_capacity(cap);
         for i in 0..self.steps {
             let t = 1.0 - (i as f32 / self.steps as f32);
             out.push(Self::shift_t(t, shift).clamp(0.0, 1.0));
@@ -440,22 +446,32 @@ impl Magi2Schedule {
         );
         ensure!(temporal_stride > 0, "temporal_stride must be > 0");
         let tail = if (fps - 25.0).abs() < 1e-4 {
-            1.0f32
+            1.0f64
         } else {
-            0.0f32
+            0.0f64
         };
-        let raw_frames = seconds * fps;
+        let fps64 = f64::from(fps);
+        let raw_frames = f64::from(seconds) * fps64;
+        ensure!(raw_frames.is_finite(), "duration * fps overflow");
         let snapped = if (raw_frames - raw_frames.round()).abs() <= 1e-6 {
             raw_frames.round()
         } else {
             raw_frames
         };
-        let video =
-            (((snapped - 1.0 - tail) / temporal_stride as f32).ceil() as isize + 1).max(1) as usize;
-        let clip_sec = (1.0 + (temporal_stride as f32) * ((video - 1) as f32) + tail) / fps;
-        let audio = ((clip_sec * (AUDIO_SAMPLE_RATE as f32) / (AUDIO_HOP_SAMPLES as f32)).ceil()
-            as isize)
-            .max(1) as usize;
+        let stride64 = f64::from(temporal_stride);
+        let video_f = ((snapped - 1.0 - tail) / stride64).ceil() + 1.0;
+        ensure!(
+            video_f.is_finite() && video_f <= (usize::MAX as f64),
+            "computed video latent length out of range"
+        );
+        let video = video_f.max(1.0) as usize;
+        let clip_sec = (1.0 + stride64 * ((video - 1) as f64) + tail) / fps64;
+        let audio_f = (clip_sec * (AUDIO_SAMPLE_RATE as f64) / (AUDIO_HOP_SAMPLES as f64)).ceil();
+        ensure!(
+            audio_f.is_finite() && audio_f <= (usize::MAX as f64),
+            "computed audio latent length out of range"
+        );
+        let audio = audio_f.max(1.0) as usize;
         Ok((video, audio))
     }
 }
@@ -490,25 +506,31 @@ pub fn compute_fourier_rope(
     multimodal: bool,
 ) -> Result<Vec<f32>> {
     let stride = if multimodal { 10 } else { 9 };
+    let expected_coords = seq_len
+        .checked_mul(stride)
+        .context("FourierRoPE coords size overflow")?;
     ensure!(
-        coords.len() == seq_len * stride,
+        coords.len() == expected_coords,
         "coords len ({}) != seq_len({seq_len}) * stride({stride})",
         coords.len()
     );
     ensure!(
-        head_dim.is_multiple_of(8),
-        "head_dim ({head_dim}) must be a multiple of 8"
+        head_dim > 0 && head_dim.is_multiple_of(8) && head_dim <= 512,
+        "head_dim ({head_dim}) must be a positive multiple of 8 and <= 512"
     );
     let num_bands = head_dim / 8;
     let num_axes = if multimodal { 4 } else { 3 };
     let half_rope = num_axes * num_bands;
     let rope_dim = half_rope * 2;
+    let out_len = seq_len
+        .checked_mul(rope_dim)
+        .context("FourierRoPE output size overflow")?;
     let mut bands = vec![0.0f32; num_bands];
     for (i, b) in bands.iter_mut().enumerate() {
         *b = 1.0 / 10000.0f32.powf(i as f32 / num_bands as f32);
     }
 
-    let mut out = vec![0.0f32; seq_len * rope_dim];
+    let mut out = vec![0.0f32; out_len];
     let first = usize::from(multimodal);
     for row in 0..seq_len {
         let c = &coords[row * stride..(row + 1) * stride];
@@ -885,6 +907,14 @@ impl GroupedLinear {
             self.num_modality == NUM_MODALITIES,
             "unsupported num_modality"
         );
+        let size_sum = sizes
+            .iter()
+            .try_fold(0usize, |acc, &cnt| acc.checked_add(cnt))
+            .context("GroupedLinear modality size sum overflow")?;
+        ensure!(
+            size_sum == rows,
+            "GroupedLinear modality sizes sum ({size_sum}) != rows ({rows})"
+        );
         let mut row_start = 0usize;
         for (m, &cnt) in sizes.iter().enumerate() {
             let wm = &self.weight[m * o * k..(m + 1) * o * k];
@@ -947,13 +977,35 @@ pub fn attention_with_sinks_cpu(
     num_heads_kv: usize,
     head_dim: usize,
 ) -> Result<Vec<f32>> {
-    ensure!(q.len() == seq_len * num_heads_q * head_dim);
-    ensure!(k.len() == seq_len * num_heads_kv * head_dim);
-    ensure!(v.len() == seq_len * num_heads_kv * head_dim);
+    ensure!(valid <= seq_len, "valid ({valid}) > seq_len ({seq_len})");
+    ensure!(
+        num_heads_q > 0 && num_heads_kv > 0 && head_dim > 0,
+        "attention head dimensions must be positive"
+    );
+    ensure!(
+        num_heads_q.is_multiple_of(num_heads_kv),
+        "num_heads_q ({num_heads_q}) must be divisible by num_heads_kv ({num_heads_kv})"
+    );
+    let q_dim = num_heads_q
+        .checked_mul(head_dim)
+        .context("attention q_dim overflow")?;
+    let kv_dim = num_heads_kv
+        .checked_mul(head_dim)
+        .context("attention kv_dim overflow")?;
+    let q_len = seq_len
+        .checked_mul(q_dim)
+        .context("attention q buffer overflow")?;
+    let kv_len = seq_len
+        .checked_mul(kv_dim)
+        .context("attention kv buffer overflow")?;
+    ensure!(q.len() == q_len);
+    ensure!(k.len() == kv_len);
+    ensure!(v.len() == kv_len);
     ensure!(sinks.len() == num_heads_q);
     let group = num_heads_q / num_heads_kv;
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let mut out = vec![0.0f32; seq_len * num_heads_q * head_dim];
+    let mut out = vec![0.0f32; q_len];
+    let mut acc = vec![0.0f32; head_dim];
 
     for qi in 0..valid {
         for (h, &sink) in sinks.iter().enumerate().take(num_heads_q) {
@@ -961,7 +1013,7 @@ pub fn attention_with_sinks_cpu(
             let q_base = (qi * num_heads_q + h) * head_dim;
             let mut m_run = f32::NEG_INFINITY;
             let mut l_run = 0.0f32;
-            let mut acc = vec![0.0f32; head_dim];
+            acc.fill(0.0);
             for ki in 0..valid {
                 let k_base = (ki * num_heads_kv + kvh) * head_dim;
                 let mut dot = 0.0f32;
@@ -993,9 +1045,15 @@ pub fn attention_with_sinks_cpu(
     Ok(out)
 }
 
-/// CPU Sinkhorn-Knopp doubly stochastic projection (`20` iterations, `softmax + 1e-12`).
-pub fn sinkhorn_knopp_cpu(logits: &[f32], n: usize, iters: usize) -> Vec<f32> {
-    let mut m = vec![0.0f32; n * n];
+/// Checked Sinkhorn-Knopp doubly stochastic projection writing into `m`.
+fn sinkhorn_knopp_into(logits: &[f32], m: &mut [f32], n: usize, iters: usize) -> Result<()> {
+    let nn = n.checked_mul(n).context("sinkhorn matrix size overflow")?;
+    ensure!(
+        n > 0 && logits.len() == nn && m.len() == nn,
+        "sinkhorn matrix size mismatch (n={n}, logits={}, out={})",
+        logits.len(),
+        m.len()
+    );
     for r in 0..n {
         let row = &logits[r * n..(r + 1) * n];
         let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1034,6 +1092,14 @@ pub fn sinkhorn_knopp_cpu(logits: &[f32], n: usize, iters: usize) -> Vec<f32> {
             }
         }
     }
+    Ok(())
+}
+
+/// CPU Sinkhorn-Knopp doubly stochastic projection (`20` iterations, `softmax + 1e-12`).
+pub fn sinkhorn_knopp_cpu(logits: &[f32], n: usize, iters: usize) -> Vec<f32> {
+    let nn = n.checked_mul(n).expect("sinkhorn matrix size overflow");
+    let mut m = vec![0.0f32; nn];
+    sinkhorn_knopp_into(logits, &mut m, n, iters).expect("sinkhorn_knopp_cpu input mismatch");
     m
 }
 
@@ -1061,22 +1127,32 @@ impl Magi2MhcWeights {
         let normed = magi2_rms_norm_cpu(streams, rows, width, None, sizes, MAGI2_NORM_EPS)?;
         let h_raw = self.proj.forward(&normed, rows, sizes)?;
         let h_dim = 2 * n + n * n;
+        ensure!(
+            self.bias.len() == h_dim,
+            "mHC bias len mismatch ({} != {h_dim})",
+            self.bias.len()
+        );
+        ensure!(
+            h_raw.len() == rows.checked_mul(h_dim).context("mHC h_raw size overflow")?,
+            "mHC h_raw len mismatch"
+        );
         let mut h_post = vec![0.0f32; rows * n];
         let mut h_res = vec![0.0f32; rows * n * n];
         let mut mixed = vec![0.0f32; rows * c];
+        let mut pre_s = vec![0.0f32; n];
+        let mut res_logits = vec![0.0f32; n * n];
+        let mut m = vec![0.0f32; n * n];
 
         for t in 0..rows {
             let row = &h_raw[t * h_dim..(t + 1) * h_dim];
-            let mut pre_s = vec![0.0f32; n];
             for i in 0..n {
                 pre_s[i] = sigmoid(row[i] + self.bias[i]);
                 h_post[t * n + i] = 2.0 * sigmoid(row[n + i] + self.bias[n + i]);
             }
-            let mut res_logits = vec![0.0f32; n * n];
             for i in 0..n * n {
                 res_logits[i] = row[2 * n + i] + self.bias[2 * n + i];
             }
-            let m = sinkhorn_knopp_cpu(&res_logits, n, SINKHORN_ITERS);
+            sinkhorn_knopp_into(&res_logits, &mut m, n, SINKHORN_ITERS)?;
             h_res[t * n * n..(t + 1) * n * n].copy_from_slice(&m);
             for j in 0..c {
                 let mut acc = 0.0f32;
@@ -4579,9 +4655,8 @@ impl GpuMagi2Model {
         let decision = cache.decide(step_idx, total_steps, time_features);
         if decision == crate::models::diffusion::teacache::TeaCacheDecision::ReuseCached {
             let mut reused = latents.to_vec();
-            if cache.apply_residual(&mut reused).is_ok() {
-                return Ok((reused, true));
-            }
+            cache.apply_residual(&mut reused)?;
+            return Ok((reused, true));
         }
         let out = self.forward(
             latents,
@@ -4696,6 +4771,39 @@ mod tests {
         let y_neg = swiglu7_pair(2.0, -50.0);
         let exp_neg = 2.0 * sigmoid(1.702 * 2.0) * (-6.0);
         assert!((y_neg - exp_neg).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wave1c_validation_guards_reject_bad_shapes() {
+        let mut cfg = Magi2Config::tiny_for_test();
+        cfg.head_dim = 136;
+        assert!(cfg.validate().is_err());
+
+        assert!(Magi2Schedule::latent_lengths(f32::MAX, f32::MAX, 4).is_err());
+        assert_eq!(
+            Magi2Schedule {
+                steps: 0,
+                video_shift: 7.0,
+                audio_shift: 3.0,
+            }
+            .video_sigmas(),
+            vec![0.0]
+        );
+
+        assert!(compute_fourier_rope(&[], usize::MAX, 16, false).is_err());
+
+        let mut out = vec![0.0f32; 4];
+        assert!(sinkhorn_knopp_into(&[1.0, 2.0], &mut out, 2, 1).is_err());
+
+        let gl = GroupedLinear {
+            in_features: 2,
+            out_features: 2,
+            num_modality: NUM_MODALITIES,
+            weight: vec![0.0f32; NUM_MODALITIES * 4],
+        };
+        assert!(gl.forward(&[0.0f32; 4], 2, &[2, 1, 0]).is_err());
+
+        assert!(attention_with_sinks_cpu(&[], &[], &[], &[], 2, 3, 2, 1, 8).is_err());
     }
 
     #[test]
