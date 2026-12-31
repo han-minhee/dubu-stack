@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-struct CachedHipFn(HipFunction);
+pub(super) struct CachedHipFn(HipFunction);
 
 // SAFETY: `HipFunction` handles are resolved once from the process-lifetime `HiprtcRuntime`
 // singleton module (`'static`) and are immutable function descriptors safe to share across threads.
