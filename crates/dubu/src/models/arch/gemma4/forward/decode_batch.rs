@@ -2,6 +2,7 @@ use super::super::*;
 use super::gpu_forward_gemma4_core;
 use crate::kernels::{Device, GpuBuffer};
 use crate::kv::{PagedKvCache, SequenceKv};
+use crate::models::arch::ops::{batch_argmax_logits, upload_batched_decode_tables};
 use crate::models::config::{ModelConfig, ModelError, Result};
 use crate::models::dist::DistContext;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
@@ -154,22 +155,7 @@ pub fn gpu_forward_gemma4_verify_last_k(
         None,
         None,
     )?;
-    let logits_buf = if k == 1 {
-        &scratch.logits
-    } else {
-        &scratch.verify_logits
-    };
-    crate::kernels::sampling::argmax_f32_batch_with_scratch(
-        dev,
-        logits_buf,
-        &scratch.argmax_stage1_vals,
-        &scratch.argmax_stage1_idxs,
-        &scratch.batch_argmax_out,
-        k,
-        cfg.vocab_size,
-    );
-    let ids = dev.read_u32(&scratch.batch_argmax_out)?;
-    Ok(ids[..k].to_vec())
+    batch_argmax_logits(dev, cfg, scratch, k)
 }
 /// Batched multi-slot Gemma 4 decode logits step (`1..=MAX_DECODE_BATCH` independent sequences).
 #[allow(clippy::too_many_arguments)]
@@ -221,24 +207,7 @@ pub fn gpu_forward_gemma4_decode_batch_logits(
             None,
         );
     }
-    let mut positions = Vec::with_capacity(batch);
-    let mut seq_lens = Vec::with_capacity(batch);
-    let mut max_blocks = 1usize;
-    for s in seqs.iter_mut() {
-        kv.ensure_capacity(dev, s, s.seq_len + 1)?;
-        positions.push(s.seq_len as u32);
-        seq_lens.push((s.seq_len + 1) as u32);
-        max_blocks = max_blocks.max(s.block_table.len());
-    }
-    let mut flat_tables = vec![0u32; batch * max_blocks];
-    for (b, s) in seqs.iter().enumerate() {
-        let len = s.block_table.len();
-        flat_tables[b * max_blocks..b * max_blocks + len].copy_from_slice(&s.block_table);
-    }
-    scratch.upload_batch_decode_tables(dev, &flat_tables, &positions, &seq_lens);
-    let g_bt = scratch.batch_block_tables.clone();
-    let g_pos = scratch.batch_positions.clone();
-    let g_lens = scratch.batch_seq_lens.clone();
+    let (g_bt, g_pos, g_lens, max_blocks) = upload_batched_decode_tables(dev, kv, scratch, seqs)?;
     let info = BatchedDecodeInfo {
         block_tables: &g_bt,
         positions: &g_pos,
@@ -299,21 +268,5 @@ pub fn gpu_forward_gemma4_decode_batch(
         scratch,
         None,
     )?;
-    let batch = tokens.len();
-    let logits_buf = if batch == 1 {
-        &scratch.logits
-    } else {
-        &scratch.verify_logits
-    };
-    crate::kernels::sampling::argmax_f32_batch_with_scratch(
-        dev,
-        logits_buf,
-        &scratch.argmax_stage1_vals,
-        &scratch.argmax_stage1_idxs,
-        &scratch.batch_argmax_out,
-        batch,
-        cfg.vocab_size,
-    );
-    let ids = dev.read_u32(&scratch.batch_argmax_out)?;
-    Ok(ids[..batch].to_vec())
+    batch_argmax_logits(dev, cfg, scratch, tokens.len())
 }

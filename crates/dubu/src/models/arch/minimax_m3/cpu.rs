@@ -55,6 +55,28 @@ impl CpuMiniMaxM3Model {
             let ikn_key = first_gguf_key(gguf, &ikn_names);
 
             let is_msa = mm.msa_full_pattern.get(l).copied().unwrap_or(false) && iq_key.is_some();
+            let (index_q_proj, index_k_proj, index_q_norm, index_k_norm) = if is_msa {
+                (
+                    match iq_key.as_deref() {
+                        Some(k) => cpu_load_opt_matrix(gguf, k)?,
+                        None => None,
+                    },
+                    match ik_key.as_deref() {
+                        Some(k) => cpu_load_opt_matrix(gguf, k)?,
+                        None => None,
+                    },
+                    match iqn_key.as_deref() {
+                        Some(k) => Some(read_f32_vector(gguf, k)?),
+                        None => None,
+                    },
+                    match ikn_key.as_deref() {
+                        Some(k) => Some(read_f32_vector(gguf, k)?),
+                        None => None,
+                    },
+                )
+            } else {
+                (None, None, None, None)
+            };
             layers.push(CpuMiniMaxM3Layer {
                 attn_norm: read_f32_vector(gguf, &format!("blk.{l}.attn_norm.weight"))?,
                 wq: cpu_load_matrix(gguf, &format!("blk.{l}.attn_q.weight"))?,
@@ -63,42 +85,10 @@ impl CpuMiniMaxM3Model {
                 wo: cpu_load_matrix(gguf, &format!("blk.{l}.attn_output.weight"))?,
                 q_norm: read_f32_vector(gguf, &format!("blk.{l}.attn_q_norm.weight"))?,
                 k_norm: read_f32_vector(gguf, &format!("blk.{l}.attn_k_norm.weight"))?,
-                index_q_proj: if is_msa {
-                    if let Some(k) = iq_key.as_deref() {
-                        cpu_load_opt_matrix(gguf, k)?
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                },
-                index_k_proj: if is_msa {
-                    if let Some(k) = ik_key.as_deref() {
-                        cpu_load_opt_matrix(gguf, k)?
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                },
-                index_q_norm: if is_msa {
-                    if let Some(k) = iqn_key.as_deref() {
-                        Some(read_f32_vector(gguf, k)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                },
-                index_k_norm: if is_msa {
-                    if let Some(k) = ikn_key.as_deref() {
-                        Some(read_f32_vector(gguf, k)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                },
+                index_q_proj,
+                index_k_proj,
+                index_q_norm,
+                index_k_norm,
                 is_msa,
                 ffn_norm: read_f32_vector(gguf, &format!("blk.{l}.ffn_norm.weight"))?,
                 ffn: cpu_load_frontier_ffn(gguf, l, &cfg)?,

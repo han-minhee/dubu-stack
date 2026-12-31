@@ -214,6 +214,58 @@ pub(crate) fn try_fused_swiglu_ffn_b1(
         out,
     )
 }
+
+/// Run a dense gate/up/down FFN (optionally fused single-token SwiGLU), writing `out_buf`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_run_dense_ffn_into(
+    dev: &Device,
+    cfg: &ModelConfig,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    down: &WeightMatrix,
+    inp: &GpuBuffer,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    scratch: &mut ExecutionScratch,
+    prequant_x_q8: bool,
+) {
+    if try_fused_swiglu_ffn_b1(
+        dev,
+        cfg,
+        gate,
+        up,
+        down,
+        inp,
+        out_buf,
+        batch,
+        scratch,
+        prequant_x_q8,
+    ) {
+        return;
+    }
+    let h = gate.cols();
+    let inter = gate.rows();
+    let g_buf = scratch.gate.clone();
+    let u_buf = scratch.up.clone();
+    linear_normed_group_prequant_fwht(
+        dev,
+        scratch,
+        inp,
+        batch,
+        h,
+        prequant_x_q8,
+        &[(gate, &g_buf), (up, &u_buf)],
+    );
+    apply_ffn_activation_gpu(
+        dev,
+        cfg,
+        &scratch.gate,
+        &scratch.up,
+        &scratch.gate,
+        batch * inter,
+    );
+    linear_blocksum(dev, scratch, down, &g_buf, out_buf, batch);
+}
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PackedMoeProf {
     pub router_ms: f64,
@@ -425,8 +477,8 @@ pub fn gpu_forward_ffn_with_npu(
                     done = true;
                 }
             }
-            if !done
-                && !try_fused_swiglu_ffn_b1(
+            if !done {
+                gpu_run_dense_ffn_into(
                     dev,
                     cfg,
                     gate,
@@ -437,28 +489,7 @@ pub fn gpu_forward_ffn_with_npu(
                     batch,
                     scratch,
                     prequant_x_q8,
-                )
-            {
-                let g_buf = scratch.gate.clone();
-                let u_buf = scratch.up.clone();
-                linear_normed_group_prequant_fwht(
-                    dev,
-                    scratch,
-                    inp,
-                    batch,
-                    h,
-                    prequant_x_q8,
-                    &[(gate, &g_buf), (up, &u_buf)],
                 );
-                apply_ffn_activation_gpu(
-                    dev,
-                    cfg,
-                    &scratch.gate,
-                    &scratch.up,
-                    &scratch.gate,
-                    batch * inter,
-                );
-                linear_blocksum(dev, scratch, down, &g_buf, out_buf, batch);
             }
             Ok(())
         }
@@ -832,41 +863,9 @@ pub fn gpu_forward_ffn_with_npu(
             if concurrent_sh_attempted {
                 // GPU routed MoE already ran; finish shared expert on GPU since NPU returned None.
                 if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
-                    let sh_inter = sg.rows();
                     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_shexp_out, batch * h);
                     let sh_out = scratch.hy4_shexp_out.clone();
-                    let g_buf = scratch.gate.clone();
-                    let u_buf = scratch.up.clone();
-                    linear_normed_group_prequant_fwht(
-                        dev,
-                        scratch,
-                        inp,
-                        batch,
-                        h,
-                        prequant_shexp,
-                        &[(sg, &g_buf), (su, &u_buf)],
-                    );
-                    apply_ffn_activation_gpu(
-                        dev,
-                        cfg,
-                        &scratch.gate,
-                        &scratch.up,
-                        &scratch.gate,
-                        batch * sh_inter,
-                    );
-                    linear_blocksum(dev, scratch, sd, &g_buf, &sh_out, batch);
-                    add_inplace(dev, out_buf, &sh_out, batch * h);
-                }
-                return Ok(());
-            }
-
-            let (sh_out_opt, sh_gate_opt) =
-                if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
-                    let t_sh = moe_prof.as_ref().map(|_| std::time::Instant::now());
-                    let sh_inter = sg.rows();
-                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_shexp_out, batch * h);
-                    let sh_out = scratch.hy4_shexp_out.clone();
-                    if !try_fused_swiglu_ffn_b1(
+                    gpu_run_dense_ffn_into(
                         dev,
                         cfg,
                         sg,
@@ -877,28 +876,29 @@ pub fn gpu_forward_ffn_with_npu(
                         batch,
                         scratch,
                         prequant_shexp,
-                    ) {
-                        let g_buf = scratch.gate.clone();
-                        let u_buf = scratch.up.clone();
-                        linear_normed_group_prequant_fwht(
-                            dev,
-                            scratch,
-                            inp,
-                            batch,
-                            h,
-                            prequant_shexp,
-                            &[(sg, &g_buf), (su, &u_buf)],
-                        );
-                        apply_ffn_activation_gpu(
-                            dev,
-                            cfg,
-                            &scratch.gate,
-                            &scratch.up,
-                            &scratch.gate,
-                            batch * sh_inter,
-                        );
-                        linear_blocksum(dev, scratch, sd, &g_buf, &sh_out, batch);
-                    }
+                    );
+                    add_inplace(dev, out_buf, &sh_out, batch * h);
+                }
+                return Ok(());
+            }
+
+            let (sh_out_opt, sh_gate_opt) =
+                if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
+                    let t_sh = moe_prof.as_ref().map(|_| std::time::Instant::now());
+                    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_shexp_out, batch * h);
+                    let sh_out = scratch.hy4_shexp_out.clone();
+                    gpu_run_dense_ffn_into(
+                        dev,
+                        cfg,
+                        sg,
+                        su,
+                        sd,
+                        inp,
+                        &sh_out,
+                        batch,
+                        scratch,
+                        prequant_shexp,
+                    );
                     let sh_gate_buf = if let Some(ginp) = shared_gate_inp {
                         ExecutionScratch::ensure_gpu_f32(
                             dev,

@@ -161,9 +161,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
     act_type: u32,
     moe_prof: Option<&mut PackedMoeProf>,
 ) -> bool {
-    if !dev.supports_native_dp4a
-        || !dev.supports_f16
-        || dev.plane_size_min < 16
+    if !packed_moe_supports_b1_blocksum(dev, gate, up, down)
         || k_used == 0
         || !in_dim.is_multiple_of(32)
         || !d_ff_local.is_multiple_of(32)
@@ -196,13 +194,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                 scales: d_sc,
                 ..
             },
-        ) if g_hi.len.is_multiple_of(2)
-            && g_lo.len.is_multiple_of(2)
-            && u_hi.len.is_multiple_of(2)
-            && u_lo.len.is_multiple_of(2)
-            && d_hi.len.is_multiple_of(2)
-            && d_lo.len.is_multiple_of(2) =>
-        {
+        ) => {
             moe::moe_forward_uprog24_q8_1_blocksum_indexed(
                 dev,
                 g_hi,
@@ -255,15 +247,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                 scales: d_sc,
                 ..
             },
-        ) if dev.has_fixed_plane_dim(32)
-            && (std::env::var_os("DUBU_MOE_S1_DP4A").is_some() || hiprtc_moe_enabled(dev))
-            && g_b2.len.is_multiple_of(4)
-            && g_b1.len.is_multiple_of(4)
-            && u_b2.len.is_multiple_of(4)
-            && u_b1.len.is_multiple_of(4)
-            && d_b2.len.is_multiple_of(4)
-            && d_b1.len.is_multiple_of(4) =>
-        {
+        ) => {
             if let Some(prof) = moe_prof {
                 let t1 = std::time::Instant::now();
                 moe::moe_stage1_u3_sliced_dp4a_q8_1_blocksum(
@@ -362,12 +346,7 @@ pub(crate) fn try_moe_forward_b1_blocksum_prof(
                 scales: d_sc,
                 ..
             },
-        ) if dev.has_fixed_plane_dim(32)
-            && (std::env::var_os("DUBU_MOE_S1_DP4A").is_some() || hiprtc_moe_enabled(dev))
-            && g_b2.len.is_multiple_of(4)
-            && u_b2.len.is_multiple_of(4)
-            && d_b2.len.is_multiple_of(4) =>
-        {
+        ) => {
             if let Some(prof) = moe_prof {
                 let t1 = std::time::Instant::now();
                 moe::moe_stage1_u2_i8_dp4a_q8_1_blocksum(

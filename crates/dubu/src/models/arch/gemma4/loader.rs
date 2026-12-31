@@ -26,6 +26,43 @@ pub fn load_gemma4_weights(
     load_gemma4_weights_dist(dev, gguf, cfg, opts, None, bytes)
 }
 
+fn validate_pp_shared_kv(cfg: &ModelConfig, layer_range: &std::ops::Range<usize>) -> Result<()> {
+    let g4 = &cfg.frontier.gemma4;
+    let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
+    let mut last_swa_donor = None;
+    let mut last_global_donor = None;
+    for il in 0..cfg.n_layers {
+        let is_swa = cfg
+            .frontier
+            .sliding_window_pattern
+            .get(il)
+            .copied()
+            .unwrap_or(false);
+        if il < swa_start_shared {
+            if is_swa {
+                last_swa_donor = Some(il);
+            } else {
+                last_global_donor = Some(il);
+            }
+        } else if layer_range.contains(&il) {
+            let donor = if is_swa {
+                last_swa_donor
+            } else {
+                last_global_donor
+            };
+            if let Some(d_layer) = donor
+                && !layer_range.contains(&d_layer)
+            {
+                return Err(ModelError::Unsupported(format!(
+                    "PP Gemma4 layer {il} shares KV cache with layer {d_layer}, which must reside on the same pipeline stage ({:?})",
+                    layer_range
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn load_gemma4_weights_dist(
     dev: &Device,
     gguf: &GgufFile,
@@ -49,37 +86,7 @@ pub fn load_gemma4_weights_dist(
     }
     let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
     if is_pp && g4.n_kv_shared_layers > 0 {
-        let mut last_swa_donor = None;
-        let mut last_global_donor = None;
-        for il in 0..cfg.n_layers {
-            let is_swa = cfg
-                .frontier
-                .sliding_window_pattern
-                .get(il)
-                .copied()
-                .unwrap_or(false);
-            if il < swa_start_shared {
-                if is_swa {
-                    last_swa_donor = Some(il);
-                } else {
-                    last_global_donor = Some(il);
-                }
-            } else if layer_range.contains(&il) {
-                let donor = if is_swa {
-                    last_swa_donor
-                } else {
-                    last_global_donor
-                };
-                if let Some(d_layer) = donor
-                    && !layer_range.contains(&d_layer)
-                {
-                    return Err(ModelError::Unsupported(format!(
-                        "PP Gemma4 layer {il} shares KV cache with layer {d_layer}, which must reside on the same pipeline stage ({:?})",
-                        layer_range
-                    )));
-                }
-            }
-        }
+        validate_pp_shared_kv(cfg, &layer_range)?;
     }
     let rope_freqs = load_opt_vec(dev, gguf, "rope_freqs.weight", bytes)?;
     let topo = crate::core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
@@ -621,38 +628,7 @@ pub fn load_gemma4_weights_shard(
         ));
     }
     if is_pp && g4.n_kv_shared_layers > 0 {
-        let swa_start_shared = cfg.n_layers.saturating_sub(g4.n_kv_shared_layers);
-        let mut last_swa_donor = None;
-        let mut last_global_donor = None;
-        for il in 0..cfg.n_layers {
-            let is_swa = cfg
-                .frontier
-                .sliding_window_pattern
-                .get(il)
-                .copied()
-                .unwrap_or(false);
-            if il < swa_start_shared {
-                if is_swa {
-                    last_swa_donor = Some(il);
-                } else {
-                    last_global_donor = Some(il);
-                }
-            } else if layer_range.contains(&il) {
-                let donor = if is_swa {
-                    last_swa_donor
-                } else {
-                    last_global_donor
-                };
-                if let Some(d_layer) = donor
-                    && !layer_range.contains(&d_layer)
-                {
-                    return Err(ModelError::Unsupported(format!(
-                        "PP Gemma4 layer {il} shares KV cache with layer {d_layer}, which must reside on the same pipeline stage ({:?})",
-                        layer_range
-                    )));
-                }
-            }
-        }
+        validate_pp_shared_kv(cfg, &layer_range)?;
     }
 
     let rope_freqs = load_shard_opt_vec(dev, shard, "rope_freqs.weight", bytes)?;

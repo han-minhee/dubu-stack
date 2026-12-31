@@ -1,8 +1,9 @@
 use crate::gguf::GgufFile;
 use crate::kernels::indexer;
 use crate::models::arch::{
-    compute_ngram_hash_indices, cpu_l2_norm, cpu_load_matrix, cpu_load_opt_matrix, cpu_matmul,
-    cpu_rms_norm, cpu_rope_ex, cpu_sigmoid,
+    compute_ngram_hash_indices, cpu_l2_norm, cpu_load_matrix, cpu_load_opt_matrix,
+    cpu_load_opt_matrix_any, cpu_load_opt_vec_any, cpu_matmul, cpu_rms_norm, cpu_rope_ex,
+    cpu_sigmoid,
 };
 use crate::models::config::{ModelConfig, ModelError, Result};
 use crate::models::weights::read_f32_vector;
@@ -226,22 +227,6 @@ pub(super) fn cpu_load_hc_mix(
 }
 
 pub(super) fn cpu_load_qsa(gguf: &GgufFile, l: usize) -> Result<CpuQwen4Attn> {
-    let opt_mat = |names: &[&str]| -> Result<Option<Vec<f32>>> {
-        for &n in names {
-            if gguf.tensors.contains_key(n) {
-                return Ok(Some(cpu_load_matrix(gguf, n)?));
-            }
-        }
-        Ok(None)
-    };
-    let opt_vec = |names: &[&str]| -> Result<Option<Vec<f32>>> {
-        for &n in names {
-            if gguf.tensors.contains_key(n) {
-                return Ok(Some(read_f32_vector(gguf, n)?));
-            }
-        }
-        Ok(None)
-    };
     Ok(CpuQwen4Attn::Qsa {
         wq: cpu_load_matrix(gguf, &format!("blk.{l}.attn_q.weight"))?,
         wk: cpu_load_matrix(gguf, &format!("blk.{l}.attn_k.weight"))?,
@@ -249,26 +234,38 @@ pub(super) fn cpu_load_qsa(gguf: &GgufFile, l: usize) -> Result<CpuQwen4Attn> {
         wo: cpu_load_matrix(gguf, &format!("blk.{l}.attn_output.weight"))?,
         q_norm: read_f32_vector(gguf, &format!("blk.{l}.attn_q_norm.weight"))?,
         k_norm: read_f32_vector(gguf, &format!("blk.{l}.attn_k_norm.weight"))?,
-        index_q_proj: opt_mat(&[
-            &format!("blk.{l}.indexer.q_proj.weight"),
-            &format!("blk.{l}.attn_indexer_q.weight"),
-            &format!("blk.{l}.index_q_proj.weight"),
-        ])?,
-        index_k_proj: opt_mat(&[
-            &format!("blk.{l}.indexer.k_proj.weight"),
-            &format!("blk.{l}.attn_indexer_k.weight"),
-            &format!("blk.{l}.index_k_proj.weight"),
-        ])?,
-        index_q_norm: opt_vec(&[
-            &format!("blk.{l}.indexer.q_norm.weight"),
-            &format!("blk.{l}.attn_indexer_q_norm.weight"),
-            &format!("blk.{l}.index_q_norm.weight"),
-        ])?,
-        index_k_norm: opt_vec(&[
-            &format!("blk.{l}.indexer.k_norm.weight"),
-            &format!("blk.{l}.attn_indexer_k_norm.weight"),
-            &format!("blk.{l}.index_k_norm.weight"),
-        ])?,
+        index_q_proj: cpu_load_opt_matrix_any(
+            gguf,
+            &[
+                &format!("blk.{l}.indexer.q_proj.weight"),
+                &format!("blk.{l}.attn_indexer_q.weight"),
+                &format!("blk.{l}.index_q_proj.weight"),
+            ],
+        )?,
+        index_k_proj: cpu_load_opt_matrix_any(
+            gguf,
+            &[
+                &format!("blk.{l}.indexer.k_proj.weight"),
+                &format!("blk.{l}.attn_indexer_k.weight"),
+                &format!("blk.{l}.index_k_proj.weight"),
+            ],
+        )?,
+        index_q_norm: cpu_load_opt_vec_any(
+            gguf,
+            &[
+                &format!("blk.{l}.indexer.q_norm.weight"),
+                &format!("blk.{l}.attn_indexer_q_norm.weight"),
+                &format!("blk.{l}.index_q_norm.weight"),
+            ],
+        )?,
+        index_k_norm: cpu_load_opt_vec_any(
+            gguf,
+            &[
+                &format!("blk.{l}.indexer.k_norm.weight"),
+                &format!("blk.{l}.attn_indexer_k_norm.weight"),
+                &format!("blk.{l}.index_k_norm.weight"),
+            ],
+        )?,
     })
 }
 
