@@ -340,7 +340,17 @@ pub fn try_diffusion_gpu_linear_npu(
     partial_scratch: &GpuBuffer,
     batch: usize,
 ) -> bool {
-    if batch <= 1 || lin.bias.is_some() || lin.convrot_group_size.is_some() {
+    if batch <= 1 {
+        return false;
+    }
+    if lin.bias.is_some() || lin.convrot_group_size.is_some() {
+        tracing::debug!(
+            target: "dubu::npu::diffusion",
+            has_bias = lin.bias.is_some(),
+            has_convrot = lin.convrot_group_size.is_some(),
+            batch,
+            "skipping NPU diffusion linear dispatch for biased/convrot layer"
+        );
         return false;
     }
     let crate::models::diffusion::gpu_ops::GpuLinearBacking::Matrix(ref w) = lin.backing else {

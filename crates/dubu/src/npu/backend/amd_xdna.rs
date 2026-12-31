@@ -722,6 +722,179 @@ pub fn pack_x_bfp16_from_f32(
     let _ = m_pad;
 }
 
+/// CPU pack matching [`pack_x_bfp16_from_f32`] layout and `dubu_xdna_pack_x_f32_to_bfp16ebs8`
+/// semantics (RNE `bf16`, non-finite sanitization, and `[clipped, nonzero, nonfinite]` counters).
+pub fn pack_x_bfp16_from_f32_with_stats(
+    dst: &mut [u8],
+    x: &[f32],
+    m: usize,
+    k: usize,
+    m_pad: usize,
+    k_pad: usize,
+    stats: Option<&mut [u32; 4]>,
+) {
+    use rayon::prelude::*;
+    let kc = k_pad / 128;
+    let k8_pad = k_pad / 8;
+    let x_blk_bytes = BFP16_X_BLOCK_WORDS * 4;
+    let row_blk_stride = kc * x_blk_bytes;
+    let want_stats = stats.is_some();
+
+    #[inline]
+    fn pack_block_scalar(
+        row: &[f32],
+        k_off: usize,
+        k: usize,
+        want_stats: bool,
+    ) -> ([u8; 9], [u32; 3]) {
+        let mut vals = [0u16; 8];
+        let mut abs_v = [0.0f32; 8];
+        let mut nonfinite = 0u32;
+        let mut blk_max = 0.0f32;
+        for i in 0..8 {
+            let mut fv = if k_off + i < k { row[k_off + i] } else { 0.0 };
+            if !fv.is_finite() {
+                nonfinite = 1;
+                fv = 0.0;
+            }
+            let a = fv.abs();
+            abs_v[i] = a;
+            if a > blk_max {
+                blk_max = a;
+            }
+            vals[i] = f32_to_bf16_rne(fv);
+        }
+        let mut counts = [0u32; 3];
+        if want_stats && (blk_max > 0.0 || nonfinite != 0) {
+            let thr = blk_max * (1.0f32 / 128.0f32);
+            counts[2] = nonfinite;
+            for a in abs_v {
+                if a > 0.0 {
+                    counts[1] += 1;
+                    if a < thr {
+                        counts[0] += 1;
+                    }
+                }
+            }
+        }
+        let mut blk = [0u8; 9];
+        encode_bfp16_block(&mut blk, &vals);
+        (blk, counts)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn pack_block_avx512f(
+        row_ptr: *const f32,
+        k_off: usize,
+        k: usize,
+        want_stats: bool,
+    ) -> ([u8; 9], [u32; 3]) {
+        use core::arch::x86_64::*;
+        let rem = k.saturating_sub(k_off);
+        let active_mask: __mmask16 = if rem >= 8 {
+            0x00FF
+        } else {
+            ((1u32 << rem) - 1) as __mmask16
+        };
+        let v = unsafe { _mm512_maskz_loadu_ps(active_mask, row_ptr.add(k_off)) };
+        let bits = _mm512_castps_si512(v);
+        let exp_mask = _mm512_set1_epi32(0x7F80_0000u32 as i32);
+        let nf_mask =
+            active_mask & _mm512_cmpeq_epi32_mask(_mm512_and_si512(bits, exp_mask), exp_mask);
+        let finite_mask = active_mask & !nf_mask;
+        let sanitized_bits = _mm512_maskz_mov_epi32(finite_mask, bits);
+        let abs_bits = _mm512_and_si512(sanitized_bits, _mm512_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let abs_f = _mm512_castsi512_ps(abs_bits);
+        let lsb = _mm512_and_si512(_mm512_srli_epi32(sanitized_bits, 16), _mm512_set1_epi32(1));
+        let rounded = _mm512_srli_epi32(
+            _mm512_add_epi32(
+                _mm512_add_epi32(sanitized_bits, _mm512_set1_epi32(0x7FFF)),
+                lsb,
+            ),
+            16,
+        );
+        let mut r_arr = [0u32; 16];
+        let mut a_arr = [0.0f32; 16];
+        unsafe {
+            _mm512_storeu_si512(r_arr.as_mut_ptr().cast(), rounded);
+            _mm512_storeu_ps(a_arr.as_mut_ptr(), abs_f);
+        }
+        let mut vals = [0u16; 8];
+        let mut blk_max = 0.0f32;
+        for i in 0..8 {
+            vals[i] = r_arr[i] as u16;
+            if a_arr[i] > blk_max {
+                blk_max = a_arr[i];
+            }
+        }
+        let mut counts = [0u32; 3];
+        if want_stats && (blk_max > 0.0 || nf_mask != 0) {
+            let thr = blk_max * (1.0f32 / 128.0f32);
+            let nz = finite_mask & _mm512_cmp_ps_mask(abs_f, _mm512_setzero_ps(), _CMP_GT_OQ);
+            let clip = nz & _mm512_cmp_ps_mask(abs_f, _mm512_set1_ps(thr), _CMP_LT_OQ);
+            counts[0] = clip.count_ones();
+            counts[1] = nz.count_ones();
+            counts[2] = u32::from(nf_mask != 0);
+        }
+        let mut blk = [0u8; 9];
+        encode_bfp16_block(&mut blk, &vals);
+        (blk, counts)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = {
+        static HAS_AVX512F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_AVX512F.get_or_init(|| std::is_x86_feature_detected!("avx512f"))
+    };
+
+    let totals = dst
+        .par_chunks_mut(row_blk_stride)
+        .enumerate()
+        .map(|(r_blk, blk_dst)| {
+            let r_start = r_blk * 16;
+            let mut local = [0u32; 3];
+            for r_local in 0..16 {
+                let r = r_start + r_local;
+                let r_half = r_local / 8;
+                let r_sub = r_local % 8;
+                for k8 in 0..k8_pad {
+                    let kc_i = k8 / 16;
+                    let kt = k8 % 16;
+                    let off = kc_i * x_blk_bytes + kt * 144 + r_half * 72 + r_sub * 9;
+                    if r < m && k8 * 8 < k {
+                        let row = &x[r * k..(r + 1) * k];
+                        #[cfg(target_arch = "x86_64")]
+                        let (blk, c) = if use_avx512 {
+                            // SAFETY: `use_avx512` checked runtime feature flag; `k8 * 8 < k`.
+                            unsafe { pack_block_avx512f(row.as_ptr(), k8 * 8, k, want_stats) }
+                        } else {
+                            pack_block_scalar(row, k8 * 8, k, want_stats)
+                        };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let (blk, c) = pack_block_scalar(row, k8 * 8, k, want_stats);
+                        blk_dst[off..off + 9].copy_from_slice(&blk);
+                        local[0] += c[0];
+                        local[1] += c[1];
+                        local[2] += c[2];
+                    } else {
+                        blk_dst[off..off + 9].fill(0);
+                    }
+                }
+            }
+            local
+        })
+        .reduce(|| [0u32; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+
+    if let Some(s) = stats {
+        s[0] = totals[0];
+        s[1] = totals[1];
+        s[2] = totals[2];
+        s[3] = 0;
+    }
+    let _ = m_pad;
+}
+
 /// Pack `[k, n]` `f16` weights (DUBU `GemmExecutor` layout: `W[cols, rows]`) into transposed
 /// XDNA 2 `bfp16ebs8` W layout `[n_pad, k_pad]` with zero bias.
 pub fn pack_w_bfp16_from_kn_f16(
@@ -1839,6 +2012,8 @@ pub mod linux_xrt {
         cap: usize,
         #[cfg(feature = "hip")]
         mapped: Option<MappedBo>,
+        #[cfg(feature = "hip")]
+        map_failed_bytes: Option<usize>,
     }
 
     impl BoSlot {
@@ -1849,6 +2024,8 @@ pub mod linux_xrt {
                 cap: 0,
                 #[cfg(feature = "hip")]
                 mapped: None,
+                #[cfg(feature = "hip")]
+                map_failed_bytes: None,
             }
         }
 
@@ -1857,6 +2034,7 @@ pub mod linux_xrt {
             #[cfg(feature = "hip")]
             {
                 self.mapped = None;
+                self.map_failed_bytes = None;
             }
             if !self.handle.is_null() {
                 unsafe { (fns.bo_free)(self.handle) };
@@ -1911,7 +2089,14 @@ pub mod linux_xrt {
             // Drop any undersized or stale mapping before re-mapping the full BO capacity.
             self.mapped = None;
             let map_bytes = self.cap.max(needed_bytes);
-            let m = MappedBo::try_map(api, fns, self, map_bytes)?;
+            if self.map_failed_bytes == Some(map_bytes) {
+                return None;
+            }
+            let Some(m) = MappedBo::try_map(api, fns, self, map_bytes) else {
+                self.map_failed_bytes = Some(map_bytes);
+                return None;
+            };
+            self.map_failed_bytes = None;
             let res = (m.dev_ptr, m.kind, m.stage_host_ptr());
             self.mapped = Some(m);
             Some(res)
@@ -2456,6 +2641,25 @@ pub mod linux_xrt {
                 st.outlier_stats = PersistentOutlierStats::try_new(api);
             }
 
+            let cpu_pack_opt_out =
+                std::env::var_os("DUBU_XDNA_NO_CPU_PACK").is_some_and(|v| v == "1");
+            let cpu_x_direct = !cpu_pack_opt_out
+                && x_kind == super::MappedBoKind::PinnedHipStage
+                && x_stage_ptr.is_some();
+            let mut host_x_storage: Vec<f32> = Vec::new();
+            if cpu_x_direct {
+                host_x_storage.resize(batch * cols, 0.0);
+                let dst_bytes = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        host_x_storage.as_mut_ptr().cast::<u8>(),
+                        host_x_storage.len() * core::mem::size_of::<f32>(),
+                    )
+                };
+                if dev.read_bytes_into_slice(x, dst_bytes).is_err() {
+                    return Ok(false);
+                }
+            }
+
             let mut w_handle: Option<*mut c_void> = None;
             let mut total_pack_us = 0u64;
             let mut total_copy_in_us = 0u64;
@@ -2472,46 +2676,69 @@ pub mod linux_xrt {
                 let chunk_x_bytes = bfp16_x_bytes(cm_pad, k_pad);
                 let chunk_y_bytes = cm_pad * n_pad * 2;
 
-                let stats_dptr = if check_outliers {
-                    if let Some(stats) = st.outlier_stats.as_mut() {
-                        stats.reset();
-                        stats.dev_ptr as usize
+                let (packed, outlier_rejected) = if cpu_x_direct {
+                    let t_pack = std::time::Instant::now();
+                    let chunk_x = &host_x_storage[m0 * cols..(m0 + cm) * cols];
+                    let dst =
+                        unsafe { core::slice::from_raw_parts_mut(st.bo_x.ptr, chunk_x_bytes) };
+                    let mut local_stats = [0u32; 4];
+                    super::pack_x_bfp16_from_f32_with_stats(
+                        dst,
+                        chunk_x,
+                        cm,
+                        cols,
+                        cm_pad,
+                        k_pad,
+                        check_outliers.then_some(&mut local_stats),
+                    );
+                    total_pack_us += t_pack.elapsed().as_micros() as u64;
+                    let rejected = check_outliers && super::outlier_stats_rejected(local_stats);
+                    (true, rejected)
+                } else {
+                    let stats_dptr = if check_outliers {
+                        if let Some(stats) = st.outlier_stats.as_mut() {
+                            stats.reset();
+                            stats.dev_ptr as usize
+                        } else {
+                            0
+                        }
                     } else {
                         0
-                    }
-                } else {
-                    0
+                    };
+                    let t_pack = std::time::Instant::now();
+                    let packed = try_xdna_pack_x_f32_to_bfp16ebs8_offset(
+                        dev,
+                        x,
+                        x_dptr as usize,
+                        cm,
+                        cols,
+                        cm_pad,
+                        k_pad,
+                        stats_dptr,
+                        m0,
+                    );
+                    total_pack_us += t_pack.elapsed().as_micros() as u64;
+                    let rejected = packed
+                        && stats_dptr != 0
+                        && st
+                            .outlier_stats
+                            .as_ref()
+                            .is_some_and(|stats| super::outlier_stats_rejected(stats.read()));
+                    (packed, rejected)
                 };
-
-                let t_pack = std::time::Instant::now();
-                let packed = try_xdna_pack_x_f32_to_bfp16ebs8_offset(
-                    dev,
-                    x,
-                    x_dptr as usize,
-                    cm,
-                    cols,
-                    cm_pad,
-                    k_pad,
-                    stats_dptr,
-                    m0,
-                );
-                total_pack_us += t_pack.elapsed().as_micros() as u64;
-                let outlier_rejected = packed
-                    && stats_dptr != 0
-                    && st
-                        .outlier_stats
-                        .as_ref()
-                        .is_some_and(|stats| super::outlier_stats_rejected(stats.read()));
                 if !packed || outlier_rejected {
                     if outlier_rejected {
-                        return Err(NpuError::ExecutionFailed(
-                            "XDNA2 zero-copy bfp16ebs8 GPU outlier guard triggered".into(),
-                        ));
+                        return Err(NpuError::ExecutionFailed(if cpu_x_direct {
+                            "XDNA2 zero-copy bfp16ebs8 CPU outlier guard triggered".into()
+                        } else {
+                            "XDNA2 zero-copy bfp16ebs8 GPU outlier guard triggered".into()
+                        }));
                     }
                     return Ok(false);
                 }
 
-                if x_kind == super::MappedBoKind::PinnedHipStage
+                if !cpu_x_direct
+                    && x_kind == super::MappedBoKind::PinnedHipStage
                     && let Some(stage_ptr) = x_stage_ptr
                 {
                     let t_copy_in = std::time::Instant::now();
@@ -3325,5 +3552,34 @@ mod tests {
                 seq_ms / wall_ms.max(1e-6)
             );
         }
+    }
+
+    #[test]
+    fn pack_x_bfp16_with_stats_matches_base_packer_and_sanitizes_nonfinite() {
+        let (m, k) = (17usize, 133usize);
+        let m_pad = m.div_ceil(BFP16_ROUND_ROWS) * BFP16_ROUND_ROWS;
+        let k_pad = bfp16_k_pad(k);
+        let bytes = bfp16_x_bytes(m_pad, k_pad);
+
+        let mut x = vec![0.0f32; m * k];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = (((i * 37 + 11) % 251) as f32 - 125.0) * 0.015;
+        }
+        let mut ref_buf = vec![0u8; bytes];
+        let mut got_buf = vec![0u8; bytes];
+        let mut stats = [0u32; 4];
+        pack_x_bfp16_from_f32(&mut ref_buf, &x, m, k, m_pad, k_pad);
+        pack_x_bfp16_from_f32_with_stats(&mut got_buf, &x, m, k, m_pad, k_pad, Some(&mut stats));
+        assert_eq!(got_buf, ref_buf);
+        assert!(stats[1] > 0);
+        assert_eq!(stats[2], 0);
+        assert!(!outlier_stats_rejected(stats));
+
+        x[0] = f32::NAN;
+        x[129] = f32::INFINITY;
+        let mut nf_stats = [0u32; 4];
+        pack_x_bfp16_from_f32_with_stats(&mut got_buf, &x, m, k, m_pad, k_pad, Some(&mut nf_stats));
+        assert_eq!(nf_stats[2], 2);
+        assert!(outlier_stats_rejected(nf_stats));
     }
 }

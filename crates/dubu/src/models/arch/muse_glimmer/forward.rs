@@ -403,6 +403,16 @@ fn gpu_forward_muse_glimmer_core(
         }
         let layer_t0 = Instant::now();
         let launches_before = dev.launch_count();
+        let sync_prof = scoped.as_ref().is_some_and(|s| s.opts.sync_profile);
+        let mark = |t0: Instant| -> f64 {
+            if sync_prof {
+                let _ = dev.sync();
+                t0.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            }
+        };
+        let t_qkv = Instant::now();
 
         // 1-2. Pre-attention RMSNorm + Q / K / V (and early wgate when scratch.gate fits).
         let q_buf = scratch.q.clone();
@@ -486,7 +496,17 @@ fn gpu_forward_muse_glimmer_core(
                 },
             )?;
         } else if fuse_attn_norm_fwht {
-            if let Some(n) = npu_prefill {
+            if let Some(n) = npu_prefill
+                && (crate::models::npu_bridge::will_dispatch_pair_npu(
+                    npu_prefill,
+                    &layer.wgate,
+                    batch,
+                ) || crate::models::npu_bridge::will_dispatch_pair_npu(
+                    npu_prefill,
+                    &layer.wv,
+                    batch,
+                ))
+            {
                 norm::rms_norm(
                     dev,
                     &scratch.residual,
@@ -645,6 +665,8 @@ fn gpu_forward_muse_glimmer_core(
         }
 
         // 3. QK-RMSNorm + conditional RoPE (SWA layers use interleaved RoPE; global layers are NoPE) + KV write.
+        let qkv_ms = mark(t_qkv);
+        let t_rope = Instant::now();
         let rcfg = rope::RopeConfig {
             rot_dim: if layer.is_swa { hd } else { 0 },
             rope_offset: 0,
@@ -679,6 +701,8 @@ fn gpu_forward_muse_glimmer_core(
         );
 
         // 4. Causal SDPA (with sliding window on local layers).
+        let rope_kv_ms = mark(t_rope);
+        let t_attn = Instant::now();
         let acfg = attention::AttnConfig {
             scale: 1.0f32 / (hd as f32).sqrt(),
             window_size: if layer.is_swa {
@@ -708,6 +732,10 @@ fn gpu_forward_muse_glimmer_core(
         );
 
         // 5-6. Attention output gate: sigmoid(wgate @ attn_inp) * attn_out (+ fused FWHT or Q8_1 sums for wo).
+        let attn_ms = mark(t_attn);
+        let t_o = Instant::now();
+        let mut o_proj_ms = 0.0f64;
+        let mut ffn_ms = 0.0f64;
         let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
         let wo_key =
             (capture_io || lora.is_some()).then(|| format!("blk.{l_idx}.attn_output.weight"));
@@ -1155,6 +1183,8 @@ fn gpu_forward_muse_glimmer_core(
             }
 
             // 7. Pre-FFN RMSNorm + dense SwiGLU FFN + post-FFN RMSNorm (eps=1e-8) + residual add.
+            o_proj_ms = mark(t_o);
+            let t_ffn = Instant::now();
             // Fused gate+up+SwiGLU GEMV only beats separate plane-wide GEMVs on smaller FFNs
             // (`inter <= 2048`) where launch overhead dominates DRAM saturation.
             if ffn_plain_b1_graph_ok {
@@ -1977,35 +2007,59 @@ fn gpu_forward_muse_glimmer_core(
                                 batch,
                             )
                         {
-                            ffn_swiglu_down_done = !hook_down
-                                && !layer.ffn_down.expects_fwht_input()
-                                && npu_prefill.is_some_and(|n| {
-                                    crate::models::npu_bridge::try_ffn_npu_fused_with_act(
+                            let ffn_outcome = if !hook_down && !layer.ffn_down.expects_fwht_input()
+                            {
+                                npu_prefill.map_or(
+                                    crate::models::npu_bridge::FusedFfnOutcome::NotEligible,
+                                    |n| {
+                                        crate::models::npu_bridge::try_ffn_npu_fused_with_act_ex(
+                                            dev,
+                                            n,
+                                            &layer.ffn_gate,
+                                            &layer.ffn_up,
+                                            &layer.ffn_down,
+                                            &normed_ffn,
+                                            &x_out_buf,
+                                            batch,
+                                            false,
+                                            false,
+                                        )
+                                    },
+                                )
+                            } else {
+                                crate::models::npu_bridge::FusedFfnOutcome::NotEligible
+                            };
+                            ffn_swiglu_down_done =
+                                ffn_outcome == crate::models::npu_bridge::FusedFfnOutcome::Executed;
+                            if !ffn_swiglu_down_done {
+                                if ffn_outcome
+                                    != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed
+                                {
+                                    crate::models::npu_bridge::linear_pair_gpu_npu(
                                         dev,
-                                        n,
+                                        npu_prefill,
                                         &layer.ffn_gate,
                                         &layer.ffn_up,
-                                        &layer.ffn_down,
                                         &normed_ffn,
-                                        &x_out_buf,
+                                        &ffn_gate_buf,
+                                        &ffn_up_buf,
+                                        &scratch.partial_scratch,
                                         batch,
                                         false,
-                                        false,
-                                    )
-                                });
-                            if !ffn_swiglu_down_done {
-                                crate::models::npu_bridge::linear_pair_gpu_npu(
-                                    dev,
-                                    npu_prefill,
-                                    &layer.ffn_gate,
-                                    &layer.ffn_up,
-                                    &normed_ffn,
-                                    &ffn_gate_buf,
-                                    &ffn_up_buf,
-                                    &scratch.partial_scratch,
-                                    batch,
-                                    false,
-                                );
+                                    );
+                                } else {
+                                    linear_normed_group(
+                                        dev,
+                                        scratch,
+                                        &normed_ffn,
+                                        batch,
+                                        h,
+                                        &[
+                                            (&layer.ffn_gate, &ffn_gate_buf),
+                                            (&layer.ffn_up, &ffn_up_buf),
+                                        ],
+                                    );
+                                }
                             }
                         } else {
                             linear_normed_group(
@@ -2145,6 +2199,7 @@ fn gpu_forward_muse_glimmer_core(
                     );
                 }
             }
+            ffn_ms = mark(t_ffn);
         }
 
         if batch > 1
@@ -2168,6 +2223,11 @@ fn gpu_forward_muse_glimmer_core(
                 }
                 .to_owned(),
                 total_ms,
+                attn_norm_qkv_ms: qkv_ms,
+                rope_kv_ms,
+                attn_ms,
+                o_proj_ms,
+                ffn_or_moe_ms: ffn_ms,
                 kernel_launches: launches,
                 active_bytes: layer.gpu_bytes(),
                 ..Default::default()

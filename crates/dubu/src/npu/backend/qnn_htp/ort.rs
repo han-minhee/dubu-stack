@@ -2699,6 +2699,22 @@ mod tests {
         assert_eq!(cache.get(&k_q4_32), Some(&"q4_32"));
         assert_eq!(cache.get(&k_q4_64), Some(&"q4_64"));
         assert_eq!(cache.get(&k_q8), Some(&"q8"));
+
+        let k_single_eco = QnnSessionKey {
+            perf_profile: 0,
+            ..k_single
+        };
+        let k_single_maxperf = QnnSessionKey {
+            perf_profile: 3,
+            ..k_single
+        };
+        assert_ne!(k_single_eco, k_single_maxperf);
+        assert_ne!(
+            qnn_power_profile_tag(k_single_eco.perf_profile),
+            qnn_power_profile_tag(k_single_maxperf.perf_profile)
+        );
+        assert_eq!(cache.get(&k_single_eco), None);
+        assert_eq!(cache.get(&k_single_maxperf), None);
     }
 
     #[test]

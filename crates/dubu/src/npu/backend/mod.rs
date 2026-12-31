@@ -759,9 +759,15 @@ impl NpuSession {
         cfg: &NpuOffloadConfig,
     ) -> NpuCalibration {
         let cal_path: PathBuf = cache_dir.join("npu-calibration.json");
-        if let Ok(loaded) = NpuCalibration::load_from_file(&cal_path)
+        if let Ok(mut loaded) = NpuCalibration::load_from_file(&cal_path)
             && loaded.hardware_fingerprint == cap.fingerprint
         {
+            let user_min = cfg.effective_prefill_min_batch();
+            if user_min < NpuOffloadConfig::default().prefill_min_batch
+                && loaded.recommended_prefill_min_batch > user_min
+            {
+                loaded.recommended_prefill_min_batch = user_min;
+            }
             return loaded;
         }
         NpuCalibration::default_for_hardware(gpu, cap, cfg.effective_prefill_min_batch())

@@ -467,6 +467,76 @@ int32_t dubu_ane_plan_run_f32_f16(
     }
 }
 
+int32_t dubu_ane_plan_run_f32_f16_resident_w(
+    DubuAneCompiledPlan *plan,
+    const float *x_f32,
+    float *y_f32,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!plan || plan->is_dual || !x_f32 || !y_f32) {
+        set_err(err_buf, err_cap, @"invalid arguments to dubu_ane_plan_run_f32_f16_resident_w");
+        return -1;
+    }
+    @autoreleasepool {
+        surface_write_f32_as_f16(&plan->x, x_f32);
+        NSError *err = nil;
+        id<MLFeatureProvider> outp = [plan->model predictionFromFeatures:plan->inputs
+                                                                 options:plan->options
+                                                                   error:&err];
+        if (!outp) {
+            set_err(err_buf, err_cap, [NSString stringWithFormat:@"CoreML resident-W prediction failed: %@", err]);
+            return -2;
+        }
+        surface_read_f16_as_f32(&plan->y0, y_f32);
+        return 0;
+    }
+}
+
+int32_t dubu_ane_plan_upload_w_f16(
+    DubuAneCompiledPlan *plan,
+    int32_t slot,
+    const uint16_t *w_f16,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!plan || !w_f16) {
+        set_err(err_buf, err_cap, @"invalid arguments to dubu_ane_plan_upload_w_f16");
+        return -1;
+    }
+    DubuAneSurface *s = &plan->w0;
+    if (slot == 3 && plan->is_dual) {
+        s = &plan->w1;
+    } else if (slot != 1) {
+        set_err(err_buf, err_cap, @"dubu_ane_plan_upload_w_f16: bad slot");
+        return -1;
+    }
+    surface_write_f16(s, w_f16);
+    return 0;
+}
+
+int32_t dubu_ane_plan_predict_surfaces_only(
+    DubuAneCompiledPlan *plan,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!plan) {
+        set_err(err_buf, err_cap, @"dubu_ane_plan_predict_surfaces_only: null plan");
+        return -1;
+    }
+    @autoreleasepool {
+        NSError *err = nil;
+        id<MLFeatureProvider> outp = [plan->model predictionFromFeatures:plan->inputs
+                                                                 options:plan->options
+                                                                   error:&err];
+        if (!outp) {
+            set_err(err_buf, err_cap, [NSString stringWithFormat:@"CoreML surface prediction failed: %@", err]);
+            return -2;
+        }
+        return 0;
+    }
+}
+
 int32_t dubu_ane_plan_run_dual_f32_f16(
     DubuAneCompiledPlan *plan,
     const float *x_f32,

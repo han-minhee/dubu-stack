@@ -432,6 +432,14 @@ pub mod macos_coreml {
             err_cap: usize,
         ) -> i32;
 
+        fn dubu_ane_plan_run_f32_f16_resident_w(
+            plan: *mut DubuAneCompiledPlan,
+            x_f32: *const f32,
+            y_f32: *mut f32,
+            err_buf: *mut core::ffi::c_char,
+            err_cap: usize,
+        ) -> i32;
+
         fn dubu_ane_plan_run_dual_f32_f16(
             plan: *mut DubuAneCompiledPlan,
             x_f32: *const f32,
@@ -505,11 +513,49 @@ pub mod macos_coreml {
         }
     }
 
-    const MAX_CACHED_PLANS: usize = 16;
+    const MAX_CACHED_PLANS: usize = 64;
     const MAX_CACHED_SURFACE_BYTES: usize = 512 * 1024 * 1024;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct ResidentWeightKey {
+        ptr: usize,
+        len: usize,
+        hash: u64,
+    }
+
+    fn resident_weight_key(w: &[u16], cols: usize, rows: usize) -> ResidentWeightKey {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, cols as u64);
+        mix(&mut h, rows as u64);
+        let n = w.len();
+        if n > 0 {
+            let step = (n / 64).max(1);
+            let mut i = 0;
+            while i < n {
+                mix(&mut h, w[i] as u64);
+                i += step;
+            }
+            mix(&mut h, w[n - 1] as u64);
+        }
+        ResidentWeightKey {
+            ptr: w.as_ptr() as usize,
+            len: n,
+            hash: h,
+        }
+    }
 
     struct AnePlanHandle {
         raw: *mut DubuAneCompiledPlan,
+        resident_w: Option<ResidentWeightKey>,
+    }
+
+    struct AnePlanSlot {
+        handle: Mutex<AnePlanHandle>,
+        surface_op: Mutex<()>,
     }
 
     // SAFETY: Each `AnePlanHandle` is exclusively accessed under its own `Mutex`.
@@ -534,7 +580,7 @@ pub mod macos_coreml {
     }
 
     struct PlanEntry {
-        plan: Arc<Mutex<AnePlanHandle>>,
+        plan: Arc<AnePlanSlot>,
         surface_bytes: usize,
     }
 
@@ -553,7 +599,7 @@ pub mod macos_coreml {
             }
         }
 
-        fn get(&mut self, key: PlanKey) -> Option<Arc<Mutex<AnePlanHandle>>> {
+        fn get(&mut self, key: PlanKey) -> Option<Arc<AnePlanSlot>> {
             let plan = self.entries.get(&key).map(|e| Arc::clone(&e.plan))?;
             if let Some(pos) = self.order.iter().position(|&k| k == key) {
                 self.order.remove(pos);
@@ -562,7 +608,7 @@ pub mod macos_coreml {
             Some(plan)
         }
 
-        fn insert(&mut self, key: PlanKey, plan: Arc<Mutex<AnePlanHandle>>, surface_bytes: usize) {
+        fn insert(&mut self, key: PlanKey, plan: Arc<AnePlanSlot>, surface_bytes: usize) {
             if let Some(prev) = self.entries.remove(&key) {
                 self.used_bytes = self.used_bytes.saturating_sub(prev.surface_bytes);
                 if let Some(pos) = self.order.iter().position(|&k| k == key) {
@@ -672,6 +718,7 @@ pub mod macos_coreml {
             }
             let plan = self.get_or_compile_plan(m, k, n, dual)?;
             let guard = plan
+                .handle
                 .lock()
                 .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
             // SAFETY: `guard.raw` is valid while locked; `mtl_device_ptr` satisfies caller contract.
@@ -691,7 +738,7 @@ pub mod macos_coreml {
             k: usize,
             n: usize,
             dual: bool,
-        ) -> Result<Arc<Mutex<AnePlanHandle>>> {
+        ) -> Result<Arc<AnePlanSlot>> {
             let key = PlanKey { m, k, n, dual };
             if let Ok(mut guard) = self.plans.lock()
                 && let Some(existing) = guard.get(key)
@@ -744,7 +791,13 @@ pub mod macos_coreml {
                 )));
             }
 
-            let plan = Arc::new(Mutex::new(AnePlanHandle { raw }));
+            let plan = Arc::new(AnePlanSlot {
+                handle: Mutex::new(AnePlanHandle {
+                    raw,
+                    resident_w: None,
+                }),
+                surface_op: Mutex::new(()),
+            });
             let surface_bytes = estimate_surface_bytes(m, k, n, dual);
             if let Ok(mut guard) = self.plans.lock() {
                 guard.insert(key, Arc::clone(&plan), surface_bytes);
@@ -762,6 +815,7 @@ pub mod macos_coreml {
         ) -> Result<String> {
             let plan = self.get_or_compile_plan(m, k, n, dual)?;
             let guard = plan
+                .handle
                 .lock()
                 .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
             let mut out_buf = [0 as core::ffi::c_char; 256];
@@ -786,15 +840,24 @@ pub mod macos_coreml {
             rows: usize,
         ) -> Result<Vec<u16>> {
             let plan = self.get_or_compile_plan(batch, cols, rows, false)?;
-            let guard = plan
+            let _op = plan
+                .surface_op
                 .lock()
-                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+                .map_err(|_| NpuError::ExecutionFailed("ANE surface mutex poisoned".into()))?;
+            let raw = {
+                let mut h = plan
+                    .handle
+                    .lock()
+                    .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+                h.resident_w = None;
+                h.raw
+            };
             let mut out = vec![0u16; batch * rows];
             let mut err_buf = [0 as core::ffi::c_char; 512];
-            // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
+            // SAFETY: caller verified slice bounds; `_op` serializes IOSurface access.
             let rc = unsafe {
                 dubu_ane_plan_run_f16(
-                    guard.raw,
+                    raw,
                     x_f16.as_ptr(),
                     w_kn_f16.as_ptr(),
                     out.as_mut_ptr(),
@@ -821,34 +884,59 @@ pub mod macos_coreml {
             rows: usize,
         ) -> Result<()> {
             let plan = self.get_or_compile_plan(batch, cols, rows, false)?;
-            let guard = plan
+            let _op = plan
+                .surface_op
                 .lock()
-                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+                .map_err(|_| NpuError::ExecutionFailed("ANE surface mutex poisoned".into()))?;
+            let w_key = resident_weight_key(w_kn_f16, cols, rows);
+            let (raw, resident) = {
+                let h = plan
+                    .handle
+                    .lock()
+                    .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+                (h.raw, h.resident_w == Some(w_key))
+            };
             let mut err_buf = [0 as core::ffi::c_char; 512];
             let t_ane = std::time::Instant::now();
-            // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
+            // SAFETY: caller verified slice bounds; `_op` serializes IOSurface access.
             let rc = unsafe {
-                dubu_ane_plan_run_f32_f16(
-                    guard.raw,
-                    x_f32.as_ptr(),
-                    w_kn_f16.as_ptr(),
-                    out.as_mut_ptr(),
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
+                if resident {
+                    dubu_ane_plan_run_f32_f16_resident_w(
+                        raw,
+                        x_f32.as_ptr(),
+                        out.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                } else {
+                    dubu_ane_plan_run_f32_f16(
+                        raw,
+                        x_f32.as_ptr(),
+                        w_kn_f16.as_ptr(),
+                        out.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                }
             };
             if rc != 0 {
+                if !resident && let Ok(mut h) = plan.handle.lock() {
+                    h.resident_w = None;
+                }
                 return Err(NpuError::ExecutionFailed(format!(
                     "ANE gemm_f32_with_f16_weights failed: {}",
                     err_buf_to_string(&err_buf)
                 )));
+            }
+            if !resident && let Ok(mut h) = plan.handle.lock() {
+                h.resident_w = Some(w_key);
             }
             if crate::npu::backend::npu_profile_enabled() {
                 let us = t_ane.elapsed().as_micros() as u64;
                 let gf = (2.0 * (batch as f64) * (cols as f64) * (rows as f64))
                     / ((us.max(1) as f64) * 1.0e3);
                 eprintln!(
-                    "[dubu-npu-profile] apple_ane op=single [{batch}x{cols}x{rows}] exec={us}us tflops={:.2}",
+                    "[dubu-npu-profile] apple_ane op=single [{batch}x{cols}x{rows}] resident_w={resident} exec={us}us tflops={:.2}",
                     gf / 1000.0
                 );
             }
@@ -881,14 +969,22 @@ pub mod macos_coreml {
             rows: usize,
         ) -> Result<()> {
             let plan = self.get_or_compile_plan(batch, cols, rows, true)?;
-            let guard = plan
+            let _op = plan
+                .surface_op
                 .lock()
-                .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+                .map_err(|_| NpuError::ExecutionFailed("ANE surface mutex poisoned".into()))?;
+            let raw = {
+                let h = plan
+                    .handle
+                    .lock()
+                    .map_err(|_| NpuError::ExecutionFailed("ANE plan mutex poisoned".into()))?;
+                h.raw
+            };
             let mut err_buf = [0 as core::ffi::c_char; 512];
-            // SAFETY: caller verified slice bounds; `guard.raw` is locked exclusively.
+            // SAFETY: caller verified slice bounds; `_op` serializes IOSurface access.
             let rc = unsafe {
                 dubu_ane_plan_run_dual_f32_f16(
-                    guard.raw,
+                    raw,
                     x_f32.as_ptr(),
                     w0_kn_f16.as_ptr(),
                     w1_kn_f16.as_ptr(),

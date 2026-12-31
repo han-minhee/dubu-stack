@@ -1279,7 +1279,9 @@ pub(super) fn gpu_forward_ernie55_core(
 
                 // Replicated shared expert SiTU
                 let sh_inter = shexp_gate.rows();
-                if let Some(n) = npu_prefill {
+                if crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, shexp_up, batch)
+                    && let Some(n) = npu_prefill
+                {
                     n.record_shared_expert_op();
                 }
                 crate::models::npu_bridge::linear_pair_gpu_npu(
