@@ -1228,7 +1228,7 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
     gap: 0.15rem 0.5rem;
   }
   .dk-ratio-peer::before {
-    content: 'vs ';
+    content: '· ';
   }
   .dk-ratio-row code {
     flex: 1 0 100%;
