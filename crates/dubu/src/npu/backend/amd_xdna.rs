@@ -1541,8 +1541,6 @@ pub mod linux_xrt {
     use std::ffi::{CString, c_char, c_int, c_uint, c_void};
     use std::path::Path;
     #[cfg(feature = "hip")]
-    use std::sync::OnceLock;
-    #[cfg(feature = "hip")]
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2645,9 +2643,10 @@ pub mod linux_xrt {
                 st.outlier_stats = PersistentOutlierStats::try_new(api);
             }
 
-            let cpu_pack_opt_out =
-                std::env::var_os("DUBU_XDNA_NO_CPU_PACK").is_some_and(|v| v == "1");
-            let cpu_x_direct = !cpu_pack_opt_out
+            // Default to GPU-side `16_xdna_bfp16.hip` packing (beats D2H+CPU pack by 2.07-2.50x
+            // on gpu02 at M=256); keep CPU AVX-512F direct pack available via DUBU_XDNA_CPU_PACK=1.
+            let cpu_pack_opt_in = std::env::var_os("DUBU_XDNA_CPU_PACK").is_some_and(|v| v == "1");
+            let cpu_x_direct = cpu_pack_opt_in
                 && x_kind == super::MappedBoKind::PinnedHipStage
                 && x_stage_ptr.is_some();
             let mut host_x_storage: Vec<f32> = Vec::new();
