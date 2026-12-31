@@ -16,7 +16,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgmlType, GgufFile, inspect_gguf_header};
@@ -378,27 +378,41 @@ impl Flux3KleinDitModel {
         mut cache: Option<&mut TeaCacheHostState>,
     ) -> Result<Vec<f32>> {
         let cfg = &self.config;
-        let img_len = grid_h * grid_w;
-        let total_len = txt_len + img_len;
+        let img_len = grid_h
+            .checked_mul(grid_w)
+            .context("flux3 image grid size overflow")?;
+        let total_len = txt_len
+            .checked_add(img_len)
+            .context("flux3 sequence length overflow")?;
         let d = cfg.hidden_size;
         let eps = cfg.norm_eps;
+        let expected_img = img_len
+            .checked_mul(cfg.in_channels)
+            .context("flux3 img_tokens size overflow")?;
+        let expected_txt = txt_len
+            .checked_mul(cfg.context_dim)
+            .context("flux3 txt_tokens size overflow")?;
+        let total_elems = total_len
+            .checked_mul(d)
+            .context("flux3 hidden size overflow")?;
 
+        ensure!(img_tokens.len() == expected_img, "img_tokens len mismatch");
+        ensure!(txt_tokens.len() == expected_txt, "txt_tokens len mismatch");
         ensure!(
-            img_tokens.len() == img_len * cfg.in_channels,
-            "img_tokens len mismatch"
-        );
-        ensure!(
-            txt_tokens.len() == txt_len * cfg.context_dim,
-            "txt_tokens len mismatch"
+            self.weights.dual_image_blocks.len() == self.weights.dual_txt_blocks.len()
+                && self.weights.dual_image_blocks.len() == cfg.dual_depth,
+            "flux3 dual block count mismatch"
         );
 
         // 1. Timestep (+ flow-map reference timestep) embedding.
         let t_sin = sinusoidal_timestep_embedding(timestep, cfg.time_embed_dim, 10000.0);
         let t_h = silu_vec(&self.weights.time_in_1.forward(&t_sin, 1)?);
         let mut t_emb = self.weights.time_in_2.forward(&t_h, 1)?;
-        if cfg.flow_map
-            && let (Some(r1), Some(r2)) = (&self.weights.ref_time_in_1, &self.weights.ref_time_in_2)
-        {
+        if cfg.flow_map {
+            let (Some(r1), Some(r2)) = (&self.weights.ref_time_in_1, &self.weights.ref_time_in_2)
+            else {
+                anyhow::bail!("flux3 flow_map enabled but ref_time_in weights are incomplete");
+            };
             let rt = ref_timestep.unwrap_or(timestep);
             let r_sin = sinusoidal_timestep_embedding(rt, cfg.time_embed_dim, 10000.0);
             let r_h = silu_vec(&r1.forward(&r_sin, 1)?);
@@ -413,6 +427,11 @@ impl Flux3KleinDitModel {
         let early_txt_mod = self.weights.early_mod_txt.forward(&t_silu, 1)?;
         let single_img_mod = self.weights.single_mod_image.forward(&t_silu, 1)?;
         let single_txt_mod = self.weights.single_mod_txt.forward(&t_silu, 1)?;
+        let mod3 = d.checked_mul(3).context("flux3 modulation size overflow")?;
+        ensure!(
+            early_img_mod.len() == mod3 && early_txt_mod.len() == mod3,
+            "flux3 early modulation size mismatch"
+        );
 
         // 2. Project input streams + build joint 2D rotary tables.
         let mut img = self.weights.emb_in_image.forward(img_tokens, img_len)?;
@@ -424,7 +443,7 @@ impl Flux3KleinDitModel {
             TeaCacheDecision::Compute
         };
 
-        let mut joint = Vec::with_capacity(total_len * d);
+        let mut joint = Vec::with_capacity(total_elems);
         if decision == TeaCacheDecision::ReuseCached {
             joint.extend_from_slice(&txt);
             joint.extend_from_slice(&img);
@@ -434,7 +453,7 @@ impl Flux3KleinDitModel {
         } else {
             let mut joint_in_snap = Vec::new();
             if cache.is_some() {
-                joint_in_snap.reserve(total_len * d);
+                joint_in_snap.reserve(total_elems);
                 joint_in_snap.extend_from_slice(&txt);
                 joint_in_snap.extend_from_slice(&img);
             }
@@ -1377,20 +1396,29 @@ impl GpuFlux3KleinDitModel {
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
-        let img_len = grid_h * grid_w;
-        let total_len = txt_len + img_len;
+        let img_len = grid_h
+            .checked_mul(grid_w)
+            .context("flux3 image grid size overflow")?;
+        let total_len = txt_len
+            .checked_add(img_len)
+            .context("flux3 sequence length overflow")?;
         let d = cfg.hidden_size;
         let mlp = cfg.mlp_hidden;
         let eps = cfg.norm_eps;
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        let expected_img = img_len
+            .checked_mul(cfg.in_channels)
+            .context("flux3 img_tokens size overflow")?;
+        let expected_txt = txt_len
+            .checked_mul(cfg.context_dim)
+            .context("flux3 txt_tokens size overflow")?;
 
+        ensure!(img_tokens.len() == expected_img, "img_tokens len mismatch");
+        ensure!(txt_tokens.len() == expected_txt, "txt_tokens len mismatch");
         ensure!(
-            img_tokens.len() == img_len * cfg.in_channels,
-            "img_tokens len mismatch"
-        );
-        ensure!(
-            txt_tokens.len() == txt_len * cfg.context_dim,
-            "txt_tokens len mismatch"
+            self.dual_image_blocks.len() == self.dual_txt_blocks.len()
+                && self.dual_image_blocks.len() == cfg.dual_depth,
+            "flux3 dual block count mismatch"
         );
 
         let gemm = GpuGemmScratch::new(
@@ -1412,9 +1440,10 @@ impl GpuFlux3KleinDitModel {
         activation::silu_inplace(dev, &t_h, d);
         self.time_in_2.forward(dev, &t_h, &t_emb, &gemm, 1);
 
-        if cfg.flow_map
-            && let (Some(r1), Some(r2)) = (&self.ref_time_in_1, &self.ref_time_in_2)
-        {
+        if cfg.flow_map {
+            let (Some(r1), Some(r2)) = (&self.ref_time_in_1, &self.ref_time_in_2) else {
+                anyhow::bail!("flux3 flow_map enabled but ref_time_in weights are incomplete");
+            };
             let rt = ref_timestep.unwrap_or(timestep);
             let r_sin = dev.create_f32(&sinusoidal_timestep_embedding(
                 rt,

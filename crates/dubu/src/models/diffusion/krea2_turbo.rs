@@ -14,7 +14,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::gguf::{GgmlType, GgufFile, inspect_gguf_header};
@@ -323,18 +323,32 @@ pub fn gqa_bidirectional_attention_cpu(
     head_dim: usize,
 ) -> Result<Vec<f32>> {
     ensure!(
-        num_q_heads.is_multiple_of(num_kv_heads),
-        "num_q_heads ({num_q_heads}) not divisible by num_kv_heads ({num_kv_heads})"
+        num_q_heads > 0 && num_kv_heads > 0 && head_dim > 0,
+        "GQA dimensions must be positive"
     );
-    let q_dim = num_q_heads * head_dim;
-    let kv_dim = num_kv_heads * head_dim;
     ensure!(
-        q.len() == seq_len * q_dim && k.len() == seq_len * kv_dim && v.len() == seq_len * kv_dim,
+        num_q_heads.is_multiple_of(num_kv_heads),
+        "num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
+    );
+    let q_dim = num_q_heads
+        .checked_mul(head_dim)
+        .context("GQA q_dim overflow")?;
+    let kv_dim = num_kv_heads
+        .checked_mul(head_dim)
+        .context("GQA kv_dim overflow")?;
+    let q_len = seq_len
+        .checked_mul(q_dim)
+        .context("GQA query buffer overflow")?;
+    let kv_len = seq_len
+        .checked_mul(kv_dim)
+        .context("GQA key/value buffer overflow")?;
+    ensure!(
+        q.len() == q_len && k.len() == kv_len && v.len() == kv_len,
         "GQA Q/K/V length mismatch"
     );
     let group = num_q_heads / num_kv_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
-    let mut out = vec![0.0f32; seq_len * q_dim];
+    let mut out = vec![0.0f32; q_len];
     let mut scores = vec![0.0f32; seq_len];
 
     for h in 0..num_q_heads {
@@ -444,17 +458,30 @@ impl Krea2TurboDitModel {
         mut cache: Option<&mut TeaCacheHostState>,
     ) -> Result<Vec<f32>> {
         let cfg = &self.config;
-        let img_len = grid_h * grid_w;
-        let total_len = txt_len + img_len;
+        let img_len = grid_h
+            .checked_mul(grid_w)
+            .context("krea2 image grid size overflow")?;
+        let total_len = txt_len
+            .checked_add(img_len)
+            .context("krea2 sequence length overflow")?;
         let d = cfg.hidden_size;
         let td = cfg.txt_dim;
         let eps = cfg.norm_eps;
+        let expected_img = img_len
+            .checked_mul(cfg.patch_channels)
+            .context("krea2 img_patches size overflow")?;
+        let expected_txt = txt_len
+            .checked_mul(td)
+            .context("krea2 txt_tokens size overflow")?;
+        let total_elems = total_len
+            .checked_mul(d)
+            .context("krea2 hidden size overflow")?;
 
         ensure!(
-            img_patches.len() == img_len * cfg.patch_channels,
+            img_patches.len() == expected_img,
             "img_patches len mismatch"
         );
-        ensure!(txt_tokens.len() == txt_len * td, "txt_tokens len mismatch");
+        ensure!(txt_tokens.len() == expected_txt, "txt_tokens len mismatch");
 
         // 1. Refine text conditioning through `txtfusion.refiner_blocks`.
         let mut txt = txt_tokens.to_vec();
@@ -525,7 +552,7 @@ impl Krea2TurboDitModel {
 
         // 3. Embed image patches (`first`) & concatenate `[txt, img]`.
         let img_proj = self.weights.first.forward(img_patches, img_len)?;
-        let mut x = Vec::with_capacity(total_len * d);
+        let mut x = Vec::with_capacity(total_elems);
         x.extend_from_slice(&txt_proj);
         x.extend_from_slice(&img_proj);
 
@@ -549,12 +576,22 @@ impl Krea2TurboDitModel {
                 build_joint_2d_rope_tables(txt_len, grid_h, grid_w, cfg.head_dim, cfg.rope_theta);
 
             // 4. Execute `num_blocks` GQA gated-attention DiT blocks.
+            let mod6 = d.checked_mul(6).context("krea2 modulation size overflow")?;
+            ensure!(
+                t_mod_base.len() == mod6,
+                "krea2 t_mod_base len mismatch ({} != {mod6})",
+                t_mod_base.len()
+            );
+            let mut m = vec![0.0f32; mod6];
             for blk in &self.weights.blocks {
-                let m: Vec<f32> = t_mod_base
-                    .iter()
-                    .zip(blk.mod_lin.iter())
-                    .map(|(a, b)| a + b)
-                    .collect();
+                ensure!(
+                    blk.mod_lin.len() == mod6,
+                    "krea2 block mod_lin len mismatch ({} != {mod6})",
+                    blk.mod_lin.len()
+                );
+                for ((dst, &a), &b) in m.iter_mut().zip(t_mod_base.iter()).zip(blk.mod_lin.iter()) {
+                    *dst = a + b;
+                }
                 let shift1 = &m[0..d];
                 let scale1 = &m[d..2 * d];
                 let gate1 = &m[2 * d..3 * d];
@@ -625,6 +662,14 @@ impl Krea2TurboDitModel {
         }
 
         // 5. Final RMSNorm + modulation + `last.linear` over image tokens.
+        let mod2 = d
+            .checked_mul(2)
+            .context("krea2 last_modulation size overflow")?;
+        ensure!(
+            self.weights.last_modulation.len() == mod2,
+            "krea2 last_modulation len mismatch ({} != {mod2})",
+            self.weights.last_modulation.len()
+        );
         let img_final = apply_rms_mod_cpu(
             &x[txt_len * d..],
             &self.weights.last_norm,
@@ -1342,8 +1387,12 @@ impl GpuKrea2TurboDitModel {
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
-        let img_len = grid_h * grid_w;
-        let total_len = txt_len + img_len;
+        let img_len = grid_h
+            .checked_mul(grid_w)
+            .context("krea2 image grid size overflow")?;
+        let total_len = txt_len
+            .checked_add(img_len)
+            .context("krea2 sequence length overflow")?;
         let d = cfg.hidden_size;
         let kv_d = cfg.kv_dim();
         let mlp = cfg.mlp_hidden;
@@ -1351,12 +1400,18 @@ impl GpuKrea2TurboDitModel {
         let t_mlp = cfg.txt_mlp_hidden;
         let eps = cfg.norm_eps;
         let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        let expected_img = img_len
+            .checked_mul(cfg.patch_channels)
+            .context("krea2 img_patches size overflow")?;
+        let expected_txt = txt_len
+            .checked_mul(td)
+            .context("krea2 txt_tokens size overflow")?;
 
         ensure!(
-            img_patches.len() == img_len * cfg.patch_channels,
+            img_patches.len() == expected_img,
             "img_patches len mismatch"
         );
-        ensure!(txt_tokens.len() == txt_len * td, "txt_tokens len mismatch");
+        ensure!(txt_tokens.len() == expected_txt, "txt_tokens len mismatch");
 
         let gemm = GpuGemmScratch::new(
             dev,
