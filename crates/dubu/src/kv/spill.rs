@@ -489,6 +489,7 @@ impl KvSsdSpillStore {
         if self.max_slots == 0 || self.record_bytes == 0 {
             return Ok(false);
         }
+        validate_write_payload_len(self.record_bytes, payload.len())?;
         if self.is_persistent() {
             return self.write_block_persistent(
                 key,
@@ -1206,5 +1207,31 @@ impl KvSpillBackend {
                 st.spill_tier_stats = per_tier;
             }
         }
+    }
+}
+
+fn validate_write_payload_len(record_bytes: usize, payload_len: usize) -> Result<()> {
+    if payload_len != record_bytes {
+        return Err(KvError::SpillIo(format!(
+            "KV write payload len {payload_len} != record_bytes {record_bytes}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_payload_size_must_match_record_bytes() {
+        for bad in [63usize, 65] {
+            let err = validate_write_payload_len(64, bad).unwrap_err();
+            assert!(
+                matches!(err, KvError::SpillIo(_)),
+                "len={bad} should be rejected with SpillIo, got {err:?}"
+            );
+        }
+        assert!(validate_write_payload_len(64, 64).is_ok());
     }
 }

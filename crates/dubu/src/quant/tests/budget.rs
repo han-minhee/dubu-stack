@@ -3,6 +3,9 @@ use crate::core::DType;
 use crate::models::FrontierConfig;
 use crate::quant::budget::est_matrix_bytes;
 
+/// Serializes tests that mutate process-global quantization guard flags.
+static GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn budget_recipe_parses_and_plans_dense_model() {
     assert_eq!(QuantRecipe::parse("budget").unwrap(), QuantRecipe::Budget);
@@ -358,6 +361,7 @@ fn end_to_end_gguf_q2k_iq4xs_gsq_hessian_and_empirical_quantize() {
     use crate::core::{HessianArchive, HessianMatrix, ShardFile};
     use crate::gguf::{GgmlType, GgufValue, GgufWriter};
 
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("dubu_gsq_rco_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -680,6 +684,7 @@ fn dynamic_hq_recipe_auto_detects_super_weights_and_roundtrips() {
     use crate::core::ShardFile;
     use crate::gguf::{GgmlType, GgufValue, GgufWriter};
 
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(
         QuantRecipe::parse("dynamic-hq").unwrap(),
         QuantRecipe::DynamicHq
@@ -869,6 +874,7 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
     };
     use crate::quant::recipe::{BlockLdlqGuard, DynamicHqGuard, E2eQpGuard, GsqGuard};
 
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (rows, cols) = (16usize, 64usize);
     let n_tok = 128usize;
 
@@ -1166,6 +1172,7 @@ fn dynamic_hq_moe_3d_separate_and_fused_gate_up_with_block32_hessian() {
         Block32HessianAccum, Block32HessianArchive, load_sampled_gguf_weights,
     };
 
+    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let hidden = 64usize;
     let ex_inter = 32usize;
@@ -1400,4 +1407,159 @@ fn dynamic_hq_moe_3d_separate_and_fused_gate_up_with_block32_hessian() {
                 .dtype
         );
     }
+}
+
+#[test]
+fn dq4_budget_sizing_rounds_blocks_up() {
+    for &rows in &[1usize, 3, 4, 5] {
+        for &cols in &[1usize, 16, 31, 32, 33, 64, 65] {
+            let pr = rows.div_ceil(4) * 4;
+            let bpr = cols.div_ceil(32);
+            let expected = (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4;
+            assert_eq!(est_matrix_bytes(rows, cols, DType::DQ4), expected);
+            assert!(est_matrix_bytes(rows, cols, DType::DQ4) > 0);
+        }
+    }
+}
+
+fn ling3_config(shared_intermediate_size: usize) -> ModelConfig {
+    use crate::models::config::Ling3Config;
+    ModelConfig {
+        arch: ModelArch::Ling3,
+        n_layers: 1,
+        hidden_size: 64,
+        intermediate_size: 64,
+        expert_intermediate_size: 64,
+        n_heads: 8,
+        n_kv_heads: 1,
+        head_dim: 32,
+        vocab_size: 64,
+        max_context_len: 128,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_neox: false,
+        tie_word_embeddings: false,
+        has_qkv_bias: false,
+        has_qk_norm: false,
+        n_experts: 2,
+        n_experts_used: 1,
+        frontier: FrontierConfig {
+            n_layer_dense_lead: 0,
+            has_shared_expert: true,
+            shared_intermediate_size,
+            ling3: Ling3Config {
+                kda_num_heads: 8,
+                ..Ling3Config::default()
+            },
+            ..FrontierConfig::default()
+        },
+    }
+}
+
+#[test]
+fn ling3_zero_shared_intermediate_omits_phantom_shexp_specs() {
+    let zero = ling3_config(0);
+    let plan = build_model_budget_plan(&zero, 8, 1024.0, WorkloadClass::General, 64, 1, None, None)
+        .unwrap();
+    assert!(
+        plan.tensor_dtypes.keys().all(|k| !k.contains("_shexp.")),
+        "zero shared width must not emit shexp specs: {:?}",
+        plan.tensor_dtypes
+            .keys()
+            .filter(|k| k.contains("shexp"))
+            .collect::<Vec<_>>()
+    );
+
+    let shared = ling3_config(64);
+    let plan = build_model_budget_plan(
+        &shared,
+        8,
+        1024.0,
+        WorkloadClass::General,
+        64,
+        1,
+        None,
+        None,
+    )
+    .unwrap();
+    for suffix in [
+        "ffn_gate_shexp.weight",
+        "ffn_up_shexp.weight",
+        "ffn_down_shexp.weight",
+    ] {
+        assert!(
+            plan.tensor_dtypes.contains_key(&format!("blk.0.{suffix}")),
+            "expected shared-expert spec blk.0.{suffix}"
+        );
+    }
+}
+
+#[test]
+fn deepseek_v41_budget_plan_uses_mla_hc_and_indexer_specs() {
+    use crate::models::config::DeepSeekV41Config;
+    let cfg = ModelConfig {
+        arch: ModelArch::DeepSeekV41,
+        n_layers: 2,
+        hidden_size: 64,
+        intermediate_size: 64,
+        expert_intermediate_size: 64,
+        n_heads: 4,
+        n_kv_heads: 1,
+        head_dim: 32,
+        vocab_size: 64,
+        max_context_len: 128,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_neox: false,
+        tie_word_embeddings: false,
+        has_qkv_bias: false,
+        has_qk_norm: false,
+        n_experts: 4,
+        n_experts_used: 2,
+        frontier: FrontierConfig {
+            n_layer_dense_lead: 1,
+            shared_intermediate_size: 32,
+            has_shared_expert: true,
+            deepseek41: DeepSeekV41Config {
+                hc_mult: 2,
+                q_lora_rank: 32,
+                kv_lora_rank: 32,
+                o_groups: 2,
+                o_group_rank: 16,
+                csa2_compress_ratios: vec![1, 0],
+                csa2_comp_src: vec![-1, -1],
+                csa2_indexer_heads: 2,
+                csa2_indexer_dim: 16,
+                engram_layers: vec![1],
+                ..DeepSeekV41Config::default()
+            },
+            ..FrontierConfig::default()
+        },
+    };
+    let plan = build_model_budget_plan(&cfg, 1, 1024.0, WorkloadClass::General, 64, 1, None, None)
+        .unwrap();
+    let keys = &plan.tensor_dtypes;
+    for name in [
+        "blk.0.attn_q_a.weight",
+        "blk.0.attn_q_b.weight",
+        "blk.0.attn_kv.weight",
+        "blk.0.attn_out_a.weight",
+        "blk.0.attn_out_b.weight",
+        "blk.0.hc_attn_fn.weight",
+        "blk.0.hc_ffn_fn.weight",
+        "blk.0.attn_comp_wkv.weight",
+        "blk.0.attn_comp_wgate.weight",
+        "blk.0.indexer_attn_k.weight",
+        "blk.0.indexer_attn_q_b.weight",
+        "blk.0.indexer_proj.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.1.engram_kv.weight",
+        "blk.1.ffn_gate_exps.weight",
+        "blk.1.ffn_gate_shexp.weight",
+    ] {
+        assert!(keys.contains_key(name), "missing DeepSeekV41 spec {name}");
+    }
+    assert!(!keys.contains_key("blk.0.attn_v.weight"));
+    assert!(!keys.contains_key("blk.0.attn_output.weight"));
+    assert!(!keys.contains_key("blk.1.attn_comp_wkv.weight"));
 }
