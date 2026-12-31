@@ -70,19 +70,29 @@ pub fn dequant_gguf_matrix_f32(
 #[derive(Debug, Clone, Deserialize)]
 pub struct StTensorMeta {
     pub dtype: String,
+    #[serde(default)]
     pub shape: Vec<usize>,
     pub data_offsets: [usize; 2],
 }
 
 /// Read only the JSON header of a safetensors file (zero weight data read).
 pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, StTensorMeta>)> {
+    read_safetensors_header_with_limit(path, 128 * 1024 * 1024)
+}
+
+/// Read only the JSON header of a safetensors file enforcing a caller-specified byte cap.
+pub fn read_safetensors_header_with_limit(
+    path: &Path,
+    max_header_bytes: u64,
+) -> Result<(u64, BTreeMap<String, StTensorMeta>)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf)?;
     let header_len = u64::from_le_bytes(len_buf);
     ensure!(
-        header_len <= 128 * 1024 * 1024,
-        "safetensors header exceeds 128 MiB"
+        header_len <= max_header_bytes,
+        "safetensors header exceeds {} MiB",
+        max_header_bytes / (1024 * 1024)
     );
     let mut header = vec![0u8; header_len as usize];
     file.read_exact(&mut header)?;
@@ -96,15 +106,31 @@ pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, StT
             serde_json::from_value(v).with_context(|| format!("parse safetensors entry '{k}'"))?;
         tensors.insert(k, meta);
     }
-    Ok((8 + header_len, tensors))
+    let data_base = 8u64
+        .checked_add(header_len)
+        .context("safetensors header offset overflow")?;
+    Ok((data_base, tensors))
 }
 
-/// Read the raw payload bytes of a safetensors tensor.
+/// Read the raw payload bytes of a safetensors tensor with EOF and overflow checks.
 pub fn read_st_raw_bytes(file: &mut File, data_base: u64, meta: &StTensorMeta) -> Result<Vec<u8>> {
     let [start, end] = meta.data_offsets;
     ensure!(end >= start, "invalid safetensors data_offsets");
-    file.seek(SeekFrom::Start(data_base + start as u64))?;
-    let mut buf = vec![0u8; end - start];
+    let byte_len = end - start;
+    let abs_start = data_base
+        .checked_add(u64::try_from(start).context("safetensors start offset overflow")?)
+        .context("safetensors offset overflow")?;
+    let file_len = file.metadata()?.len();
+    let byte_len_u64 = u64::try_from(byte_len).context("safetensors tensor length overflow")?;
+    let abs_end = abs_start
+        .checked_add(byte_len_u64)
+        .context("safetensors end offset overflow")?;
+    ensure!(
+        abs_end <= file_len,
+        "safetensors tensor range [{abs_start}, {abs_end}) exceeds file length {file_len}"
+    );
+    file.seek(SeekFrom::Start(abs_start))?;
+    let mut buf = vec![0u8; byte_len];
     file.read_exact(&mut buf)?;
     Ok(buf)
 }
@@ -153,6 +179,20 @@ pub fn read_st_f32(
     let meta = tensors
         .get(name)
         .with_context(|| format!("missing safetensors tensor '{name}'"))?;
-    let raw = read_st_raw_bytes(file, data_base, meta)?;
+    let raw = read_st_raw_bytes(file, data_base, meta)
+        .with_context(|| format!("read safetensors tensor '{name}'"))?;
     decode_st_bytes_to_f32(&meta.dtype, &raw, name)
+}
+
+/// Read an optional safetensors tensor: returns `Ok(None)` only when absent, propagating errors.
+pub fn read_opt_st_f32(
+    file: &mut File,
+    data_base: u64,
+    tensors: &BTreeMap<String, StTensorMeta>,
+    name: &str,
+) -> Result<Option<Vec<f32>>> {
+    if !tensors.contains_key(name) {
+        return Ok(None);
+    }
+    read_st_f32(file, data_base, tensors, name).map(Some)
 }

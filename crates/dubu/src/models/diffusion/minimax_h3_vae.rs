@@ -13,7 +13,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::models::diffusion::gpu_ops::{read_safetensors_header, read_st_f32};
+use crate::models::diffusion::gpu_ops::{
+    read_opt_st_f32, read_safetensors_header_with_limit, read_st_f32,
+};
 use crate::models::diffusion::minimax_h3_ops::{
     LinearLayer, rms_norm, single_stream_attention, swiglu_mlp,
 };
@@ -110,7 +112,7 @@ impl MiniMaxH3ImageVae {
 
     /// Inspect a VAE safetensors header without reading tensor weights.
     pub fn inspect_safetensors_header(path: &Path) -> Result<VaeHeaderReport> {
-        let (_, tensors) = read_safetensors_header(path)?;
+        let (_, tensors) = read_safetensors_header_with_limit(path, 64 * 1024 * 1024)?;
         let mut block_ids = BTreeSet::new();
         for key in tensors.keys() {
             if let Some(rest) = key.strip_prefix("decoder.transformer_blocks.")
@@ -134,7 +136,7 @@ impl MiniMaxH3ImageVae {
 
     /// Load decoder weights (`F32`/`F16`/`BF16`) from a safetensors file.
     pub fn load_safetensors(path: &Path, cfg: MiniMaxH3VaeConfig) -> Result<Self> {
-        let (data_base, tensors) = read_safetensors_header(path)?;
+        let (data_base, tensors) = read_safetensors_header_with_limit(path, 64 * 1024 * 1024)?;
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let lc = cfg.latent_channels;
         let d = cfg.hidden_size;
@@ -146,13 +148,13 @@ impl MiniMaxH3ImageVae {
             lc,
             lc,
             read_st_f32(&mut file, data_base, &tensors, "post_quant_conv.weight")?,
-            read_st_f32(&mut file, data_base, &tensors, "post_quant_conv.bias").ok(),
+            read_opt_st_f32(&mut file, data_base, &tensors, "post_quant_conv.bias")?,
         )?;
         let x_embedder = LinearLayer::new(
             d,
             lc,
             read_st_f32(&mut file, data_base, &tensors, "decoder.x_embedder.weight")?,
-            read_st_f32(&mut file, data_base, &tensors, "decoder.x_embedder.bias").ok(),
+            read_opt_st_f32(&mut file, data_base, &tensors, "decoder.x_embedder.bias")?,
         )?;
         let register_tokens =
             read_st_f32(&mut file, data_base, &tensors, "decoder.register_tokens")?;
@@ -174,13 +176,12 @@ impl MiniMaxH3ImageVae {
                     &tensors,
                     &format!("{p}.attn.to_qkv.weight"),
                 )?,
-                read_st_f32(
+                read_opt_st_f32(
                     &mut file,
                     data_base,
                     &tensors,
                     &format!("{p}.attn.to_qkv.bias"),
-                )
-                .ok(),
+                )?,
             )?;
             let to_out = LinearLayer::new(
                 d,
@@ -191,13 +192,12 @@ impl MiniMaxH3ImageVae {
                     &tensors,
                     &format!("{p}.attn.to_out.weight"),
                 )?,
-                read_st_f32(
+                read_opt_st_f32(
                     &mut file,
                     data_base,
                     &tensors,
                     &format!("{p}.attn.to_out.bias"),
-                )
-                .ok(),
+                )?,
             )?;
             let scale1 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.scale1"))?;
             let norm2 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.norm2.weight"))?;
@@ -205,13 +205,13 @@ impl MiniMaxH3ImageVae {
                 2 * m,
                 d,
                 read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.weight"))?,
-                read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.bias")).ok(),
+                read_opt_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w1.bias"))?,
             )?;
             let ff_w2 = LinearLayer::new(
                 d,
                 m,
                 read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.weight"))?,
-                read_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.bias")).ok(),
+                read_opt_st_f32(&mut file, data_base, &tensors, &format!("{p}.ff.w2.bias"))?,
             )?;
             let scale2 = read_st_f32(&mut file, data_base, &tensors, &format!("{p}.scale2"))?;
             blocks.push(MiniMaxH3VaeBlockWeights {
@@ -231,7 +231,7 @@ impl MiniMaxH3ImageVae {
             out_dim,
             d,
             read_st_f32(&mut file, data_base, &tensors, "decoder.proj_out.weight")?,
-            read_st_f32(&mut file, data_base, &tensors, "decoder.proj_out.bias").ok(),
+            read_opt_st_f32(&mut file, data_base, &tensors, "decoder.proj_out.bias")?,
         )?;
 
         Ok(Self {
@@ -251,9 +251,12 @@ impl MiniMaxH3ImageVae {
     pub fn decode(&self, latent_chw: &[f32], lat_h: usize, lat_w: usize) -> Result<Vec<f32>> {
         let cfg = &self.config;
         let lc = cfg.latent_channels;
-        let hw = lat_h * lat_w;
+        let hw = lat_h.checked_mul(lat_w).context("latent hw overflow")?;
+        let expected_len = lc
+            .checked_mul(hw)
+            .context("latent element count overflow")?;
         ensure!(
-            latent_chw.len() == lc * hw,
+            latent_chw.len() == expected_len,
             "latent_chw len ({}) != {lc}*{lat_h}*{lat_w}",
             latent_chw.len()
         );
@@ -312,10 +315,17 @@ impl MiniMaxH3ImageVae {
         let patches = self.weights.proj_out.forward(&normed, hw)?;
 
         let s = cfg.spatial_downsample;
-        let out_h = lat_h * s;
-        let out_w = lat_w * s;
-        let patch_dim = 3 * s * s;
-        let mut rgb = vec![0.0f32; out_h * out_w * 3];
+        let out_h = lat_h.checked_mul(s).context("out_h overflow")?;
+        let out_w = lat_w.checked_mul(s).context("out_w overflow")?;
+        let patch_dim = 3usize
+            .checked_mul(s)
+            .and_then(|v| v.checked_mul(s))
+            .context("patch_dim overflow")?;
+        let rgb_len = out_h
+            .checked_mul(out_w)
+            .and_then(|v| v.checked_mul(3))
+            .context("rgb output len overflow")?;
+        let mut rgb = vec![0.0f32; rgb_len];
         for py in 0..lat_h {
             for px in 0..lat_w {
                 let p_idx = py * lat_w + px;

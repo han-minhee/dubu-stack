@@ -6,10 +6,15 @@ use crate::kernels::{Device, GpuBuffer, activation};
 use super::{MAX_PLANES_PER_CUBE, SAFE_ELEM_CHUNK};
 
 pub(crate) fn grid_2d(total: usize, wg: u32) -> (u32, u32) {
-    let cubes = (total as u32).div_ceil(wg).max(1);
+    let wg_u64 = u64::from(wg.max(1));
+    let cubes = (total as u64).div_ceil(wg_u64).max(1);
     let cx = cubes.min(65535);
     let cy = cubes.div_ceil(cx);
-    (cx, cy)
+    assert!(
+        cy <= 65535,
+        "grid_2d overflow: total={total}, wg={wg} yields ({cx}, {cy}) > 65535x65535"
+    );
+    (cx as u32, cy as u32)
 }
 
 pub(crate) fn norm_cube_dim(dev: &Device, cols: usize) -> u32 {

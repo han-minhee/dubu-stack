@@ -240,6 +240,9 @@ pub(super) fn pad_last_latent_frame(
     if pad == 0 {
         return z.to_vec();
     }
+    if t == 0 {
+        return Vec::new();
+    }
     let nt = t + pad;
     let hw = h * w;
     let mut out = vec![0.0f32; b * c * nt * hw];
