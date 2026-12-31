@@ -88,7 +88,7 @@ export const DOCS_NAV: DocNavSection[] = [
       {
         slug: 'engine/npu',
         label: 'NPU offloading',
-        summary: 'On-die NPUs, zero-copy handoff, CPU MoE, autotune v3, and ABI plugins.',
+        summary: 'Unified GPU+NPU bridge, 4/4 NPUs, profiling, CPU MoE, autotune v3, and ABI plugins.',
       },
       {
         slug: 'engine/android',
