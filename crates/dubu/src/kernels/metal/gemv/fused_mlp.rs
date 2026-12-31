@@ -104,7 +104,7 @@ pub(crate) fn gemv_uprog24_gate_up_act_metal_kernel(
 
                 let mut gd = 0.0f32;
                 let mut ud = 0.0f32;
-                let mut sum_x = 0.0f32;
+                let mut sum_x_v = Vector::<f32, Const<4>>::new(0.0f32);
 
                 #[unroll]
                 for half in 0..2usize {
@@ -118,14 +118,14 @@ pub(crate) fn gemv_uprog24_gate_up_act_metal_kernel(
                     #[unroll]
                     for k4 in 0..4usize {
                         let xv = x_rot[xb + k4];
-                        sum_x += hsum_vec4(xv);
+                        sum_x_v = sum_x_v + xv;
                         let sh8 = (k4 * 8usize) as u32;
                         gd = uprog24_dot4_scalar(gh >> sh8, gl >> sh8, xv, gd);
                         ud = uprog24_dot4_scalar(uh >> sh8, ul >> sh8, xv, ud);
                     }
                 }
 
-                let bias = 7.5f32 * sum_x;
+                let bias = 7.5f32 * hsum_vec4(sum_x_v);
                 g_acc = fma(gs, gd - bias, g_acc);
                 u_acc = fma(us, ud - bias, u_acc);
             }

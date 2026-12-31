@@ -6,10 +6,10 @@
 //! 64/64 warps/SM on Ampere/Hopper/B200), sharing quantized activation `x_qs`/`x_scales`/`x_sums`
 //! loads across Gate and Up while eliminating intermediate FFN buffers and activation launches.
 
+use super::common::{decode_q4k_direct_scales_cuda, q8_1_vec4_sum_cuda};
 use crate::kernels::activation::gelu_tanh_scalar;
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
-use crate::kernels::gemv::q8_0_q8_1_vec4_dot_acc;
 use crate::kernels::q4k_scales::{
     q4k_soa_is_compact, q6k_soa_is_compact, unpack_q4k_compact_chunk, unpack_q6k_compact_pair,
 };
@@ -50,32 +50,6 @@ fn cuda_dp4a_grid(dev: &Device, rows: usize) -> (u32, u32, u32) {
     let cubes_y = total_cubes.div_ceil(65535).max(1);
     let cubes_x = total_cubes.div_ceil(cubes_y).min(65535).max(1);
     (cube_dim, cubes_x, cubes_y)
-}
-
-#[cube]
-fn decode_q4k_direct_scales_cuda(
-    sw0: u32,
-    sw1: u32,
-    sw2: u32,
-    chunk: usize,
-) -> (u32, u32, u32, u32) {
-    let is_hi = chunk >= 2usize;
-    let sh = ((chunk & 1usize) * 16usize) as u32;
-    let s0_lo = (sw0 >> sh) & 63u32;
-    let m0_lo = (sw1 >> sh) & 63u32;
-    let s1_lo = (sw0 >> (sh + 8u32)) & 63u32;
-    let m1_lo = (sw1 >> (sh + 8u32)) & 63u32;
-    let sw2_h = sw2 >> sh;
-    let s0_hi = (sw2_h & 0x0Fu32) | (((sw0 >> (sh + 6u32)) & 3u32) << 4u32);
-    let m0_hi = ((sw2_h >> 4u32) & 0x0Fu32) | (((sw1 >> (sh + 6u32)) & 3u32) << 4u32);
-    let s1_hi = ((sw2_h >> 8u32) & 0x0Fu32) | (((sw0 >> (sh + 14u32)) & 3u32) << 4u32);
-    let m1_hi = ((sw2_h >> 12u32) & 0x0Fu32) | (((sw1 >> (sh + 14u32)) & 3u32) << 4u32);
-    (
-        select(is_hi, s0_hi, s0_lo),
-        select(is_hi, m0_hi, m0_lo),
-        select(is_hi, s1_hi, s1_lo),
-        select(is_hi, m1_hi, m1_lo),
-    )
 }
 
 #[cube]
@@ -307,14 +281,17 @@ pub fn try_gemv_q4k_direct_q8_1_gate_up_act_b1_cuda(
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn q4k_soa_dp4a_step(
-    qv: Vector<u32, Const<4>>,
+fn q4k_soa_chunk_dp4a_step(
+    qv0: Vector<u32, Const<4>>,
+    qv1: Vector<u32, Const<4>>,
     d1: f32,
     m1: f32,
     d2: f32,
     m2: f32,
-    xq_lo: Vector<u32, Const<4>>,
-    xq_hi: Vector<u32, Const<4>>,
+    xq_lo0: Vector<u32, Const<4>>,
+    xq_lo1: Vector<u32, Const<4>>,
+    xq_hi0: Vector<u32, Const<4>>,
+    xq_hi1: Vector<u32, Const<4>>,
     x_s_lo: f32,
     x_s_hi: f32,
     x_sum_lo: f32,
@@ -324,25 +301,41 @@ fn q4k_soa_dp4a_step(
     let mut dot_hi = 0i32;
     #[unroll]
     for wi in 0..4usize {
-        let qw = qv.extract(wi);
+        let qw0 = qv0.extract(wi);
         dot_lo = dp4a(
-            i32::reinterpret(qw & 0x0F0F_0F0Fu32),
-            i32::reinterpret(xq_lo.extract(wi)),
+            i32::reinterpret(qw0 & 0x0F0F_0F0Fu32),
+            i32::reinterpret(xq_lo0.extract(wi)),
             dot_lo,
         );
         dot_hi = dp4a(
-            i32::reinterpret((qw >> 4u32) & 0x0F0F_0F0Fu32),
-            i32::reinterpret(xq_hi.extract(wi)),
+            i32::reinterpret((qw0 >> 4u32) & 0x0F0F_0F0Fu32),
+            i32::reinterpret(xq_hi0.extract(wi)),
             dot_hi,
         );
     }
-    x_s_lo * (d1 * f32::cast_from(dot_lo) - m1 * x_sum_lo)
-        + x_s_hi * (d2 * f32::cast_from(dot_hi) - m2 * x_sum_hi)
+    #[unroll]
+    for wi in 0..4usize {
+        let qw1 = qv1.extract(wi);
+        dot_lo = dp4a(
+            i32::reinterpret(qw1 & 0x0F0F_0F0Fu32),
+            i32::reinterpret(xq_lo1.extract(wi)),
+            dot_lo,
+        );
+        dot_hi = dp4a(
+            i32::reinterpret((qw1 >> 4u32) & 0x0F0F_0F0Fu32),
+            i32::reinterpret(xq_hi1.extract(wi)),
+            dot_hi,
+        );
+    }
+    let t_lo = fma(d1, f32::cast_from(dot_lo), -(m1 * x_sum_lo));
+    let t_hi = fma(d2, f32::cast_from(dot_hi), -(m2 * x_sum_hi));
+    fma(x_s_lo, t_lo, x_s_hi * t_hi)
 }
 
 /// High-occupancy Warp32 DP4A `Q4_K SoA` `gate_up_act` (`SwiGLU` / `GeGLU`, `B=1`, `rpp=1, wpg=4`).
-/// Halves register footprint vs 2-row-per-plane fused SoA while sharing `x_qs`/`x_scales`/`x_sum`
-/// across Gate and Up projections.
+/// Processes one full 64-weight chunk (`qv0`, `qv1`) per lane to halve scale loads/unpacks,
+/// `x_scales` loads, loop iterations, and `m * x_sum` FMAs while sharing `x_qs`/`x_scales`/
+/// `x_sum` across Gate and Up projections.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_q4k_soa_q8_1_gate_up_act_b1_cuda_kernel(
@@ -366,31 +359,30 @@ pub(crate) fn gemv_q4k_soa_q8_1_gate_up_act_b1_cuda_kernel(
     let cols_u = cols as usize;
     let rows_u = rows as usize;
     let blocks_per_row = cols_u / 256usize;
-    let v_end = blocks_per_row * 8usize;
+    let c_end = blocks_per_row * 4usize;
     let sm_stride = if compact { 5usize } else { 8usize };
     let sm_row = blocks_per_row * sm_stride;
 
     let mut acc_g = 0.0f32;
     let mut acc_u = 0.0f32;
     if row < rows_u {
-        let rq = row * v_end;
+        let rq = row * (blocks_per_row * 8usize);
         let rsm = row * sm_row;
-        let ones = Vector::<u32, Const<4>>::new(0x0101_0101u32);
 
-        let mut v_idx = lane;
-        while v_idx < v_end {
-            let b_idx = v_idx >> 3usize;
-            let local_v = v_idx & 7usize;
-            let chunk = local_v >> 1usize;
-            let half = local_v & 1usize;
+        let mut c_idx = lane;
+        while c_idx < c_end {
+            let b_idx = c_idx / 4usize;
+            let chunk = c_idx % 4usize;
             let q8_blk_lo = b_idx * 8usize + chunk * 2usize;
             let q8_blk_hi = q8_blk_lo + 1usize;
-            let xq_lo = x_qs[q8_blk_lo * 2usize + half];
-            let xq_hi = x_qs[q8_blk_hi * 2usize + half];
+            let xq_lo0 = x_qs[q8_blk_lo * 2usize];
+            let xq_lo1 = x_qs[q8_blk_lo * 2usize + 1usize];
+            let xq_hi0 = x_qs[q8_blk_hi * 2usize];
+            let xq_hi1 = x_qs[q8_blk_hi * 2usize + 1usize];
             let x_s_lo = x_scales[q8_blk_lo];
             let x_s_hi = x_scales[q8_blk_hi];
-            let x_sum_lo = f32::cast_from(q8_0_q8_1_vec4_dot_acc(ones, xq_lo, 0i32));
-            let x_sum_hi = f32::cast_from(q8_0_q8_1_vec4_dot_acc(ones, xq_hi, 0i32));
+            let x_sum_lo = f32::cast_from(q8_1_vec4_sum_cuda(xq_lo0) + q8_1_vec4_sum_cuda(xq_lo1));
+            let x_sum_hi = f32::cast_from(q8_1_vec4_sum_cuda(xq_hi0) + q8_1_vec4_sum_cuda(xq_hi1));
 
             let (d1_g, m1_g, d2_g, m2_g) = if compact {
                 unpack_q4k_compact_chunk(g_scales_mins, rsm + b_idx * 5usize, chunk)
@@ -416,33 +408,41 @@ pub(crate) fn gemv_q4k_soa_q8_1_gate_up_act_b1_cuda_kernel(
                     unpack_f16_hi(sm1),
                 )
             };
-            acc_g += q4k_soa_dp4a_step(
-                g_qs[rq + v_idx],
+            let q_off0 = rq + c_idx * 2usize;
+            let q_off1 = q_off0 + 1usize;
+            acc_g += q4k_soa_chunk_dp4a_step(
+                g_qs[q_off0],
+                g_qs[q_off1],
                 d1_g,
                 m1_g,
                 d2_g,
                 m2_g,
-                xq_lo,
-                xq_hi,
+                xq_lo0,
+                xq_lo1,
+                xq_hi0,
+                xq_hi1,
                 x_s_lo,
                 x_s_hi,
                 x_sum_lo,
                 x_sum_hi,
             );
-            acc_u += q4k_soa_dp4a_step(
-                u_qs[rq + v_idx],
+            acc_u += q4k_soa_chunk_dp4a_step(
+                u_qs[q_off0],
+                u_qs[q_off1],
                 d1_u,
                 m1_u,
                 d2_u,
                 m2_u,
-                xq_lo,
-                xq_hi,
+                xq_lo0,
+                xq_lo1,
+                xq_hi0,
+                xq_hi1,
                 x_s_lo,
                 x_s_hi,
                 x_sum_lo,
                 x_sum_hi,
             );
-            v_idx += stride;
+            c_idx += stride;
         }
     }
     let g = plane_sum(acc_g);
@@ -592,17 +592,6 @@ fn q6k_blk32_dp4a_cuda(
         }
     }
     (isum0, isum1)
-}
-
-#[cube]
-fn q8_1_vec4_sum_cuda(xq: Vector<u32, Const<4>>) -> i32 {
-    let ones = 0x0101_0101i32;
-    let mut s = 0i32;
-    #[unroll]
-    for i in 0..4usize {
-        s = dp4a(ones, i32::reinterpret(xq.extract(i)), s);
-    }
-    s
 }
 
 /// Fused Warp32 DP4A `Q6_K SoA` `gate_up_act` (`SwiGLU` / `GeGLU`, `B=1`, `rpp=1, wpg=4`).

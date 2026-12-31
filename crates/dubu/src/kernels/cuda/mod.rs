@@ -6,6 +6,7 @@
 //! interop hazards, and scale analytically across Ampere (`sm_80`), Ada (`sm_89`), Hopper
 //! (`sm_90`), Blackwell (`sm_100`/`sm_103`/`sm_120`/`sm_121`), and future `sm_130+` silicon.
 
+mod common;
 pub mod dp4a_batch;
 pub mod dp4a_fused;
 pub mod graph;

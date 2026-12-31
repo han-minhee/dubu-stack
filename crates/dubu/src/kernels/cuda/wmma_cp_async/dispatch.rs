@@ -1,0 +1,524 @@
+//! Capability-gated launch helpers for CUDA `cp.async` and `BK=64` WMMA prefill kernels.
+
+use super::bk64::{
+    gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel, gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel,
+    gemm_half_bk64_wmma_64x64_cuda_kernel, gemm_half_bk64_wmma_128x128_cuda_kernel,
+    gemm_q4k_direct_wmma_64x64_bk64_cuda_kernel,
+};
+use super::half_cp_async::{
+    gemm_half_cp_async_wmma_64x64_cuda_kernel, gemm_half_cp_async_wmma_64x128_cuda_kernel,
+    gemm_half_cp_async_wmma_128x128_cuda_kernel,
+};
+use super::quant_cp_async::{
+    gemm_f8_e4m3_cp_async_wmma_64x64_f16_cuda_kernel,
+    gemm_f8_e4m3_cp_async_wmma_128x128_cuda_kernel, gemm_q8_0_cp_async_wmma_128x128_cuda_kernel,
+};
+use crate::kernels::backend::{Device, GpuBuffer};
+use crate::kernels::cuda::{CudaCapabilities, cuda_cp_async_enabled};
+use cubecl::prelude::*;
+use half::{bf16, f16};
+
+#[allow(clippy::too_many_arguments)]
+fn launch_half_cp_async<F: Float + CubeElement>(
+    dev: &Device,
+    w_arg: BufferArg,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    tile_m: usize,
+    tile_n: usize,
+    tile_k: usize,
+    stride: usize,
+    x_scale: f32,
+    inv_x_scale: f32,
+) {
+    let count = CubeCount::Static(
+        rows.div_ceil(tile_n) as u32,
+        batch.div_ceil(tile_m) as u32,
+        1,
+    );
+    unsafe {
+        if tile_m == 64 && tile_n == 64 {
+            gemm_half_cp_async_wmma_64x64_cuda_kernel::launch_unchecked::<F>(
+                &dev.client,
+                count,
+                CubeDim::new_1d(128),
+                w_arg,
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                x_scale,
+                inv_x_scale,
+                tile_k,
+                stride,
+            );
+        } else if tile_m == 128 {
+            gemm_half_cp_async_wmma_128x128_cuda_kernel::launch_unchecked::<F>(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_arg,
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                x_scale,
+                inv_x_scale,
+                tile_k,
+                stride,
+            );
+        } else {
+            gemm_half_cp_async_wmma_64x128_cuda_kernel::launch_unchecked::<F>(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                w_arg,
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                x_scale,
+                inv_x_scale,
+                tile_k,
+                stride,
+            );
+        }
+    }
+    dev.record_launch();
+}
+
+/// Capability-gated CUDA high-occupancy `64x64x64` (`4` warps, 8-wide L2 swizzle) raw GGML
+/// `Q4_K Direct` FP16 WMMA kernel for medium-batch (`B = 9..=48`) decode & prefill where
+/// `64x128` under-populates high-SM GPUs.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q4k_direct_wmma_64x64_cuda(
+    dev: &Device,
+    raw_u32: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    let Some(caps) = CudaCapabilities::from_device(dev) else {
+        return false;
+    };
+    if !cuda_cp_async_enabled()
+        || caps.sm_version < 80
+        || !dev.has_fixed_plane_dim(32)
+        || !dev.supports_cmma_f16_f32
+        || !(9..=48).contains(&batch)
+        || rows == 0
+        || !cols.is_multiple_of(256)
+        || !raw_u32.len.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+    unsafe {
+        gemm_q4k_direct_wmma_64x64_bk64_cuda_kernel::launch_unchecked(
+            &dev.client,
+            count,
+            CubeDim::new_1d(128),
+            raw_u32.as_vec4_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+/// Capability-gated CUDA BF16 WMMA prefill GEMM (`sm_80+`): uses double-buffered `cp.async`
+/// when hardware `mbarrier` is available (`sm_90+`), and vectorized `BK=64` 128-bit L2-swizzled
+/// `64x64` / `128x128` Tensor Core staging on Ampere/Ada (`sm_80`/`sm_89`).
+pub fn try_gemm_bf16_cp_async_wmma_cuda(
+    dev: &Device,
+    w_packed: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    let Some(caps) = CudaCapabilities::from_device(dev) else {
+        return false;
+    };
+    if !cuda_cp_async_enabled()
+        || !dev.has_fixed_plane_dim(32)
+        || !dev.supports_cmma_bf16_f32
+        || batch < 16
+        || cols < 32
+        || !cols.is_multiple_of(32)
+        || !x.len.is_multiple_of(4)
+        || !w_packed.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let cfg = caps.select_wmma_tile(batch, rows, cols, false);
+    if !cfg.use_bf16 {
+        return false;
+    }
+    if cfg.use_cp_async {
+        launch_half_cp_async::<bf16>(
+            dev,
+            w_packed.as_bf16_arg(),
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            cfg.tile_m,
+            cfg.tile_n,
+            cfg.tile_k,
+            cfg.smem_stride_elems,
+            1.0,
+            1.0,
+        );
+        return true;
+    }
+    if caps.sm_version >= 80 && cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
+        unsafe {
+            if cfg.tile_m == 64 && cfg.tile_n == 64 {
+                let count =
+                    CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+                gemm_half_bk64_wmma_64x64_cuda_kernel::launch_unchecked::<bf16>(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    w_packed.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    1.0,
+                    1.0,
+                    72,
+                );
+            } else {
+                let count =
+                    CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
+                gemm_half_bk64_wmma_128x128_cuda_kernel::launch_unchecked::<bf16>(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    w_packed.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    1.0,
+                    1.0,
+                    72,
+                );
+            }
+        }
+        dev.record_launch();
+        return true;
+    }
+    false
+}
+
+/// Capability-gated CUDA FP16 WMMA prefill GEMM (`sm_80+`): uses double-buffered `cp.async`
+/// when hardware `mbarrier` is available (`sm_90+`), and vectorized `BK=64` 128-bit L2-swizzled
+/// `64x64` / `128x128` Tensor Core staging on Ampere/Ada (`sm_80`/`sm_89`).
+pub fn try_gemm_f16_cp_async_wmma_cuda(
+    dev: &Device,
+    w_packed: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    let Some(caps) = CudaCapabilities::from_device(dev) else {
+        return false;
+    };
+    if !cuda_cp_async_enabled()
+        || !dev.has_fixed_plane_dim(32)
+        || !dev.supports_cmma_f16_f32
+        || batch < 16
+        || cols < 32
+        || !cols.is_multiple_of(32)
+        || !x.len.is_multiple_of(4)
+        || !w_packed.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let cfg = caps.select_wmma_tile(batch, rows, cols, false);
+    if cfg.use_cp_async {
+        // F16 WMMA down-scales activations by 1/16 to prevent intermediate FP16 overflow.
+        launch_half_cp_async::<f16>(
+            dev,
+            w_packed.as_f16_arg(),
+            x,
+            out,
+            batch,
+            rows,
+            cols,
+            cfg.tile_m,
+            cfg.tile_n,
+            cfg.tile_k,
+            cfg.smem_stride_elems,
+            1.0 / 16.0,
+            16.0,
+        );
+        return true;
+    }
+    if caps.sm_version >= 80 && cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
+        unsafe {
+            if cfg.tile_m == 64 && cfg.tile_n == 64 {
+                let count =
+                    CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+                gemm_half_bk64_wmma_64x64_cuda_kernel::launch_unchecked::<f16>(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(128),
+                    w_packed.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    1.0 / 16.0,
+                    16.0,
+                    72,
+                );
+            } else {
+                let count =
+                    CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
+                gemm_half_bk64_wmma_128x128_cuda_kernel::launch_unchecked::<f16>(
+                    &dev.client,
+                    count,
+                    CubeDim::new_1d(256),
+                    w_packed.as_vec4_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    1.0 / 16.0,
+                    16.0,
+                    72,
+                );
+            }
+        }
+        dev.record_launch();
+        return true;
+    }
+    false
+}
+
+/// Capability-gated CUDA `cp.async` double-buffered FP8 (`F8_E4M3`) WMMA prefill GEMM (`sm_80+`,
+/// native FP8 tensor-core tier on `sm_89+`).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
+    dev: &Device,
+    w_fp8_u32: &GpuBuffer,
+    w_scales: Option<&GpuBuffer>,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    let Some(caps) = CudaCapabilities::from_device(dev) else {
+        return false;
+    };
+    if !cuda_cp_async_enabled()
+        || !dev.has_fixed_plane_dim(32)
+        || !dev.supports_cmma_f16_f32
+        || batch < 16
+        || cols < 32
+        || !cols.is_multiple_of(32)
+        || !x.len.is_multiple_of(4)
+        || !w_fp8_u32.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let cfg = caps.select_wmma_tile(batch, rows, cols, true);
+    let (has_row_scale, scales_buf) = match w_scales {
+        Some(s) => (true, s),
+        None => (false, x),
+    };
+    if cfg.use_cp_async && cfg.tile_m == 64 && matches!(cfg.tile_n, 64 | 128) {
+        let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+        unsafe {
+            gemm_f8_e4m3_cp_async_wmma_64x64_f16_cuda_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(128),
+                w_fp8_u32.as_arg(),
+                scales_buf.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                cfg.tile_k,
+                cfg.smem_stride_elems,
+                has_row_scale,
+            );
+        }
+        dev.record_launch();
+        return true;
+    }
+    let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
+    let dim = CubeDim::new_1d(256);
+    if cfg.use_cp_async && cfg.tile_m == 128 {
+        unsafe {
+            if cfg.use_bf16 {
+                gemm_f8_e4m3_cp_async_wmma_128x128_cuda_kernel::launch_unchecked::<bf16>(
+                    &dev.client,
+                    count,
+                    dim,
+                    w_fp8_u32.as_arg(),
+                    scales_buf.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    cfg.tile_k,
+                    cfg.smem_stride_elems,
+                    has_row_scale,
+                );
+            } else {
+                gemm_f8_e4m3_cp_async_wmma_128x128_cuda_kernel::launch_unchecked::<f16>(
+                    &dev.client,
+                    count,
+                    dim,
+                    w_fp8_u32.as_arg(),
+                    scales_buf.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    cfg.tile_k,
+                    cfg.smem_stride_elems,
+                    has_row_scale,
+                );
+            }
+        }
+        dev.record_launch();
+        return true;
+    }
+    if cols.is_multiple_of(64) && cfg.smem_stride_elems == 72 {
+        unsafe {
+            if cfg.tile_m == 64 && cfg.tile_n == 64 {
+                let count64 =
+                    CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+                gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel::launch_unchecked(
+                    &dev.client,
+                    count64,
+                    CubeDim::new_1d(128),
+                    w_fp8_u32.as_vec4_arg(),
+                    scales_buf.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    72,
+                    has_row_scale,
+                );
+            } else {
+                gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel::launch_unchecked(
+                    &dev.client,
+                    count,
+                    dim,
+                    w_fp8_u32.as_vec4_arg(),
+                    scales_buf.as_arg(),
+                    x.as_vec4_arg(),
+                    out.as_arg(),
+                    batch as u32,
+                    rows as u32,
+                    cols as u32,
+                    72,
+                    has_row_scale,
+                );
+            }
+        }
+        dev.record_launch();
+        return true;
+    }
+    false
+}
+
+/// Capability-gated CUDA `cp.async` double-buffered `Q8_0 SoA` BF16 WMMA prefill GEMM (`sm_80+`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_q8_0_cp_async_wmma_cuda(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    qs_row_stride_u32: usize,
+    scales_per_row_u32: usize,
+    x_scale: f32,
+    inv_x_scale: f32,
+) -> bool {
+    let Some(caps) = CudaCapabilities::from_device(dev) else {
+        return false;
+    };
+    if !cuda_cp_async_enabled()
+        || !dev.has_fixed_plane_dim(32)
+        || !dev.supports_cmma_bf16_f32
+        || batch < 128
+        || cols < 32
+        || !cols.is_multiple_of(32)
+        || !qs_row_stride_u32.is_multiple_of(4)
+        || !qs.len.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let cfg = caps.select_wmma_tile(batch, rows, cols, true);
+    let smem_128 = 2 * (128 + 128) * (cfg.tile_k as usize) * 2;
+    if !cfg.use_cp_async
+        || !cfg.use_bf16
+        || (cfg.tile_m != 128 && smem_128 > caps.max_shared_mem_bytes)
+    {
+        return false;
+    }
+    let count = CubeCount::Static(rows.div_ceil(128) as u32, batch.div_ceil(128) as u32, 1);
+    let dim = CubeDim::new_1d(256);
+    unsafe {
+        gemm_q8_0_cp_async_wmma_128x128_cuda_kernel::launch_unchecked::<bf16>(
+            &dev.client,
+            count,
+            dim,
+            qs.as_arg(),
+            scales.as_f16_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+            qs_row_stride_u32 as u32,
+            (scales_per_row_u32 * 2) as u32,
+            x_scale,
+            inv_x_scale,
+            cfg.tile_k,
+            cfg.smem_stride_elems,
+        );
+    }
+    dev.record_launch();
+    true
+}

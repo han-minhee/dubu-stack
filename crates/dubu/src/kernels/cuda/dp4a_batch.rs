@@ -6,6 +6,7 @@
 //! zero-allocation steady-state thread-local scratch pool (CUDA Graph capture safe) and reading
 //! each quantized weight matrix once while computing integer `dp4a` dots across all `B` tokens.
 
+use super::common::{decode_q4k_direct_scales_cuda, q8_1_vec4_sum_cuda};
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use crate::kernels::q4k_scales::{
@@ -123,106 +124,6 @@ where
     });
 }
 
-#[cube]
-fn decode_q4k_direct_scales_batch(
-    sw0: u32,
-    sw1: u32,
-    sw2: u32,
-    chunk: usize,
-) -> (u32, u32, u32, u32) {
-    let is_hi = chunk >= 2usize;
-    let sh = ((chunk & 1usize) * 16usize) as u32;
-    let s0_lo = (sw0 >> sh) & 63u32;
-    let m0_lo = (sw1 >> sh) & 63u32;
-    let s1_lo = (sw0 >> (sh + 8u32)) & 63u32;
-    let m1_lo = (sw1 >> (sh + 8u32)) & 63u32;
-    let sw2_h = sw2 >> sh;
-    let s0_hi = (sw2_h & 0x0Fu32) | (((sw0 >> (sh + 6u32)) & 3u32) << 4u32);
-    let m0_hi = ((sw2_h >> 4u32) & 0x0Fu32) | (((sw1 >> (sh + 6u32)) & 3u32) << 4u32);
-    let s1_hi = ((sw2_h >> 8u32) & 0x0Fu32) | (((sw0 >> (sh + 14u32)) & 3u32) << 4u32);
-    let m1_hi = ((sw2_h >> 12u32) & 0x0Fu32) | (((sw1 >> (sh + 14u32)) & 3u32) << 4u32);
-    (
-        select(is_hi, s0_hi, s0_lo),
-        select(is_hi, m0_hi, m0_lo),
-        select(is_hi, s1_hi, s1_lo),
-        select(is_hi, m1_hi, m1_lo),
-    )
-}
-
-#[cube]
-fn q8_1_vec4_sum_batch(xq: Vector<u32, Const<4>>) -> i32 {
-    let ones = 0x0101_0101i32;
-    let mut s = 0i32;
-    #[unroll]
-    for i in 0..4usize {
-        s = dp4a(ones, i32::reinterpret(xq.extract(i)), s);
-    }
-    s
-}
-
-#[cube]
-fn q6k_sub16_dp4a_batch(ql0: u32, ql1: u32, qh_w: u32, xq: Vector<u32, Const<4>>) -> i32 {
-    let m_lo = 0x0F0F_0F0Fu32;
-    let m_hi = 0x3030_3030u32;
-    let q0 = ((ql0 & 0x0Fu32)
-        | ((ql0 & 0xF0u32) << 4u32)
-        | ((ql0 & 0x0F00u32) << 8u32)
-        | ((ql0 & 0xF000u32) << 12u32))
-        & m_lo;
-    let h0 = (((qh_w & 0x03u32) << 4u32)
-        | ((qh_w & 0x0Cu32) << 10u32)
-        | ((qh_w & 0x30u32) << 16u32)
-        | ((qh_w & 0xC0u32) << 22u32))
-        & m_hi;
-    let w0 = i32::reinterpret(q0 | h0);
-
-    let ql0_hi = ql0 >> 16u32;
-    let qh_1 = qh_w >> 8u32;
-    let q1 = ((ql0_hi & 0x0Fu32)
-        | ((ql0_hi & 0xF0u32) << 4u32)
-        | ((ql0_hi & 0x0F00u32) << 8u32)
-        | ((ql0_hi & 0xF000u32) << 12u32))
-        & m_lo;
-    let h1 = (((qh_1 & 0x03u32) << 4u32)
-        | ((qh_1 & 0x0Cu32) << 10u32)
-        | ((qh_1 & 0x30u32) << 16u32)
-        | ((qh_1 & 0xC0u32) << 22u32))
-        & m_hi;
-    let w1 = i32::reinterpret(q1 | h1);
-
-    let qh_2 = qh_w >> 16u32;
-    let q2 = ((ql1 & 0x0Fu32)
-        | ((ql1 & 0xF0u32) << 4u32)
-        | ((ql1 & 0x0F00u32) << 8u32)
-        | ((ql1 & 0xF000u32) << 12u32))
-        & m_lo;
-    let h2 = (((qh_2 & 0x03u32) << 4u32)
-        | ((qh_2 & 0x0Cu32) << 10u32)
-        | ((qh_2 & 0x30u32) << 16u32)
-        | ((qh_2 & 0xC0u32) << 22u32))
-        & m_hi;
-    let w2 = i32::reinterpret(q2 | h2);
-
-    let ql1_hi = ql1 >> 16u32;
-    let qh_3 = qh_w >> 24u32;
-    let q3 = ((ql1_hi & 0x0Fu32)
-        | ((ql1_hi & 0xF0u32) << 4u32)
-        | ((ql1_hi & 0x0F00u32) << 8u32)
-        | ((ql1_hi & 0xF000u32) << 12u32))
-        & m_lo;
-    let h3 = (((qh_3 & 0x03u32) << 4u32)
-        | ((qh_3 & 0x0Cu32) << 10u32)
-        | ((qh_3 & 0x30u32) << 16u32)
-        | ((qh_3 & 0xC0u32) << 22u32))
-        & m_hi;
-    let w3 = i32::reinterpret(q3 | h3);
-
-    let d0 = dp4a(w0, i32::reinterpret(xq.extract(0usize)), 0i32);
-    let d1 = dp4a(w1, i32::reinterpret(xq.extract(1usize)), d0);
-    let d2 = dp4a(w2, i32::reinterpret(xq.extract(2usize)), d1);
-    dp4a(w3, i32::reinterpret(xq.extract(3usize)), d2)
-}
-
 /// Warp32 DP4A batched decode kernel for raw GGML `Q4_K` (`144 B = 9 x vec4<u32>` per 256-weight
 /// super-block). Loads each weight chunk once and computes `dp4a` across `tile_b` (`4`, `8`, `16`)
 /// tokens in registers.
@@ -272,7 +173,7 @@ pub(crate) fn gemv_q4k_direct_q8_1_batch_cuda_kernel(
 
             let d = unpack_f16_lo(hdr.extract(0usize));
             let dmin = unpack_f16_hi(hdr.extract(0usize));
-            let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_batch(
+            let (sc0, m0, sc1, m1) = decode_q4k_direct_scales_cuda(
                 hdr.extract(1usize),
                 hdr.extract(2usize),
                 hdr.extract(3usize),
@@ -348,6 +249,9 @@ pub(crate) fn gemv_q4k_direct_q8_1_batch_cuda_kernel(
 }
 
 /// Warp32 DP4A batched decode kernel for `Q4_K SoA` (`B = 2..=16`, standard & compact layouts).
+/// Processes one full 64-weight chunk (`qv0`, `qv1`) per lane so scale unpacks, loop iterations,
+/// and `x_scales` loads are halved and precomputed 32-element `x_sums` are reused directly
+/// (eliminating `8 * tile_b` redundant `dp4a` sum ops per lane).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_q4k_soa_q8_1_batch_cuda_kernel(
@@ -355,6 +259,7 @@ pub(crate) fn gemv_q4k_soa_q8_1_batch_cuda_kernel(
     scales_mins: &[u32],
     x_qs: &[Vector<u32, Const<4>>],
     x_scales: &[f32],
+    x_sums: &[i32],
     out: &mut [f32],
     rows: u32,
     cols: u32,
@@ -371,7 +276,7 @@ pub(crate) fn gemv_q4k_soa_q8_1_batch_cuda_kernel(
     let rows_u = rows as usize;
     let batch_u = batch as usize;
     let blocks_per_row = cols_u / 256usize;
-    let v_end = blocks_per_row * 8usize;
+    let c_end = blocks_per_row * 4usize;
     let sm_stride = if compact { 5usize } else { 8usize };
     let sm_row = blocks_per_row * sm_stride;
     let q8_blocks_per_row = cols_u / 32usize;
@@ -384,18 +289,18 @@ pub(crate) fn gemv_q4k_soa_q8_1_batch_cuda_kernel(
     }
 
     if row < rows_u {
-        let rq = row * v_end;
+        let rq = row * (blocks_per_row * 8usize);
         let rsm = row * sm_row;
-        let mut v_idx = lane;
-        while v_idx < v_end {
-            let b_idx = v_idx >> 3usize;
-            let local_v = v_idx & 7usize;
-            let chunk = local_v >> 1usize;
-            let half = local_v & 1usize;
+        let mut c_idx = lane;
+        while c_idx < c_end {
+            let b_idx = c_idx / 4usize;
+            let chunk = c_idx % 4usize;
             let q8_blk_lo = b_idx * 8usize + chunk * 2usize;
             let q8_blk_hi = q8_blk_lo + 1usize;
 
-            let qv = qs[rq + v_idx];
+            let q_off0 = rq + c_idx * 2usize;
+            let qv0 = qs[q_off0];
+            let qv1 = qs[q_off0 + 1usize];
             let (d1, m1, d2, m2) = if compact {
                 unpack_q4k_compact_chunk(scales_mins, rsm + b_idx * 5usize, chunk)
             } else {
@@ -414,34 +319,50 @@ pub(crate) fn gemv_q4k_soa_q8_1_batch_cuda_kernel(
                 let b_safe = select(b < batch_u, b, 0usize);
                 let blk_off = b_safe * q8_blocks_per_row;
                 let v4_off = b_safe * q8_v4_per_row;
-                let xq_lo = x_qs[v4_off + q8_blk_lo * 2usize + half];
-                let xq_hi = x_qs[v4_off + q8_blk_hi * 2usize + half];
+                let xq_lo0 = x_qs[v4_off + q8_blk_lo * 2usize];
+                let xq_lo1 = x_qs[v4_off + q8_blk_lo * 2usize + 1usize];
+                let xq_hi0 = x_qs[v4_off + q8_blk_hi * 2usize];
+                let xq_hi1 = x_qs[v4_off + q8_blk_hi * 2usize + 1usize];
                 let x_s_lo = x_scales[blk_off + q8_blk_lo];
                 let x_s_hi = x_scales[blk_off + q8_blk_hi];
-                let x_sum_lo = f32::cast_from(q8_1_vec4_sum_batch(xq_lo));
-                let x_sum_hi = f32::cast_from(q8_1_vec4_sum_batch(xq_hi));
+                let sum_lo = f32::cast_from(x_sums[blk_off + q8_blk_lo]);
+                let sum_hi = f32::cast_from(x_sums[blk_off + q8_blk_hi]);
 
                 let mut dot_lo = 0i32;
                 let mut dot_hi = 0i32;
                 #[unroll]
                 for wi in 0..4usize {
-                    let qw = qv.extract(wi);
+                    let qw0 = qv0.extract(wi);
                     dot_lo = dp4a(
-                        i32::reinterpret(qw & 0x0F0F_0F0Fu32),
-                        i32::reinterpret(xq_lo.extract(wi)),
+                        i32::reinterpret(qw0 & 0x0F0F_0F0Fu32),
+                        i32::reinterpret(xq_lo0.extract(wi)),
                         dot_lo,
                     );
                     dot_hi = dp4a(
-                        i32::reinterpret((qw >> 4u32) & 0x0F0F_0F0Fu32),
-                        i32::reinterpret(xq_hi.extract(wi)),
+                        i32::reinterpret((qw0 >> 4u32) & 0x0F0F_0F0Fu32),
+                        i32::reinterpret(xq_hi0.extract(wi)),
                         dot_hi,
                     );
                 }
-                let t_lo = fma(d1, f32::cast_from(dot_lo), -(m1 * x_sum_lo));
-                let t_hi = fma(d2, f32::cast_from(dot_hi), -(m2 * x_sum_hi));
+                #[unroll]
+                for wi in 0..4usize {
+                    let qw1 = qv1.extract(wi);
+                    dot_lo = dp4a(
+                        i32::reinterpret(qw1 & 0x0F0F_0F0Fu32),
+                        i32::reinterpret(xq_lo1.extract(wi)),
+                        dot_lo,
+                    );
+                    dot_hi = dp4a(
+                        i32::reinterpret((qw1 >> 4u32) & 0x0F0F_0F0Fu32),
+                        i32::reinterpret(xq_hi1.extract(wi)),
+                        dot_hi,
+                    );
+                }
+                let t_lo = fma(d1, f32::cast_from(dot_lo), -(m1 * sum_lo));
+                let t_hi = fma(d2, f32::cast_from(dot_hi), -(m2 * sum_hi));
                 acc[b] = fma(x_s_lo, t_lo, fma(x_s_hi, t_hi, acc[b]));
             }
-            v_idx += stride;
+            c_idx += stride;
         }
     }
 
@@ -452,6 +373,69 @@ pub(crate) fn gemv_q4k_soa_q8_1_batch_cuda_kernel(
             out[b * rows_u + row] = sum;
         }
     }
+}
+
+#[cube]
+fn q6k_sub16_dp4a_batch(ql0: u32, ql1: u32, qh_w: u32, xq: Vector<u32, Const<4>>) -> i32 {
+    let m_lo = 0x0F0F_0F0Fu32;
+    let m_hi = 0x3030_3030u32;
+    let q0 = ((ql0 & 0x0Fu32)
+        | ((ql0 & 0xF0u32) << 4u32)
+        | ((ql0 & 0x0F00u32) << 8u32)
+        | ((ql0 & 0xF000u32) << 12u32))
+        & m_lo;
+    let h0 = (((qh_w & 0x03u32) << 4u32)
+        | ((qh_w & 0x0Cu32) << 10u32)
+        | ((qh_w & 0x30u32) << 16u32)
+        | ((qh_w & 0xC0u32) << 22u32))
+        & m_hi;
+    let w0 = i32::reinterpret(q0 | h0);
+
+    let ql0_hi = ql0 >> 16u32;
+    let qh_1 = qh_w >> 8u32;
+    let q1 = ((ql0_hi & 0x0Fu32)
+        | ((ql0_hi & 0xF0u32) << 4u32)
+        | ((ql0_hi & 0x0F00u32) << 8u32)
+        | ((ql0_hi & 0xF000u32) << 12u32))
+        & m_lo;
+    let h1 = (((qh_1 & 0x03u32) << 4u32)
+        | ((qh_1 & 0x0Cu32) << 10u32)
+        | ((qh_1 & 0x30u32) << 16u32)
+        | ((qh_1 & 0xC0u32) << 22u32))
+        & m_hi;
+    let w1 = i32::reinterpret(q1 | h1);
+
+    let qh_2 = qh_w >> 16u32;
+    let q2 = ((ql1 & 0x0Fu32)
+        | ((ql1 & 0xF0u32) << 4u32)
+        | ((ql1 & 0x0F00u32) << 8u32)
+        | ((ql1 & 0xF000u32) << 12u32))
+        & m_lo;
+    let h2 = (((qh_2 & 0x03u32) << 4u32)
+        | ((qh_2 & 0x0Cu32) << 10u32)
+        | ((qh_2 & 0x30u32) << 16u32)
+        | ((qh_2 & 0xC0u32) << 22u32))
+        & m_hi;
+    let w2 = i32::reinterpret(q2 | h2);
+
+    let ql1_hi = ql1 >> 16u32;
+    let qh_3 = qh_w >> 24u32;
+    let q3 = ((ql1_hi & 0x0Fu32)
+        | ((ql1_hi & 0xF0u32) << 4u32)
+        | ((ql1_hi & 0x0F00u32) << 8u32)
+        | ((ql1_hi & 0xF000u32) << 12u32))
+        & m_lo;
+    let h3 = (((qh_3 & 0x03u32) << 4u32)
+        | ((qh_3 & 0x0Cu32) << 10u32)
+        | ((qh_3 & 0x30u32) << 16u32)
+        | ((qh_3 & 0xC0u32) << 22u32))
+        & m_hi;
+    let w3 = i32::reinterpret(q3 | h3);
+
+    let d0 = dp4a(w0, i32::reinterpret(xq.extract(0usize)), 0i32);
+    let d1 = dp4a(w1, i32::reinterpret(xq.extract(1usize)), d0);
+    let d2 = dp4a(w2, i32::reinterpret(xq.extract(2usize)), d1);
+    dp4a(w3, i32::reinterpret(xq.extract(3usize)), d2)
 }
 
 /// Warp32 DP4A batched decode kernel for `Q6_K SoA` (`B = 2..=16`, coalesced `vec4` `ql` + `vec2`
@@ -520,8 +504,8 @@ pub(crate) fn gemv_q6k_soa_q8_1_batch_cuda_kernel(
                 let xd = x_scales[blk_off + blk];
                 let xq0 = x_qs[v4_off + blk * 2usize];
                 let xq1 = x_qs[v4_off + blk * 2usize + 1usize];
-                let xsum0_32 = 32i32 * q8_1_vec4_sum_batch(xq0);
-                let xsum1_32 = 32i32 * q8_1_vec4_sum_batch(xq1);
+                let xsum0_32 = 32i32 * q8_1_vec4_sum_cuda(xq0);
+                let xsum1_32 = 32i32 * q8_1_vec4_sum_cuda(xq1);
                 let isum0 = q6k_sub16_dp4a_batch(ql0, ql1, qh0, xq0);
                 let isum1 = q6k_sub16_dp4a_batch(ql2, ql3, qh1, xq1);
                 let v =
@@ -665,7 +649,9 @@ pub(crate) fn gemv_uprog24_q8_1_batch_cuda_kernel(
 
 #[inline]
 fn select_dp4a_tile_b(batch: usize) -> usize {
-    if batch <= 4 {
+    if batch <= 2 {
+        2
+    } else if batch <= 4 {
         4
     } else if batch <= 8 {
         8
@@ -745,7 +731,7 @@ pub fn try_gemv_q4k_soa_batch_dp4a_cuda(
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let tile_b = select_dp4a_tile_b(batch);
     let (cube_dim, cubes_x, cubes_y) = cuda_batch_dp4a_grid(dev, rows);
-    with_quantized_x_q8_1_sums(dev, x, batch * cols, |x_qs, x_scales, _x_sums| {
+    with_quantized_x_q8_1_sums(dev, x, batch * cols, |x_qs, x_scales, x_sums| {
         unsafe {
             gemv_q4k_soa_q8_1_batch_cuda_kernel::launch_unchecked(
                 &dev.client,
@@ -755,6 +741,7 @@ pub fn try_gemv_q4k_soa_batch_dp4a_cuda(
                 scales_mins.as_arg(),
                 x_qs.as_vec4_arg(),
                 x_scales.as_arg(),
+                x_sums.as_arg(),
                 out.as_arg(),
                 rows as u32,
                 cols as u32,
