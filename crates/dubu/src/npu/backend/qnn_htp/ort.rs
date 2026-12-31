@@ -15,6 +15,27 @@ pub(crate) struct QnnSessionKey {
     m: usize,
     k: usize,
     n: usize,
+    perf_profile: u8,
+}
+
+#[allow(dead_code)]
+fn current_qnn_power_profile_id() -> u8 {
+    match crate::npu::backend::active_npu_power_profile() {
+        crate::core::NpuPowerProfile::Eco => 0,
+        crate::core::NpuPowerProfile::MaxEfficiency => 1,
+        crate::core::NpuPowerProfile::Balanced => 2,
+        crate::core::NpuPowerProfile::MaxPerf => 3,
+    }
+}
+
+#[allow(dead_code)]
+fn qnn_power_profile_tag(id: u8) -> &'static str {
+    match id {
+        0 => "eco",
+        1 => "maxeff",
+        3 => "maxperf",
+        _ => "balanced",
+    }
 }
 
 #[allow(dead_code)]
@@ -687,8 +708,10 @@ pub mod windows_ort_qnn {
             if self.map.contains_key(&key) {
                 return;
             }
+            let max_bytes = crate::npu::backend::max_npu_ram_bytes_hint()
+                .min(SHARED_WEIGHT_CACHE_MAX_BYTES * 4);
             let entry_bytes = val.bytes;
-            while (self.total_bytes + entry_bytes > SHARED_WEIGHT_CACHE_MAX_BYTES
+            while (self.total_bytes + entry_bytes > max_bytes
                 || self.order.len() >= SHARED_WEIGHT_CACHE_MAX_ENTRIES)
                 && let Some(old_key) = self.order.pop_front()
             {
@@ -696,7 +719,7 @@ pub mod windows_ort_qnn {
                     self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
                 }
             }
-            if entry_bytes <= SHARED_WEIGHT_CACHE_MAX_BYTES {
+            if entry_bytes <= max_bytes {
                 self.total_bytes += entry_bytes;
                 self.order.push_back(key);
                 self.map.insert(key, val);
@@ -975,7 +998,7 @@ pub mod windows_ort_qnn {
         }
 
         fn context_cache_path(&self, key: SessionKey) -> PathBuf {
-            let ptag = crate::npu::backend::active_power_profile_tag();
+            let ptag = super::qnn_power_profile_tag(key.perf_profile);
             let name = match key.kind {
                 SessionKind::Single => {
                     format!("qnn_mm_{ptag}_m{}_k{}_n{}.onnx", key.m, key.k, key.n)
@@ -1537,6 +1560,7 @@ pub mod windows_ort_qnn {
                 m: bucket_m,
                 k,
                 n,
+                perf_profile: super::current_qnn_power_profile_id(),
             };
             let sess = self.get_or_compile_session(key)?;
             if let Some(pool) = self.ensure_shared_pool(&sess) {
@@ -1629,6 +1653,7 @@ pub mod windows_ort_qnn {
                 m: first_bucket,
                 k: tile_k,
                 n: tile_n,
+                perf_profile: super::current_qnn_power_profile_id(),
             };
             let anchor_sess = self.get_or_compile_session(anchor_key)?;
             let pool_opt = self.ensure_shared_pool(&anchor_sess);
@@ -1656,6 +1681,7 @@ pub mod windows_ort_qnn {
                             m: bucket_m,
                             k: tile_k,
                             n: tile_n,
+                            perf_profile: super::current_qnn_power_profile_id(),
                         };
                         Some((dk, self.get_or_compile_session(dk)?))
                     } else {
@@ -1667,6 +1693,7 @@ pub mod windows_ort_qnn {
                             m: bucket_m,
                             k: tile_k,
                             n: tile_n,
+                            perf_profile: super::current_qnn_power_profile_id(),
                         };
                         Some((sk, self.get_or_compile_session(sk)?))
                     } else {
@@ -1822,6 +1849,7 @@ pub mod windows_ort_qnn {
                     m: bucket_m,
                     k: tile_k,
                     n: tile_n,
+                    perf_profile: super::current_qnn_power_profile_id(),
                 };
                 let ssess = self.get_or_compile_session(sk)?;
                 for kb in 0..k_tiles {
@@ -1930,6 +1958,7 @@ pub mod windows_ort_qnn {
                         m: bucket_m,
                         k,
                         n,
+                        perf_profile: super::current_qnn_power_profile_id(),
                     };
                     let sess = self.get_or_compile_session(key)?;
                     if let Some(pool) = self.ensure_shared_pool(&sess) {
@@ -2006,6 +2035,7 @@ pub mod windows_ort_qnn {
                 m: first_bucket,
                 k: tile_k,
                 n: tile_n,
+                perf_profile: super::current_qnn_power_profile_id(),
             };
             let anchor_sess = self.get_or_compile_session(anchor_key)?;
             let Some(pool) = self.ensure_shared_pool(&anchor_sess) else {
@@ -2032,6 +2062,7 @@ pub mod windows_ort_qnn {
                     m: bucket_m,
                     k: tile_k,
                     n: tile_n,
+                    perf_profile: super::current_qnn_power_profile_id(),
                 };
                 let dsess = self.get_or_compile_session(dk)?;
                 let scratch_arc = self.get_or_alloc_io_scratch(&pool, dk)?;
@@ -2139,6 +2170,7 @@ pub mod windows_ort_qnn {
                     m: bucket_m,
                     k,
                     n,
+                    perf_profile: super::current_qnn_power_profile_id(),
                 };
                 let sess = self.get_or_compile_session(key)?;
 
@@ -2245,6 +2277,7 @@ pub mod windows_ort_qnn {
                     m: bucket_m,
                     k,
                     n,
+                    perf_profile: super::current_qnn_power_profile_id(),
                 };
                 let sess = self.get_or_compile_session(key)?;
                 let (x_q, x_scale) = quantize_activations_per_row_i8(
@@ -2635,24 +2668,28 @@ mod tests {
             m: 64,
             k: 1024,
             n: 1024,
+            perf_profile: 2,
         };
         let k_q4_32 = QnnSessionKey {
             kind: QnnSessionKind::Q4Nbits { block_size: 32 },
             m: 64,
             k: 1024,
             n: 1024,
+            perf_profile: 2,
         };
         let k_q4_64 = QnnSessionKey {
             kind: QnnSessionKind::Q4Nbits { block_size: 64 },
             m: 64,
             k: 1024,
             n: 1024,
+            perf_profile: 2,
         };
         let k_q8 = QnnSessionKey {
             kind: QnnSessionKind::Q8W8a8,
             m: 64,
             k: 1024,
             n: 1024,
+            perf_profile: 2,
         };
         cache.insert(k_single, "single");
         cache.insert(k_q4_32, "q4_32");

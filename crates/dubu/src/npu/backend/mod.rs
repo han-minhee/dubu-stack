@@ -539,10 +539,8 @@ impl NpuSession {
         cache: ArtifactCache,
         gemm_executor: Option<Arc<dyn GemmExecutor>>,
     ) -> Self {
-        let max_ram = config.max_npu_ram_bytes.unwrap_or(2 * 1024 * 1024 * 1024);
-        if let Some(explicit_ram) = config.max_npu_ram_bytes {
-            set_max_npu_ram_bytes_hint(explicit_ram);
-        }
+        let max_ram = config.max_npu_ram_bytes.unwrap_or(512 * 1024 * 1024);
+        set_max_npu_ram_bytes_hint(max_ram);
         Self {
             capability,
             config,

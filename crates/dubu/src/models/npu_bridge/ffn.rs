@@ -126,6 +126,15 @@ pub fn try_ffn_npu_fused(
     )
 }
 
+/// Outcome of a fused NPU FFN attempt, distinguishing eligibility skips from failed executions
+/// so callers never retry the same failing matrices via sequential NPU projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusedFfnOutcome {
+    Executed,
+    NotEligible,
+    AttemptedFailed,
+}
+
 /// Activation-explicit variant of [`try_ffn_npu_fused`] usable by architectures and blocks
 /// without a `ModelConfig` handle.
 #[allow(clippy::too_many_arguments)]
@@ -141,6 +150,35 @@ pub fn try_ffn_npu_fused_with_act(
     x_is_pre_fwht: bool,
     use_geglu: bool,
 ) -> bool {
+    try_ffn_npu_fused_with_act_ex(
+        dev,
+        session,
+        gate,
+        up,
+        down,
+        inp,
+        out_buf,
+        batch,
+        x_is_pre_fwht,
+        use_geglu,
+    ) == FusedFfnOutcome::Executed
+}
+
+/// Extended variant of [`try_ffn_npu_fused_with_act`] distinguishing `NotEligible` from
+/// `AttemptedFailed` so callers avoid double NPU attempts after a runtime/guard decline.
+#[allow(clippy::too_many_arguments)]
+pub fn try_ffn_npu_fused_with_act_ex(
+    dev: &Device,
+    session: &NpuSession,
+    gate: &WeightMatrix,
+    up: &WeightMatrix,
+    down: &WeightMatrix,
+    inp: &GpuBuffer,
+    out_buf: &GpuBuffer,
+    batch: usize,
+    x_is_pre_fwht: bool,
+    use_geglu: bool,
+) -> FusedFfnOutcome {
     let inter = gate.rows();
     let hidden = gate.cols();
     if batch <= 1
@@ -157,7 +195,7 @@ pub fn try_ffn_npu_fused_with_act(
         || !session.should_offload_prefill_gemm(DType::F16, batch, down.rows(), inter)
         || out_buf.len < batch * down.rows()
     {
-        return false;
+        return FusedFfnOutcome::NotEligible;
     }
     let _subgraph = crate::npu::subgraph::NpuFusedFfnSubgraph::for_ffn_block(
         "fused_ffn",
@@ -172,7 +210,7 @@ pub fn try_ffn_npu_fused_with_act(
         get_cached_kn_f16(dev, session, up),
         get_cached_kn_f16(dev, session, down),
     ) else {
-        return false;
+        return FusedFfnOutcome::NotEligible;
     };
     let t_rd = Instant::now();
     let x_h = read_x_for_npu(
@@ -185,12 +223,12 @@ pub fn try_ffn_npu_fused_with_act(
     );
     session.record_handoff_us(t_rd.elapsed().as_micros() as u64);
     let Some(x_h) = x_h else {
-        return false;
+        return FusedFfnOutcome::AttemptedFailed;
     };
     let Some((mut g_out, u_out)) =
         session.try_gemm_dual_f32_with_f16_weights(&x_h, &wg, &wu, batch, inter, hidden)
     else {
-        return false;
+        return FusedFfnOutcome::AttemptedFailed;
     };
     if use_geglu {
         g_out
@@ -211,15 +249,15 @@ pub fn try_ffn_npu_fused_with_act(
     let Some(out_h) =
         session.try_gemm_f32_with_f16_weights(down.dtype(), &g_out, &wd, batch, down.rows(), inter)
     else {
-        return false;
+        return FusedFfnOutcome::AttemptedFailed;
     };
     if out_h.len() > out_buf.len {
-        return false;
+        return FusedFfnOutcome::AttemptedFailed;
     }
     let t_up = Instant::now();
     let tmp = dev.create_f32(&out_h);
     crate::models::arch::copy_slice(dev, &tmp, out_buf, 0, 0, out_h.len());
     session.record_handoff_us(t_up.elapsed().as_micros() as u64);
     session.record_fused_ffn_op();
-    true
+    FusedFfnOutcome::Executed
 }
