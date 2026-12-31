@@ -640,10 +640,11 @@ mod openvino_npu {
     const OV_ELEMENT_I8: c_int = 7;
 
     const INTEL_MATMUL_BUCKETS: &[usize] = &[32, 64, 128, 256];
-    const INTEL_TILE_DIM: usize = 4096;
-    /// Cap direct OpenVINO NPU dispatches at 4096 per dim (and 4096*4096 weights) to prevent
-    /// `ZE_RESULT_ERROR_DEVICE_LOST` on oversized shapes such as `[M, 5376, 5376]`.
-    const INTEL_MAX_DIRECT_DIM: usize = 4096;
+    const INTEL_TILE_DIM: usize = 5376;
+    /// OpenVINO 2026.5.1 on Intel NPU 5000 runs `[M, 5376, 5376]` directly with zero
+    /// `ZE_RESULT_ERROR_DEVICE_LOST`, avoiding the 2.48x tile-pack/stitch penalty of `2x2688`.
+    /// Larger matrices (e.g. `9728`) still use balanced tiling (`2x4864`).
+    const INTEL_MAX_DIRECT_DIM: usize = 5376;
     const INTEL_MAX_DIRECT_WEIGHT_ELEMS: usize = INTEL_TILE_DIM * INTEL_TILE_DIM;
 
     #[inline]
@@ -2128,8 +2129,8 @@ mod openvino_npu {
                 return Ok(out);
             }
 
-            // Balanced tiling avoids compiling asymmetric tail shapes (e.g. 5376 -> 2 x 2688
-            // instead of 4096 + 1280), preventing `ZE_RESULT_ERROR_DEVICE_LOST` and reducing blobs.
+            // Balanced tiling avoids compiling asymmetric tail shapes (e.g. 9728 -> 2 x 4864
+            // instead of 5376 + 4352), preventing driver stalls and reducing blob count.
             let k_tiles = crate::npu::backend::balanced_tile_ranges(k, INTEL_TILE_DIM);
             let n_tiles = crate::npu::backend::balanced_tile_ranges(n, INTEL_TILE_DIM);
             let k_tile = k_tiles
@@ -2193,7 +2194,7 @@ mod openvino_npu {
         }
 
         /// Execute `out_f16[m, n] = x_f16[m, k] * w_kn_f16[k, n]`, tiling `M > 256` and
-        /// `K/N > 4096` (balanced tiling) onto canonical static Intel NPU tiles.
+        /// `K/N > 5376` (balanced tiling) onto canonical static Intel NPU tiles.
         pub fn execute_f16(
             &self,
             x_f16: &[u16],

@@ -58,7 +58,7 @@ pub fn active_npu_power_profile() -> NpuPowerProfile {
 }
 
 /// Compact stable identifier for the active power profile (used in compiled graph cache keys).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn active_power_profile_tag() -> &'static str {
     match active_npu_power_profile() {
         NpuPowerProfile::MaxPerf => "maxperf",
