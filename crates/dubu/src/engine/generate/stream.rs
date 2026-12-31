@@ -61,12 +61,19 @@ impl Engine {
         self.ensure_coordinator_rank()?;
         let resolved_lora = self.resolve_lora(params.lora_adapter.as_deref())?;
         let lora_ctx = resolved_lora.context();
-        let use_prefix_cache = use_prefix_cache
-            && lora_ctx.is_none()
-            && !matches!(
-                self.model.config.arch,
-                ModelArch::Ernie55 | ModelArch::NemoChonk | ModelArch::Ling3
+        let requested_prefix_cache = use_prefix_cache;
+        let arch_disables_prefix_cache = matches!(
+            self.model.config.arch,
+            ModelArch::Ernie55 | ModelArch::NemoChonk | ModelArch::Ling3
+        );
+        if requested_prefix_cache && arch_disables_prefix_cache {
+            tracing::debug!(
+                arch = ?self.model.config.arch,
+                "prefix cache disabled for architecture on direct engine path"
             );
+        }
+        let use_prefix_cache =
+            requested_prefix_cache && lora_ctx.is_none() && !arch_disables_prefix_cache;
 
         let vocab_size = self.model.config.vocab_size;
         if vocab_size > 0
@@ -187,14 +194,14 @@ impl Engine {
                 } else {
                     0
                 };
-            let q4_base_pos =
-                if is_qwen4 && use_prefix_cache && !is_dist && reused == 0 && q4_commit_pos >= 2560
-                {
-                    let bs = kv.config.block_size.max(1);
-                    (2048 / bs) * bs
-                } else {
-                    0
-                };
+            let q4_pinned_positions = if q4_commit_pos > 0 {
+                let bs = kv.config.block_size.max(1);
+                let mut boundaries = qwen4_pinned_boundaries(all_tokens.len(), bs, 0);
+                boundaries.retain(|&p| p > reused && p <= q4_commit_pos);
+                boundaries
+            } else {
+                Vec::new()
+            };
             let is_cancelled = || {
                 cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
                     || stream_tx
@@ -240,8 +247,14 @@ impl Engine {
                     scratch.max_batch
                 };
                 let mut chunk_end = (pos + max_step).min(all_tokens.len());
-                if q4_base_pos > pos && chunk_end > q4_base_pos {
-                    chunk_end = q4_base_pos;
+                if let Some(next_pinned) = q4_pinned_positions
+                    .iter()
+                    .copied()
+                    .filter(|&p| p > pos)
+                    .min()
+                    && chunk_end > next_pinned
+                {
+                    chunk_end = next_pinned;
                 }
                 if q4_commit_pos > pos && chunk_end > q4_commit_pos {
                     chunk_end = q4_commit_pos;
@@ -268,23 +281,20 @@ impl Engine {
                     lora_ctx,
                 )?;
                 pos = chunk_end;
+                let mut saved_pinned_at_pos = false;
                 if is_qwen4
                     && use_prefix_cache
                     && !is_dist
-                    && q4_base_pos > reused
-                    && pos == q4_base_pos
+                    && pos > reused
+                    && q4_pinned_positions.contains(&pos)
                 {
-                    self.save_qwen4_prefix_snapshot(
-                        &mut kv,
-                        &mut seq,
-                        &all_tokens,
-                        q4_base_pos,
-                        true,
-                    )?;
+                    self.save_qwen4_prefix_snapshot(&mut kv, &mut seq, &all_tokens, pos, true)?;
+                    saved_pinned_at_pos = true;
                 }
                 if is_qwen4
                     && use_prefix_cache
                     && !is_dist
+                    && !saved_pinned_at_pos
                     && q4_commit_pos > reused
                     && pos == q4_commit_pos
                 {

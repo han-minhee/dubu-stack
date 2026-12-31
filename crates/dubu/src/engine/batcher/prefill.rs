@@ -1,5 +1,5 @@
 use crate::engine::samplers::{SampledToken, SamplerChain, TopLogprob, compute_raw_logprobs};
-use crate::engine::{Engine, EngineError, LcgRng, sample_top_k_p};
+use crate::engine::{Engine, EngineError, LcgRng, qwen4_pinned_boundaries, sample_top_k_p};
 use crate::grammar::{GrammarSession, VocabMaskIndex};
 use crate::kv::KvError;
 use crate::models::{ModelArch, ModelError};
@@ -222,11 +222,19 @@ pub(super) fn start_prefill(
         AdapterSource::None => 0,
         AdapterSource::Dynamic(n) | AdapterSource::Model(n) => hash_adapter_scope(Some(n)),
     };
-    if !raw_prompt_empty {
+    if allow_prefix_cache && !raw_prompt_empty {
         metrics
             .total_prefix_lookup_tokens
             .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
     }
+
+    let is_qwen4 = engine.model.config.arch == ModelArch::Qwen4;
+    let q4_hint_tokens = if is_qwen4 && allow_prefix_cache && !raw_prompt_empty {
+        // Query before recording this prompt so only previously observed shared prefixes count.
+        prefix_hints.match_prefix_tokens(0, &prompt, bs)
+    } else {
+        0
+    };
 
     let mut seq = kv.new_sequence(&engine.dev);
     let reused = match engine.try_reuse_prefix(
@@ -258,16 +266,17 @@ pub(super) fn start_prefill(
         prefix_hints.record_prefix(adapter_scope, &prompt, bs);
     }
 
-    let is_qwen4 = engine.model.config.arch == ModelArch::Qwen4;
     let q4_commit_pos = if is_qwen4 && allow_prefix_cache && !raw_prompt_empty {
         (prompt.len() / bs) * bs
     } else {
         0
     };
-    let q4_base_pos = if is_qwen4 && allow_prefix_cache && reused == 0 && q4_commit_pos >= 2560 {
-        (2048 / bs) * bs
+    let q4_pinned_positions = if q4_commit_pos > 0 {
+        let mut boundaries = qwen4_pinned_boundaries(prompt.len(), bs, q4_hint_tokens);
+        boundaries.retain(|&p| p > reused && p <= q4_commit_pos);
+        boundaries
     } else {
-        0
+        Vec::new()
     };
 
     metrics.total_admitted.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +304,7 @@ pub(super) fn start_prefill(
         pos,
         prefix_reused_tokens: pos,
         allow_prefix_recheck: allow_prefix_cache && !raw_prompt_empty && pos == 0,
-        q4_base_pos,
+        q4_pinned_positions,
         q4_commit_pos,
         params: req.params,
         adapter,
@@ -390,7 +399,7 @@ pub(super) fn step_prefill_chunk(
                     .total_prefix_reused_tokens
                     .fetch_add(new_pos as u64, Ordering::Relaxed);
                 if is_qwen4 {
-                    pf.q4_base_pos = 0;
+                    pf.q4_pinned_positions.retain(|&p| p > new_pos);
                 }
             }
         }
@@ -402,8 +411,15 @@ pub(super) fn step_prefill_chunk(
         }
 
         let mut chunk_end = (pf.pos + max_step).min(pf.prompt.len());
-        if pf.q4_base_pos > pf.pos && chunk_end > pf.q4_base_pos {
-            chunk_end = pf.q4_base_pos;
+        if let Some(next_pinned) = pf
+            .q4_pinned_positions
+            .iter()
+            .copied()
+            .filter(|&p| p > pf.pos)
+            .min()
+            && chunk_end > next_pinned
+        {
+            chunk_end = next_pinned;
         }
         if pf.q4_commit_pos > pf.pos && chunk_end > pf.q4_commit_pos {
             chunk_end = pf.q4_commit_pos;
@@ -427,27 +443,28 @@ pub(super) fn step_prefill_chunk(
 
         // Progressively publish completed full prefix blocks after each chunk so waiting slots
         // sharing this prefix can reuse them immediately without waiting for full prompt end.
-        if !is_last && !has_recurrent && allow_prefix_cache {
+        if !is_last && allow_prefix_cache && (!has_recurrent || is_qwen4) {
             kv.commit_prefix_blocks(&mut pf.seq, &pf.prompt[..pf.pos]);
             prefix_hints.record_prefix(0, &pf.prompt[..pf.pos], kv.config.block_size);
         }
 
+        let mut saved_pinned_at_pos = false;
         if is_qwen4
             && allow_prefix_cache
-            && pf.q4_base_pos > pf.prefix_reused_tokens
-            && pf.pos == pf.q4_base_pos
-            && let Err(e) = engine.save_qwen4_prefix_snapshot(
-                &mut kv,
-                &mut pf.seq,
-                &pf.prompt,
-                pf.q4_base_pos,
-                true,
-            )
+            && pf.pos > pf.prefix_reused_tokens
+            && pf.q4_pinned_positions.contains(&pf.pos)
         {
-            return abort_locked_prefill(pf, &mut kv, metrics, e);
+            if let Err(e) =
+                engine.save_qwen4_prefix_snapshot(&mut kv, &mut pf.seq, &pf.prompt, pf.pos, true)
+            {
+                return abort_locked_prefill(pf, &mut kv, metrics, e);
+            }
+            saved_pinned_at_pos = true;
         }
+        pf.q4_pinned_positions.retain(|&p| p > pf.pos);
         if is_qwen4
             && allow_prefix_cache
+            && !saved_pinned_at_pos
             && pf.q4_commit_pos > pf.prefix_reused_tokens
             && pf.pos == pf.q4_commit_pos
             && let Err(e) = engine.save_qwen4_prefix_snapshot(
@@ -554,7 +571,7 @@ pub(super) fn step_prefill_chunk(
                 }
             };
 
-            if !has_recurrent && allow_prefix_cache {
+            if allow_prefix_cache && (!has_recurrent || is_qwen4) {
                 kv.commit_prefix_blocks(&mut pf.seq, &pf.prompt);
                 prefix_hints.record_prefix(0, &pf.prompt, kv.config.block_size);
             }

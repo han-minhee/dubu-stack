@@ -362,7 +362,7 @@ pub(super) struct PrefillingSlot {
     pub(super) pos: usize,
     pub(super) prefix_reused_tokens: usize,
     pub(super) allow_prefix_recheck: bool,
-    pub(super) q4_base_pos: usize,
+    pub(super) q4_pinned_positions: Vec<usize>,
     pub(super) q4_commit_pos: usize,
     pub(super) params: GenerateParams,
     pub(super) adapter: AdapterSource,

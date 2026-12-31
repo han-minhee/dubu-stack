@@ -122,6 +122,7 @@ pub(crate) async fn openai_completions(
     let ids = engine
         .tokenizer
         .encode(&prompt_text, engine.tokenizer.add_bos_token);
+    let prefix_eligible = engine.prefix_cache_eligible(ids.len(), params.lora_adapter.as_deref());
     let reservation = match reserve_kv_pages_async(&state, &engine, ids.len(), &params).await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -138,6 +139,7 @@ pub(crate) async fn openai_completions(
             params,
             stops,
             emit_usage_chunk,
+            prefix_eligible,
             req_started,
             (permit, reservation),
         )
@@ -146,13 +148,19 @@ pub(crate) async fn openai_completions(
 
     let _permits = (permit, reservation);
     let _in_flight = state.enter_request();
-    let res = run_token_generation_with_timeout(&state, engine, batcher, ids, params).await;
+    let res =
+        run_token_generation_with_timeout(&state, engine, batcher, &model_id, ids, params).await;
     match res {
         Ok((raw_text, _ids, stats)) => {
             state.metrics_registry.record_generation_with_elapsed(
                 &model_id,
                 &stats,
                 Some(req_started.elapsed().as_secs_f64()),
+                if prefix_eligible {
+                    stats.prompt_tokens
+                } else {
+                    0
+                },
             );
             tracing::info!(
                 route = "/v1/completions",
@@ -219,6 +227,7 @@ fn stream_completion_sse(
     params: GenerateParams,
     stops: Vec<String>,
     emit_usage_chunk: bool,
+    prefix_eligible: bool,
     req_started: Instant,
     permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> impl IntoResponse {
@@ -272,7 +281,7 @@ fn stream_completion_sse(
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     cancel.store(true, Ordering::Relaxed);
-                    state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    state.record_timeout(&model_id);
                     send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
                     return;
                 }
@@ -363,7 +372,7 @@ fn stream_completion_sse(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.store(true, Ordering::Relaxed);
-                state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                state.record_timeout(&model_id);
                 send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
                 return;
             }
@@ -375,6 +384,11 @@ fn stream_completion_sse(
                     &model_id,
                     &stats,
                     Some(req_started.elapsed().as_secs_f64()),
+                    if prefix_eligible {
+                        stats.prompt_tokens
+                    } else {
+                        0
+                    },
                 );
                 let finish_reason = if !hit_stop && stats.generated_tokens >= max_tokens {
                     "length"

@@ -216,10 +216,7 @@ pub(crate) async fn embeddings(
             )
         }
         Err(_) => {
-            state
-                .metrics
-                .requests_timed_out
-                .fetch_add(1, Ordering::Relaxed);
+            state.record_timeout(&model_id);
             timeout_error_response()
         }
     }

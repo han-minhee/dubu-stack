@@ -4,6 +4,68 @@ use crate::models::{ExecutionScratch, ModelArch};
 
 use crate::engine::*;
 
+/// Maximum duplicated shared-prefix checkpoints retained for Qwen4 pinned bases.
+pub(crate) const QWEN4_MAX_PINNED: usize = 2;
+/// Maximum unique-tail checkpoints retained for Qwen4 exact-prefix reuse.
+pub(crate) const QWEN4_MAX_UNPINNED: usize = 1;
+/// Shared-prefix pinned checkpoint floor for Qwen4 prompts shorter than this are pinned at
+/// their block floor; longer prompts also get this shared base independent of the unique tail.
+pub(crate) const QWEN4_SHARED_BASE_TOKENS: usize = 2048;
+
+/// Block-aligned Qwen4 pinned checkpoint boundaries for a prompt, independent of its unique
+/// tail. Returns at most two ascending, de-duplicated boundaries: an observed shared-prefix
+/// hint when available and the bounded shared base floor.
+pub(crate) fn qwen4_pinned_boundaries(
+    prompt_len: usize,
+    block_size: usize,
+    matched_prefix_tokens: usize,
+) -> Vec<usize> {
+    let bs = block_size.max(1);
+    let mut out = Vec::with_capacity(2);
+    let hint = (matched_prefix_tokens / bs) * bs;
+    if hint > 0 && hint < prompt_len {
+        out.push(hint);
+    }
+    let base = (prompt_len.min(QWEN4_SHARED_BASE_TOKENS) / bs) * bs;
+    if base > 0 && !out.contains(&base) && base <= prompt_len {
+        out.push(base);
+    }
+    out.sort_unstable();
+    out.truncate(2);
+    out
+}
+
+fn insert_qwen4_prefix_snapshot(
+    cache: &mut std::collections::VecDeque<Qwen4PrefixSnapshot>,
+    mut snap: Qwen4PrefixSnapshot,
+) {
+    if let Some(existing) = cache.iter().position(|s| {
+        s.prefix_tokens == snap.prefix_tokens && s.prefix_hashes == snap.prefix_hashes
+    }) {
+        let old = cache.remove(existing).expect("checked index");
+        // Coalesce identical boundary keys; pinned status wins over an unpinned tail alias.
+        snap.pinned |= old.pinned;
+    }
+    if snap.pinned {
+        while cache.iter().filter(|s| s.pinned).count() >= QWEN4_MAX_PINNED {
+            if let Some(evict_idx) = cache.iter().position(|s| s.pinned) {
+                cache.remove(evict_idx);
+            } else {
+                break;
+            }
+        }
+    } else {
+        while cache.iter().filter(|s| !s.pinned).count() >= QWEN4_MAX_UNPINNED {
+            if let Some(evict_idx) = cache.iter().position(|s| !s.pinned) {
+                cache.remove(evict_idx);
+            } else {
+                break;
+            }
+        }
+    }
+    cache.push_back(snap);
+}
+
 impl Engine {
     /// Evaluate exact next-token logit distributions for positions `eval_start..(tokens.len() - 1)`.
     ///
@@ -99,6 +161,15 @@ impl Engine {
         reset_res
     }
 
+    /// Whether a prompt of `prompt_len` tokens may query the cross-request prefix cache
+    /// for `lora_adapter`, matching the batcher's `allow_prefix_cache` gate.
+    pub fn prefix_cache_eligible(&self, prompt_len: usize, lora_adapter: Option<&str>) -> bool {
+        if prompt_len == 0 {
+            return false;
+        }
+        matches!(self.resolve_lora(lora_adapter), Ok(ResolvedLora::None))
+    }
+
     pub(crate) fn try_reuse_prefix(
         &self,
         kv: &mut PagedKvCache,
@@ -111,6 +182,7 @@ impl Engine {
             return Ok(0);
         }
         if self.model.config.arch == ModelArch::Qwen4 {
+            let bs = kv.config.block_size.max(1);
             let kv_reused = kv.prepare_for_tokens_with_recurrent(&self.dev, seq, prompt_ids)?;
             let matched = if kv_reused > 0 {
                 let mut cache = self
@@ -122,6 +194,8 @@ impl Engine {
                     .enumerate()
                     .filter(|(_, snap)| {
                         snap.prefix_tokens < prompt_ids.len()
+                            && snap.prefix_tokens <= kv_reused
+                            && snap.prefix_hashes.len() * bs == snap.prefix_tokens
                             && snap.prefix_hashes.len() <= seq.prefix_hashes.len()
                             && seq.prefix_hashes[..snap.prefix_hashes.len()]
                                 == snap.prefix_hashes[..]
@@ -177,7 +251,13 @@ impl Engine {
         snap_tokens: usize,
         pinned: bool,
     ) -> Result<()> {
+        if snap_tokens == 0 || snap_tokens > tokens.len() {
+            return Ok(());
+        }
+        let bs = kv.config.block_size.max(1);
         kv.commit_prefix_blocks(seq, &tokens[..snap_tokens]);
+        let hash_blocks = (snap_tokens / bs).min(seq.prefix_hashes.len());
+        let prefix_hashes = seq.prefix_hashes[..hash_blocks].to_vec();
         let snap_bufs = |map: &std::collections::HashMap<usize, crate::kernels::GpuBuffer>| -> Result<Vec<(usize, Vec<f32>)>> {
             let mut out = Vec::with_capacity(map.len());
             for (&k, buf) in map {
@@ -191,7 +271,7 @@ impl Engine {
             .map(|(&k, &v)| (k, v))
             .collect();
         let snap = Qwen4PrefixSnapshot {
-            prefix_hashes: seq.prefix_hashes.clone(),
+            prefix_hashes,
             prefix_tokens: snap_tokens,
             pinned,
             conv_states: snap_bufs(&seq.conv_states)?,
@@ -204,20 +284,7 @@ impl Engine {
             .qwen4_prefix_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = cache
-            .iter()
-            .position(|s| s.prefix_hashes == snap.prefix_hashes)
-        {
-            cache.remove(existing);
-        }
-        while cache.len() >= 3 {
-            if let Some(evict_idx) = cache.iter().position(|s| !s.pinned) {
-                cache.remove(evict_idx);
-            } else {
-                cache.pop_front();
-            }
-        }
-        cache.push_back(snap);
+        insert_qwen4_prefix_snapshot(&mut cache, snap);
         Ok(())
     }
 
@@ -274,5 +341,85 @@ impl Engine {
             params.top_p,
             rng,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(pos: usize, pinned: bool, hash_seed: u64) -> Qwen4PrefixSnapshot {
+        Qwen4PrefixSnapshot {
+            prefix_hashes: (0..pos / 16).map(|i| hash_seed + i as u64).collect(),
+            prefix_tokens: pos,
+            pinned,
+            conv_states: Vec::new(),
+            ssm_states: Vec::new(),
+            indexer_k_raw: Vec::new(),
+            indexer_k_pool: Vec::new(),
+            indexer_k_pooled_blocks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn qwen4_boundary_selection_prefers_shared_hint_and_base() {
+        // No observed hint: bounded 2048 base floor.
+        assert_eq!(qwen4_pinned_boundaries(4096, 16, 0), vec![2048]);
+        assert_eq!(qwen4_pinned_boundaries(512, 16, 0), vec![512]);
+        assert_eq!(qwen4_pinned_boundaries(500, 16, 0), vec![496]);
+        // Observed hint below the base keeps both, deduping aligned duplicates and capping at two.
+        assert_eq!(qwen4_pinned_boundaries(4096, 16, 1024), vec![1024, 2048]);
+        assert_eq!(qwen4_pinned_boundaries(4096, 16, 3072), vec![2048, 3072]);
+        assert_eq!(qwen4_pinned_boundaries(4096, 16, 2048), vec![2048]);
+        assert_eq!(qwen4_pinned_boundaries(4112, 16, 4096), vec![2048, 4096]);
+        assert_eq!(qwen4_pinned_boundaries(4096, 16, 4096), vec![2048]);
+        assert_eq!(qwen4_pinned_boundaries(10, 16, 0), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn qwen4_snapshot_eviction_separates_pinned_and_unpinned_quotas() {
+        let mut cache = std::collections::VecDeque::new();
+        insert_qwen4_prefix_snapshot(&mut cache, snap(64, true, 1));
+        insert_qwen4_prefix_snapshot(&mut cache, snap(128, true, 2));
+        insert_qwen4_prefix_snapshot(&mut cache, snap(192, true, 3));
+        assert_eq!(cache.len(), QWEN4_MAX_PINNED);
+        assert!(!cache.iter().any(|s| s.prefix_tokens == 64));
+        assert!(cache.iter().any(|s| s.prefix_tokens == 128));
+        assert!(cache.iter().any(|s| s.prefix_tokens == 192));
+
+        // Unpinned tails use their own quota and never evict pinned shared bases.
+        insert_qwen4_prefix_snapshot(&mut cache, snap(256, false, 4));
+        insert_qwen4_prefix_snapshot(&mut cache, snap(320, false, 5));
+        assert_eq!(cache.len(), QWEN4_MAX_PINNED + QWEN4_MAX_UNPINNED);
+        assert!(
+            cache
+                .iter()
+                .filter(|s| s.pinned)
+                .all(|s| s.prefix_tokens >= 128)
+        );
+        assert_eq!(cache.iter().filter(|s| s.pinned).count(), QWEN4_MAX_PINNED);
+        assert_eq!(
+            cache.iter().filter(|s| !s.pinned).count(),
+            QWEN4_MAX_UNPINNED
+        );
+        assert!(!cache.iter().any(|s| s.prefix_tokens == 256));
+        assert!(cache.iter().any(|s| s.prefix_tokens == 320));
+
+        // Identical (prefix_tokens, prefix_hashes) boundaries coalesce and keep pinned status.
+        insert_qwen4_prefix_snapshot(&mut cache, snap(384, false, 6));
+        insert_qwen4_prefix_snapshot(&mut cache, snap(384, true, 6));
+        let matching = cache
+            .iter()
+            .filter(|s| {
+                s.prefix_tokens == 384 && s.prefix_hashes == snap(384, false, 6).prefix_hashes
+            })
+            .count();
+        assert_eq!(matching, 1);
+        assert!(
+            cache
+                .iter()
+                .find(|s| s.prefix_tokens == 384)
+                .is_some_and(|s| s.pinned)
+        );
     }
 }

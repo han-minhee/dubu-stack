@@ -7,6 +7,8 @@ use std::time::Instant;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
+/// Bounded additive boost for resumed preempted requests so priority/aging can overtake it.
+const RESUME_PRIORITY_BOOST: u64 = 1;
 
 /// Bounded adapter-scoped block-hash hint set for read-only LPM scheduling queries.
 ///
@@ -20,10 +22,21 @@ pub(super) struct PrefixHintIndex {
 impl PrefixHintIndex {
     pub(super) fn new(max_entries: usize) -> Self {
         Self {
-            max_entries: max_entries.max(64),
+            max_entries: max_entries.max(1),
             set: HashSet::new(),
             order: VecDeque::new(),
         }
+    }
+
+    fn touch(&mut self, key: (u64, u64)) -> bool {
+        if !self.set.contains(&key) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        true
     }
 
     pub(super) fn record_prefix(&mut self, adapter_scope: u64, tokens: &[u32], block_size: usize) {
@@ -40,12 +53,14 @@ impl PrefixHintIndex {
                         self.set.remove(&old);
                     }
                 }
+            } else {
+                self.touch(key);
             }
         }
     }
 
     pub(super) fn match_prefix_tokens(
-        &self,
+        &mut self,
         adapter_scope: u64,
         tokens: &[u32],
         block_size: usize,
@@ -59,7 +74,8 @@ impl PrefixHintIndex {
         let mut matched = 0usize;
         for b in 0..full_blocks {
             h = hash_block(h, &tokens[b * bs..(b + 1) * bs]);
-            if self.set.contains(&(adapter_scope, h)) {
+            let key = (adapter_scope, h);
+            if self.touch(key) {
                 matched += bs;
             } else {
                 break;
@@ -100,9 +116,11 @@ pub(super) fn effective_priority(
     aging_boost_ms: u64,
 ) -> u64 {
     let base_val = base as u64;
-    if aging_boost_ms == 0 {
-        return base_val;
-    }
+    let aging_boost_ms = if aging_boost_ms == 0 {
+        BatcherScheduleOptions::default().aging_boost_ms
+    } else {
+        aging_boost_ms
+    };
     let waited_ms = now.saturating_duration_since(enqueued_at).as_millis() as u64;
     base_val.saturating_add(waited_ms / aging_boost_ms)
 }
@@ -113,7 +131,7 @@ pub(super) fn effective_priority(
 /// Resumed preempted requests always receive an immediate priority boost to avoid thrashing.
 pub(super) fn select_next_pending_index(
     pending: &[PendingRequest],
-    prefix_hints: &PrefixHintIndex,
+    prefix_hints: &mut PrefixHintIndex,
     block_size: usize,
     opts: &BatcherScheduleOptions,
     available_slots: usize,
@@ -126,13 +144,11 @@ pub(super) fn select_next_pending_index(
     let use_lpm = pending.len() <= opts.lpm_queue_threshold;
     let mut best_idx: Option<usize> = None;
     let mut best_key: (
-        bool,
         u64,
         usize,
         std::cmp::Reverse<usize>,
         std::cmp::Reverse<u128>,
     ) = (
-        false,
         0,
         0,
         std::cmp::Reverse(usize::MAX),
@@ -140,29 +156,23 @@ pub(super) fn select_next_pending_index(
     );
 
     for (idx, req) in pending.iter().enumerate() {
-        let need_slots = req.params.n.max(1);
-        // Never leave an impossible `n > max_batch` request stuck forever in `pending`:
-        // let `start_prefill` reject it immediately with `InvalidArg`.
-        if need_slots > available_slots && need_slots <= max_batch {
-            continue;
-        }
         let eff_prio = effective_priority(
             req.params.priority,
             req.enqueued_at,
             now,
             opts.aging_boost_ms,
-        );
+        )
+        .saturating_add(u64::from(req.is_resume) * RESUME_PRIORITY_BOOST);
         let lpm_toks = if use_lpm && req.params.lora_adapter.is_none() {
             prefix_hints.match_prefix_tokens(0, &req.prompt_ids, block_size)
         } else {
             0
         };
         let wait_ns = now.saturating_duration_since(req.enqueued_at).as_nanos();
-        // Higher is better: resumed first, higher effective priority, longer prefix hit (if LPM),
+        // Higher is better: higher effective priority, longer prefix hit (if LPM),
         // shorter remaining prompt, longer wait time (FCFS tie-break).
         let rem = req.prompt_ids.len().saturating_sub(lpm_toks);
         let key = (
-            req.is_resume,
             eff_prio,
             lpm_toks,
             std::cmp::Reverse(rem),
@@ -173,7 +183,15 @@ pub(super) fn select_next_pending_index(
             best_key = key;
         }
     }
-    best_idx
+    let idx = best_idx?;
+    let need_slots = pending[idx].params.n.max(1);
+    // Hold available slots for a higher-ranked multi-slot request instead of admitting a
+    // lower-ranked smaller request. Requests above `max_batch` remain selectable so
+    // `start_prefill` can reject them with `InvalidArg` instead of starving forever.
+    if need_slots <= max_batch && need_slots > available_slots {
+        return None;
+    }
+    Some(idx)
 }
 
 /// Select the next prefill slot index by `(effective_priority desc, remaining_tokens asc, wait desc)`.
@@ -186,13 +204,14 @@ pub(super) fn select_next_prefill_index(
         return None;
     }
     let mut best_idx = 0usize;
-    let mut best_key: Option<(bool, u64, std::cmp::Reverse<usize>, u128)> = None;
+    let mut best_key: Option<(u64, std::cmp::Reverse<usize>, u128)> = None;
     for (idx, pf) in prefilling.iter().enumerate() {
         let eff_prio =
-            effective_priority(pf.params.priority, pf.enqueued_at, now, opts.aging_boost_ms);
+            effective_priority(pf.params.priority, pf.enqueued_at, now, opts.aging_boost_ms)
+                .saturating_add(u64::from(pf.is_resume) * RESUME_PRIORITY_BOOST);
         let rem = pf.prompt.len().saturating_sub(pf.pos);
         let wait_ns = now.saturating_duration_since(pf.enqueued_at).as_nanos();
-        let key = (pf.is_resume, eff_prio, std::cmp::Reverse(rem), wait_ns);
+        let key = (eff_prio, std::cmp::Reverse(rem), wait_ns);
         if best_key.is_none_or(|b| key > b) {
             best_key = Some(key);
             best_idx = idx;
@@ -247,7 +266,7 @@ mod tests {
             make_req(p1, RequestPriority::Normal, false),
         ];
         assert_eq!(
-            select_next_pending_index(&pending, &hints, 16, &opts, 4, 4, now),
+            select_next_pending_index(&pending, &mut hints, 16, &opts, 4, 4, now),
             Some(1)
         );
 
@@ -255,7 +274,7 @@ mod tests {
         let mut pending2 = pending;
         pending2.push(make_req(vec![70; 4], RequestPriority::Interactive, false));
         assert_eq!(
-            select_next_pending_index(&pending2, &hints, 16, &opts, 4, 4, now),
+            select_next_pending_index(&pending2, &mut hints, 16, &opts, 4, 4, now),
             Some(2)
         );
 
@@ -265,7 +284,7 @@ mod tests {
         bg.enqueued_at = old;
         let fresh = make_req(vec![2; 4], RequestPriority::Normal, false);
         assert_eq!(
-            select_next_pending_index(&[fresh, bg], &hints, 16, &opts, 4, 4, now),
+            select_next_pending_index(&[fresh, bg], &mut hints, 16, &opts, 4, 4, now),
             Some(1)
         );
 
@@ -279,8 +298,155 @@ mod tests {
         let req_a = make_req(vec![80; 20], RequestPriority::Normal, false);
         let req_b = make_req(p_hit, RequestPriority::Normal, false);
         assert_eq!(
-            select_next_pending_index(&[req_a, req_b], &hints, 16, &low_thresh, 4, 4, now),
+            select_next_pending_index(&[req_a, req_b], &mut hints, 16, &low_thresh, 4, 4, now),
             Some(0)
         );
+    }
+
+    fn make_req_n(
+        prompt: Vec<u32>,
+        prio: RequestPriority,
+        n: usize,
+        is_resume: bool,
+    ) -> PendingRequest {
+        let mut req = make_req(prompt, prio, is_resume);
+        req.params.n = n;
+        req
+    }
+
+    #[test]
+    fn scheduler_reserves_slots_for_waiting_multi_slot_request() {
+        let mut hints = PrefixHintIndex::new(64);
+        let now = Instant::now();
+        let opts = BatcherScheduleOptions {
+            aging_boost_ms: 1000,
+            ..BatcherScheduleOptions::default()
+        };
+        let pending = vec![
+            make_req_n(vec![1; 4], RequestPriority::Interactive, 2, false),
+            make_req_n(vec![2; 4], RequestPriority::Normal, 1, false),
+        ];
+        assert_eq!(
+            select_next_pending_index(&pending, &mut hints, 16, &opts, 1, 2, now),
+            None,
+            "available slots must be held for the higher-ranked n=2 request"
+        );
+        assert_eq!(
+            select_next_pending_index(&pending, &mut hints, 16, &opts, 2, 2, now),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn resume_boost_bounded_by_priority_and_aging() {
+        let mut hints = PrefixHintIndex::new(64);
+        let now = Instant::now();
+        let opts = BatcherScheduleOptions {
+            aging_boost_ms: 100,
+            ..BatcherScheduleOptions::default()
+        };
+        // Resumed Background (0 + 1) loses to fresh Interactive (2).
+        let resumed_bg = make_req(vec![1; 4], RequestPriority::Background, true);
+        let fresh_interactive = make_req(vec![2; 4], RequestPriority::Interactive, false);
+        assert_eq!(
+            select_next_pending_index(
+                &[resumed_bg, fresh_interactive],
+                &mut hints,
+                16,
+                &opts,
+                4,
+                4,
+                now
+            ),
+            Some(1)
+        );
+        // Resumed Normal (1 + 1) beats equally ranked fresh Normal.
+        let resumed_normal = make_req(vec![3; 4], RequestPriority::Normal, true);
+        let fresh_normal = make_req(vec![4; 4], RequestPriority::Normal, false);
+        assert_eq!(
+            select_next_pending_index(
+                &[fresh_normal, resumed_normal],
+                &mut hints,
+                16,
+                &opts,
+                4,
+                4,
+                now
+            ),
+            Some(1)
+        );
+        // Fresh Normal aged past the bounded boost (1 + 3 > 0 + 1) beats resumed Background.
+        let aged_normal = make_req(vec![5; 4], RequestPriority::Normal, false);
+        let mut aged_normal = aged_normal;
+        aged_normal.enqueued_at = now - std::time::Duration::from_millis(350);
+        let resumed_bg_2 = make_req(vec![6; 4], RequestPriority::Background, true);
+        assert_eq!(
+            select_next_pending_index(
+                &[resumed_bg_2, aged_normal],
+                &mut hints,
+                16,
+                &opts,
+                4,
+                4,
+                now
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn aging_zero_uses_default_non_starvation() {
+        let now = Instant::now();
+        let old = now - std::time::Duration::from_millis(2500);
+        let default_boost = effective_priority(
+            RequestPriority::Background,
+            old,
+            now,
+            BatcherScheduleOptions::default().aging_boost_ms,
+        );
+        let zero_boost = effective_priority(RequestPriority::Background, old, now, 0);
+        assert_eq!(zero_boost, default_boost);
+        assert_eq!(zero_boost, 1);
+        let mut hints = PrefixHintIndex::new(64);
+        let opts = BatcherScheduleOptions {
+            aging_boost_ms: 0,
+            ..BatcherScheduleOptions::default()
+        };
+        let mut old_bg = make_req(vec![1; 4], RequestPriority::Background, false);
+        old_bg.enqueued_at = old;
+        let fresh = make_req(vec![2; 4], RequestPriority::Normal, false);
+        assert_eq!(
+            select_next_pending_index(&[fresh, old_bg], &mut hints, 16, &opts, 4, 4, now),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn prefix_hint_index_refreshes_lru_on_hit() {
+        let block = |seed: u32| -> Vec<u32> { (0..16).map(|i| seed + i).collect() };
+        let a = block(100);
+        let b = block(200);
+        let c = block(300);
+        let mut hints = PrefixHintIndex::new(2);
+        hints.record_prefix(0, &a, 16);
+        hints.record_prefix(0, &b, 16);
+        let mut probe_a = a.clone();
+        probe_a.push(999);
+        assert_eq!(hints.match_prefix_tokens(0, &probe_a, 16), 16);
+        hints.record_prefix(0, &c, 16);
+        assert_eq!(hints.match_prefix_tokens(0, &probe_a, 16), 16);
+        let mut probe_b = b.clone();
+        probe_b.push(999);
+        assert_eq!(hints.match_prefix_tokens(0, &probe_b, 16), 0);
+
+        let mut small = PrefixHintIndex::new(1);
+        small.record_prefix(0, &a, 16);
+        small.record_prefix(0, &b, 16);
+        let mut probe = a.clone();
+        probe.push(999);
+        assert_eq!(small.match_prefix_tokens(0, &probe, 16), 0);
+        let mut probe_b = b;
+        probe_b.push(999);
+        assert_eq!(small.match_prefix_tokens(0, &probe_b, 16), 16);
     }
 }

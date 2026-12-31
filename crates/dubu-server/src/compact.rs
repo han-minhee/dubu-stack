@@ -249,6 +249,7 @@ pub(crate) async fn compact_context_handler(
             &state,
             engine.clone(),
             batcher,
+            &model_id,
             sum_prompt,
             sum_params,
         )

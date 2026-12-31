@@ -176,6 +176,7 @@ pub(crate) async fn chat_completions(
     let ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
+    let prefix_eligible = engine.prefix_cache_eligible(ids.len(), params.lora_adapter.as_deref());
     let reservation = match reserve_kv_pages_async(&state, &engine, ids.len(), &params).await {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -207,13 +208,19 @@ pub(crate) async fn chat_completions(
     let _permits = (permit, reservation);
     let _in_flight = state.enter_request();
     let engine_for_decode = Arc::clone(&engine);
-    let res = run_token_generation_with_timeout(&state, engine, batcher, ids, params).await;
+    let res =
+        run_token_generation_with_timeout(&state, engine, batcher, &model_id, ids, params).await;
     match res {
         Ok((raw_text, out_ids, stats)) => {
             state.metrics_registry.record_generation_with_elapsed(
                 &model_id,
                 &stats,
                 Some(req_started.elapsed().as_secs_f64()),
+                if prefix_eligible {
+                    stats.prompt_tokens
+                } else {
+                    0
+                },
             );
             tracing::info!(
                 route = "/v1/chat/completions",
@@ -317,6 +324,7 @@ pub(super) fn stream_chat_sse(
     let req_id = format!("chatcmpl-dubu-{}", Uuid::new_v4().simple());
     let max_tokens = params.max_tokens;
     let decoder = use_reasoning.then(|| Arc::clone(&engine));
+    let prefix_eligible = engine.prefix_cache_eligible(ids.len(), params.lora_adapter.as_deref());
     let deadline = tokio::time::Instant::now() + state.request_timeout();
     let stats_rx = spawn_generation_stream(
         Arc::clone(&state),
@@ -465,7 +473,7 @@ pub(super) fn stream_chat_sse(
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     cancel.store(true, Ordering::Relaxed);
-                    state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    state.record_timeout(&model_id);
                     send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
                     return;
                 }
@@ -530,7 +538,7 @@ pub(super) fn stream_chat_sse(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.store(true, Ordering::Relaxed);
-                state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                state.record_timeout(&model_id);
                 send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
                 return;
             }
@@ -542,6 +550,11 @@ pub(super) fn stream_chat_sse(
                     &model_id,
                     &stats,
                     Some(req_started.elapsed().as_secs_f64()),
+                    if prefix_eligible {
+                        stats.prompt_tokens
+                    } else {
+                        0
+                    },
                 );
                 tracing::info!(
                     route = "/v1/chat/completions",

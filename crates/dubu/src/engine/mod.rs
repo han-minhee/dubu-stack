@@ -52,6 +52,7 @@ pub use types::{
     RequestPriority, Result, SpeculativeConfig, TokenEvent,
 };
 
+pub(crate) use generate::qwen4_pinned_boundaries;
 pub(crate) use helpers::{
     HERETIC_DEQUANT_TAG, HERETIC_IO_TAG, PP_TAG_STREAM_TOK0, PP_TAG_STREAM_TOK1,
     broadcast_u32_slice, cluster_min_batch, collect_slot_seqs_mut, decode_dtype_bytes_to_f32,
