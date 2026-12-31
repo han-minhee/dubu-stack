@@ -2013,7 +2013,7 @@ pub mod linux_xrt {
         #[cfg(feature = "hip")]
         mapped: Option<MappedBo>,
         #[cfg(feature = "hip")]
-        map_failed_bytes: Option<usize>,
+        map_failed_state: Option<(usize, u32)>,
     }
 
     impl BoSlot {
@@ -2025,7 +2025,7 @@ pub mod linux_xrt {
                 #[cfg(feature = "hip")]
                 mapped: None,
                 #[cfg(feature = "hip")]
-                map_failed_bytes: None,
+                map_failed_state: None,
             }
         }
 
@@ -2034,7 +2034,7 @@ pub mod linux_xrt {
             #[cfg(feature = "hip")]
             {
                 self.mapped = None;
-                self.map_failed_bytes = None;
+                self.map_failed_state = None;
             }
             if !self.handle.is_null() {
                 unsafe { (fns.bo_free)(self.handle) };
@@ -2089,14 +2089,18 @@ pub mod linux_xrt {
             // Drop any undersized or stale mapping before re-mapping the full BO capacity.
             self.mapped = None;
             let map_bytes = self.cap.max(needed_bytes);
-            if self.map_failed_bytes == Some(map_bytes) {
+            if let Some((failed_bytes, skips)) = self.map_failed_state.as_mut()
+                && *failed_bytes == map_bytes
+                && *skips < 64
+            {
+                *skips += 1;
                 return None;
             }
             let Some(m) = MappedBo::try_map(api, fns, self, map_bytes) else {
-                self.map_failed_bytes = Some(map_bytes);
+                self.map_failed_state = Some((map_bytes, 0));
                 return None;
             };
-            self.map_failed_bytes = None;
+            self.map_failed_state = None;
             let res = (m.dev_ptr, m.kind, m.stage_host_ptr());
             self.mapped = Some(m);
             Some(res)
@@ -2677,8 +2681,13 @@ pub mod linux_xrt {
                 let chunk_y_bytes = cm_pad * n_pad * 2;
 
                 let (packed, outlier_rejected) = if cpu_x_direct {
+                    if st.bo_x.ptr.is_null() || st.bo_x.cap < chunk_x_bytes {
+                        return Ok(false);
+                    }
                     let t_pack = std::time::Instant::now();
                     let chunk_x = &host_x_storage[m0 * cols..(m0 + cm) * cols];
+                    // SAFETY: checked `!st.bo_x.ptr.is_null() && st.bo_x.cap >= chunk_x_bytes`
+                    // under exclusive `state` mutex.
                     let dst =
                         unsafe { core::slice::from_raw_parts_mut(st.bo_x.ptr, chunk_x_bytes) };
                     let mut local_stats = [0u32; 4];
@@ -2691,6 +2700,7 @@ pub mod linux_xrt {
                         k_pad,
                         check_outliers.then_some(&mut local_stats),
                     );
+                    std::sync::atomic::fence(Ordering::Release);
                     total_pack_us += t_pack.elapsed().as_micros() as u64;
                     let rejected = check_outliers && super::outlier_stats_rejected(local_stats);
                     (true, rejected)

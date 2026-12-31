@@ -518,33 +518,42 @@ pub mod macos_coreml {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct ResidentWeightKey {
-        ptr: usize,
+        cols: usize,
+        rows: usize,
         len: usize,
-        hash: u64,
+        h0: u64,
+        h1: u64,
     }
 
     fn resident_weight_key(w: &[u16], cols: usize, rows: usize) -> ResidentWeightKey {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix = |h: &mut u64, v: u64| {
-            *h ^= v;
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        };
-        mix(&mut h, cols as u64);
-        mix(&mut h, rows as u64);
-        let n = w.len();
-        if n > 0 {
-            let step = (n / 64).max(1);
-            let mut i = 0;
-            while i < n {
-                mix(&mut h, w[i] as u64);
-                i += step;
+        // Full-slice 128-bit digest (dual independent FNV-1a/splitmix lanes) so mutated or
+        // address-reused weight buffers never alias a stale resident IOSurface.
+        let mut h0: u64 = 0xcbf2_9ce4_8422_2325 ^ (cols as u64).rotate_left(17);
+        let mut h1: u64 = 0x9e37_79b9_7f4a_7c15 ^ (rows as u64).rotate_left(31);
+        let mut chunks = w.chunks_exact(4);
+        for c in chunks.by_ref() {
+            let word = (c[0] as u64)
+                | ((c[1] as u64) << 16)
+                | ((c[2] as u64) << 32)
+                | ((c[3] as u64) << 48);
+            h0 = (h0 ^ word).wrapping_mul(0x0100_0000_01b3);
+            h1 = (h1 ^ word.rotate_left(23)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut word = 0u64;
+            for (i, &v) in rem.iter().enumerate() {
+                word |= (v as u64) << (i * 16);
             }
-            mix(&mut h, w[n - 1] as u64);
+            h0 = (h0 ^ word ^ (rem.len() as u64)).wrapping_mul(0x0100_0000_01b3);
+            h1 = (h1 ^ word.rotate_left(23)).wrapping_mul(0x94d0_49bb_1331_11eb);
         }
         ResidentWeightKey {
-            ptr: w.as_ptr() as usize,
-            len: n,
-            hash: h,
+            cols,
+            rows,
+            len: w.len(),
+            h0,
+            h1,
         }
     }
 
@@ -717,6 +726,10 @@ pub mod macos_coreml {
                 )));
             }
             let plan = self.get_or_compile_plan(m, k, n, dual)?;
+            let _op = plan
+                .surface_op
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE surface mutex poisoned".into()))?;
             let guard = plan
                 .handle
                 .lock()
@@ -814,6 +827,10 @@ pub mod macos_coreml {
             dual: bool,
         ) -> Result<String> {
             let plan = self.get_or_compile_plan(m, k, n, dual)?;
+            let _op = plan
+                .surface_op
+                .lock()
+                .map_err(|_| NpuError::ExecutionFailed("ANE surface mutex poisoned".into()))?;
             let guard = plan
                 .handle
                 .lock()
@@ -899,7 +916,7 @@ pub mod macos_coreml {
             let mut err_buf = [0 as core::ffi::c_char; 512];
             let t_ane = std::time::Instant::now();
             // SAFETY: caller verified slice bounds; `_op` serializes IOSurface access.
-            let rc = unsafe {
+            let mut rc = unsafe {
                 if resident {
                     dubu_ane_plan_run_f32_f16_resident_w(
                         raw,
@@ -919,8 +936,26 @@ pub mod macos_coreml {
                     )
                 }
             };
+            let mut used_resident = resident;
+            if rc != 0 && resident {
+                if let Ok(mut h) = plan.handle.lock() {
+                    h.resident_w = None;
+                }
+                used_resident = false;
+                // SAFETY: fall back once to full W0 upload after a resident-W error.
+                rc = unsafe {
+                    dubu_ane_plan_run_f32_f16(
+                        raw,
+                        x_f32.as_ptr(),
+                        w_kn_f16.as_ptr(),
+                        out.as_mut_ptr(),
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+            }
             if rc != 0 {
-                if !resident && let Ok(mut h) = plan.handle.lock() {
+                if let Ok(mut h) = plan.handle.lock() {
                     h.resident_w = None;
                 }
                 return Err(NpuError::ExecutionFailed(format!(
@@ -928,7 +963,7 @@ pub mod macos_coreml {
                     err_buf_to_string(&err_buf)
                 )));
             }
-            if !resident && let Ok(mut h) = plan.handle.lock() {
+            if !used_resident && let Ok(mut h) = plan.handle.lock() {
                 h.resident_w = Some(w_key);
             }
             if crate::npu::backend::npu_profile_enabled() {
@@ -936,7 +971,7 @@ pub mod macos_coreml {
                 let gf = (2.0 * (batch as f64) * (cols as f64) * (rows as f64))
                     / ((us.max(1) as f64) * 1.0e3);
                 eprintln!(
-                    "[dubu-npu-profile] apple_ane op=single [{batch}x{cols}x{rows}] resident_w={resident} exec={us}us tflops={:.2}",
+                    "[dubu-npu-profile] apple_ane op=single [{batch}x{cols}x{rows}] resident_w={used_resident} exec={us}us tflops={:.2}",
                     gf / 1000.0
                 );
             }

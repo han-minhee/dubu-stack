@@ -75,6 +75,7 @@ pub(crate) fn set_max_npu_ram_bytes_hint(bytes: u64) {
 }
 
 /// Current NPU host RAM budget hint in bytes (defaults to 512 MiB, capped at 2 GiB).
+#[cfg_attr(not(any(feature = "hip", target_os = "windows")), allow(dead_code))]
 pub(crate) fn max_npu_ram_bytes_hint() -> usize {
     MAX_NPU_RAM_BYTES_HINT.load(Ordering::Acquire)
 }
