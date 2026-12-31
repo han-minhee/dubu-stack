@@ -19,30 +19,42 @@ fn stream_read_vec4_kernel(
     out: &mut [f32],
     n_vec4: u32,
     cubes_x: u32,
+    #[comptime] unroll4: bool,
 ) {
     let tid = ABSOLUTE_POS as usize;
     let total_threads = (CUBE_COUNT_X * CUBE_COUNT_Y * CUBE_DIM_X) as usize;
     let n = n_vec4 as usize;
-    // 4-way unrolled accumulators keep 4 independent 128-bit DRAM reads in flight per thread.
-    let mut acc0 = Vector::<f32, Const<4>>::new(0.0f32);
-    let mut acc1 = Vector::<f32, Const<4>>::new(0.0f32);
-    let mut acc2 = Vector::<f32, Const<4>>::new(0.0f32);
-    let mut acc3 = Vector::<f32, Const<4>>::new(0.0f32);
-    let mut i = tid;
-    let stride4 = total_threads * 4usize;
-    let triple = total_threads * 3usize;
-    while n > triple && i < n - triple {
-        acc0 = acc0 + src[i];
-        acc1 = acc1 + src[i + total_threads];
-        acc2 = acc2 + src[i + total_threads * 2usize];
-        acc3 = acc3 + src[i + total_threads * 3usize];
-        i += stride4;
-    }
-    while i < n {
-        acc0 = acc0 + src[i];
-        i += total_threads;
-    }
-    let acc = (acc0 + acc1) + (acc2 + acc3);
+    let acc = if unroll4 {
+        // 4-way unrolled accumulators keep 4 independent 128-bit DRAM reads in flight per thread
+        // (2.31x on Adreno X2-90; gated off on rocm-hip where single-stream read hits 239.6 GB/s).
+        let mut acc0 = Vector::<f32, Const<4>>::new(0.0f32);
+        let mut acc1 = Vector::<f32, Const<4>>::new(0.0f32);
+        let mut acc2 = Vector::<f32, Const<4>>::new(0.0f32);
+        let mut acc3 = Vector::<f32, Const<4>>::new(0.0f32);
+        let mut i = tid;
+        let stride4 = total_threads * 4usize;
+        let triple = total_threads * 3usize;
+        while n > triple && i < n - triple {
+            acc0 = acc0 + src[i];
+            acc1 = acc1 + src[i + total_threads];
+            acc2 = acc2 + src[i + total_threads * 2usize];
+            acc3 = acc3 + src[i + triple];
+            i += stride4;
+        }
+        while i < n {
+            acc0 = acc0 + src[i];
+            i += total_threads;
+        }
+        (acc0 + acc1) + (acc2 + acc3)
+    } else {
+        let mut acc0 = Vector::<f32, Const<4>>::new(0.0f32);
+        let mut i = tid;
+        while i < n {
+            acc0 = acc0 + src[i];
+            i += total_threads;
+        }
+        acc0
+    };
     let lane_sum =
         (acc.extract(0usize) + acc.extract(1usize)) + (acc.extract(2usize) + acc.extract(3usize));
     let wg_sum = plane_sum(lane_sum);
@@ -82,6 +94,7 @@ pub fn stream_read_vec4(dev: &Device, src: &GpuBuffer, scratch: &GpuBuffer, len_
     let total_cubes = (n_vec4 / 4).div_ceil(wg).clamp(1, 8192);
     let cubes_x = total_cubes.min(65535);
     let cubes_y = total_cubes.div_ceil(cubes_x);
+    let unroll4 = dev.profile.backend_name != "rocm-hip";
     unsafe {
         stream_read_vec4_kernel::launch_unchecked(
             &dev.client,
@@ -91,6 +104,7 @@ pub fn stream_read_vec4(dev: &Device, src: &GpuBuffer, scratch: &GpuBuffer, len_
             scratch.as_arg(),
             n_vec4,
             cubes_x,
+            unroll4,
         );
     }
     dev.record_launch();
