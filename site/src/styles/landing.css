@@ -1597,10 +1597,12 @@ html.dk-js [data-bars-root]:not(.is-bars-active) .dk-bar-fill {
   .dk-code-card-head {
     gap: 0.5rem;
   }
-  .dk-code-card-head .dk-tab-strip {
+  .dk-code-card-head .dk-tab-strip,
+  .dk-cloud-head .dk-tab-strip {
     gap: 0.72rem;
   }
-  .dk-code-card-head .dk-tab {
+  .dk-code-card-head .dk-tab,
+  .dk-cloud-head .dk-tab {
     font-size: 0.8rem;
   }
   .dk-q-summary {
