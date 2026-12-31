@@ -269,13 +269,19 @@ fn download(mut response: Response, file: &mut File, offset: u64, size: u64) -> 
         );
         0
     } else {
+        ensure!(size > 0 && offset < size, "invalid locked artifact range");
+        let end = size
+            .checked_sub(1)
+            .context("invalid locked artifact range")?;
         ensure!(
-            offset > 0 && range == Some(format!("bytes {offset}-{}/{size}", size - 1).as_str()),
+            offset > 0 && range == Some(format!("bytes {offset}-{end}/{size}").as_str()),
             "invalid artifact Content-Range"
         );
         offset
     };
-    let remaining = size - start;
+    let remaining = size
+        .checked_sub(start)
+        .context("invalid locked artifact range")?;
     if let Some(length) = header_value(&response, header::CONTENT_LENGTH)? {
         ensure!(
             !length.is_empty()
@@ -314,7 +320,9 @@ fn free_bytes(path: &Path) -> Result<u64> {
     );
     // SAFETY: successful statvfs initialized the output.
     let stat = unsafe { stat.assume_init() };
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    stat.f_bavail
+        .checked_mul(stat.f_frsize)
+        .context("filesystem free-space calculation overflow")
 }
 
 fn stage_blob(
@@ -356,10 +364,14 @@ fn stage_blob(
     let offset = previous.as_ref().map_or(0, Metadata::len);
     if offset < artifact.bytes {
         ensure!(!offline, "missing offline artifact");
+        let needed = artifact
+            .bytes
+            .checked_sub(offset)
+            .context("invalid locked artifact range")?;
         ensure!(
             free_bytes(blob.parent().context("cache path has no parent")?)?
                 .saturating_sub(20 * GIB)
-                >= artifact.bytes - offset,
+                >= needed,
             "insufficient model cache disk space"
         );
     }

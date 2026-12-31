@@ -65,11 +65,10 @@ pub(super) fn send_with_safe_redirects(
         }
         let resp = req.send().map_err(reqwest::Error::without_url)?;
         if resp.status().is_redirection() {
-            let loc = resp
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .context("missing redirect Location header")?;
+            let loc = match resp.headers().get(header::LOCATION) {
+                Some(v) => v.to_str().context("invalid redirect Location header")?,
+                None => bail!("missing redirect Location header"),
+            };
             let next = current
                 .join(loc)
                 .map_err(|_| anyhow::anyhow!("invalid redirect URL"))?;
@@ -134,7 +133,9 @@ pub(super) fn hash_file(path: &Path) -> Result<(u64, String)> {
             break;
         }
         hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total
+            .checked_add(n as u64)
+            .context("hashed file byte count overflow")?;
     }
     Ok((total, hex::encode(hasher.finalize())))
 }

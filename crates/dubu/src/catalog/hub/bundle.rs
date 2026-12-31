@@ -449,6 +449,10 @@ impl Registry {
                 .iter()
                 .try_fold(0u64, |n, f| n.checked_add(f.bytes.filter(|b| *b > 0)?))
             else {
+                tracing::warn!(
+                    pipeline = %pipeline.model,
+                    "skipping pipeline with missing or overflowing artifact bytes"
+                );
                 continue;
             };
             let lazy_bytes = pipeline
@@ -456,7 +460,15 @@ impl Registry {
                 .get("lazy_table_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let resident_bytes = total_bytes.saturating_sub(lazy_bytes);
+            let Some(resident_bytes) = total_bytes.checked_sub(lazy_bytes) else {
+                tracing::warn!(
+                    pipeline = %pipeline.model,
+                    total_bytes,
+                    lazy_bytes,
+                    "skipping pipeline where lazy_table_bytes exceeds total"
+                );
+                continue;
+            };
             merge_catalog_entry(
                 &mut by_id,
                 CatalogModelEntry {

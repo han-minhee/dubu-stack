@@ -99,8 +99,22 @@ pub(super) fn load_cached_remote_catalog(
     paths: &Paths,
     hub: &HubConfig,
 ) -> Option<Vec<CatalogModelEntry>> {
-    let raw = fs::read(catalog_cache_path(paths)).ok()?;
-    let cached: CachedRemoteCatalog = serde_json::from_slice(&raw).ok()?;
+    let path = catalog_cache_path(paths);
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to read catalog cache");
+            return None;
+        }
+    };
+    let cached: CachedRemoteCatalog = match serde_json::from_slice(&raw) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "failed to parse catalog cache");
+            return None;
+        }
+    };
     if cached.schema == 2
         && cached.endpoint == hub.endpoint
         && cached.repo == hub.repo
@@ -138,7 +152,7 @@ fn entries_from_model_docs(
     docs: &BTreeMap<String, ModelDoc>,
     source_label: &str,
     include_starter: bool,
-) -> Vec<CatalogModelEntry> {
+) -> Result<Vec<CatalogModelEntry>> {
     let mut by_id = BTreeMap::new();
     for doc in docs.values() {
         if doc.starter && !include_starter {
@@ -164,8 +178,12 @@ fn entries_from_model_docs(
                 source_path: f.source_path.clone(),
             })
             .collect();
-        let total_bytes = var.total_bytes();
-        let resident_bytes = total_bytes.saturating_sub(var.lazy_table_bytes.unwrap_or(0));
+        let total_bytes = var
+            .checked_total_bytes()
+            .with_context(|| format!("model '{}' byte total overflow", doc.id))?;
+        let resident_bytes = total_bytes
+            .checked_sub(var.lazy_table_bytes.unwrap_or(0))
+            .with_context(|| format!("model '{}': lazy_table_bytes exceeds total", doc.id))?;
         let kind = match doc.kind {
             Kind::Generation => "generation",
             Kind::Embedding => "embedding",
@@ -185,12 +203,18 @@ fn entries_from_model_docs(
         };
         merge_catalog_entry(&mut by_id, entry);
     }
-    by_id.into_values().collect()
+    Ok(by_id.into_values().collect())
 }
 
 pub fn load_embedded_catalog_entries() -> Vec<CatalogModelEntry> {
     let docs = load_embedded_model_docs();
-    entries_from_model_docs(&docs, "built-in", false)
+    match entries_from_model_docs(&docs, "built-in", false) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::error!("built-in catalog is invalid: {err:#}");
+            Vec::new()
+        }
+    }
 }
 
 pub fn resolve_selected_hub(
@@ -198,7 +222,17 @@ pub fn resolve_selected_hub(
     repo_override: Option<&str>,
     revision_override: Option<&str>,
 ) -> Result<HubConfig> {
-    let saved = crate::core::DubuConfig::load_toml_patch(&paths.config_path).ok();
+    let saved = match crate::core::DubuConfig::load_toml_patch(&paths.config_path) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            tracing::warn!(
+                path = %paths.config_path.display(),
+                error = %err,
+                "failed to load dubu config; ignoring saved hub settings"
+            );
+            None
+        }
+    };
     let repo = first_non_empty(&[
         repo_override.map(str::to_owned),
         env::var("DUBU_HUB__REPO").ok(),
@@ -259,10 +293,13 @@ pub fn load_selected_catalog_local(
 
 /// Blocking discovery for interactive callers. Explicit local directories stay offline.
 pub fn discover_catalog(paths: &Paths, dir: Option<&Path>, hub: &HubConfig) -> CatalogSnapshot {
-    if dir.is_none()
-        && let Ok(snapshot) = refresh_remote_catalog(paths, hub)
-    {
-        return snapshot;
+    if dir.is_none() {
+        match refresh_remote_catalog(paths, hub) {
+            Ok(snapshot) => return snapshot,
+            Err(err) => {
+                tracing::debug!(repo = %hub.repo, error = %err, "remote catalog refresh failed; using local catalog");
+            }
+        }
     }
     load_selected_catalog_local(paths, dir, hub)
 }
@@ -289,9 +326,13 @@ pub fn load_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry
         let models_dir = dir.join("models");
         if models_dir.is_dir() {
             match load_model_docs(&models_dir) {
-                Ok(docs) => {
-                    return entries_from_model_docs(&docs, &dir.display().to_string(), false);
-                }
+                Ok(docs) => match entries_from_model_docs(&docs, &dir.display().to_string(), false)
+                {
+                    Ok(entries) => return entries,
+                    Err(err) => {
+                        tracing::warn!("invalid model docs in {}: {err:#}", models_dir.display());
+                    }
+                },
                 Err(err) => {
                     tracing::warn!(
                         "failed to load model docs from {}: {err}",
@@ -326,8 +367,18 @@ pub fn load_catalog_entries(catalog_dir: Option<&Path>) -> Vec<CatalogModelEntry
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("profile")
                                 .to_owned();
-                            for entry in parse_catalog_manifest_bytes(&raw, &label) {
-                                merge_catalog_entry(&mut by_id, entry);
+                            match try_parse_catalog_manifest_bytes(&raw, &label) {
+                                Ok(entries) => {
+                                    for entry in entries {
+                                        merge_catalog_entry(&mut by_id, entry);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "failed to parse profile {}: {err:#}",
+                                        path.display()
+                                    );
+                                }
                             }
                         }
                         Err(err) => {
@@ -360,17 +411,28 @@ pub(super) fn merge_catalog_entry(
             let new_has_upstream = entry.files.iter().any(|f| f.repo.is_some());
             let existing_bytes = crate::catalog::profile::checked_byte_sum(
                 existing.files.iter().filter_map(|f| f.bytes),
-            )
-            .unwrap_or(u64::MAX);
+            );
             let new_bytes = crate::catalog::profile::checked_byte_sum(
                 entry.files.iter().filter_map(|f| f.bytes),
-            )
-            .unwrap_or(u64::MAX);
-            if (!existing_has_upstream && new_has_upstream)
-                || (existing_has_upstream == new_has_upstream
-                    && new_bytes > 0
-                    && (existing_bytes == 0 || new_bytes < existing_bytes))
-            {
+            );
+            let Some(new_sum) = new_bytes else {
+                tracing::warn!(
+                    id = %entry.id,
+                    source = %entry.source,
+                    "ignoring catalog entry with overflowing byte total"
+                );
+                return;
+            };
+            let should_replace = match existing_bytes {
+                None => true,
+                Some(existing_sum) => {
+                    (!existing_has_upstream && new_has_upstream)
+                        || (existing_has_upstream == new_has_upstream
+                            && new_sum > 0
+                            && (existing_sum == 0 || new_sum < existing_sum))
+                }
+            };
+            if should_replace {
                 by_id.insert(entry.id.clone(), entry);
             }
         }
@@ -398,36 +460,67 @@ pub(super) fn default_kind() -> String {
     "generation".to_owned()
 }
 
-pub fn parse_catalog_manifest_bytes(raw: &[u8], source_label: &str) -> Vec<CatalogModelEntry> {
-    if let Ok(manifest) = serde_json::from_slice::<RawManifest>(raw)
-        && !manifest.models.is_empty()
-    {
-        return manifest
-            .models
-            .into_iter()
-            .filter(|m| !m.id.is_empty() && !m.files.is_empty())
-            .map(|m| {
+pub(super) fn try_parse_catalog_manifest_bytes(
+    raw: &[u8],
+    source_label: &str,
+) -> Result<Vec<CatalogModelEntry>> {
+    let manifest_err = match serde_json::from_slice::<RawManifest>(raw) {
+        Ok(manifest) if !manifest.models.is_empty() => {
+            let mut out = Vec::with_capacity(manifest.models.len());
+            for m in manifest.models {
+                if m.id.is_empty() || m.files.is_empty() {
+                    tracing::warn!(
+                        source = source_label,
+                        id = %m.id,
+                        "skipping incomplete catalog manifest entry"
+                    );
+                    continue;
+                }
                 let total_bytes = crate::catalog::profile::checked_byte_sum(
                     m.files.iter().filter_map(|f| f.bytes),
                 )
-                .unwrap_or(u64::MAX);
-                CatalogModelEntry {
+                .with_context(|| {
+                    format!(
+                        "catalog manifest '{source_label}' model '{}': byte total overflow",
+                        m.id
+                    )
+                })?;
+                out.push(CatalogModelEntry {
                     id: m.id,
                     kind: m.kind,
                     context: m.context,
                     approx_gib: (total_bytes > 0).then_some((total_bytes as f64) / GIB_F),
                     source: source_label.to_owned(),
                     files: m.files,
-                }
-            })
-            .collect();
-    }
+                });
+            }
+            return Ok(out);
+        }
+        Ok(_) => None,
+        Err(err) => Some(err),
+    };
 
-    if let Ok(entries) = serde_json::from_slice::<Vec<CatalogModelEntry>>(raw) {
-        return entries;
+    match serde_json::from_slice::<Vec<CatalogModelEntry>>(raw) {
+        Ok(entries) => Ok(entries),
+        Err(array_err) => {
+            if let Some(manifest_err) = manifest_err {
+                anyhow::bail!(
+                    "parse catalog manifest '{source_label}': manifest={manifest_err}; list={array_err}"
+                );
+            }
+            anyhow::bail!("parse catalog manifest '{source_label}': {array_err}");
+        }
     }
+}
 
-    Vec::new()
+pub fn parse_catalog_manifest_bytes(raw: &[u8], source_label: &str) -> Vec<CatalogModelEntry> {
+    match try_parse_catalog_manifest_bytes(raw, source_label) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::warn!("{err:#}");
+            Vec::new()
+        }
+    }
 }
 
 pub fn fetch_remote_catalog(hub: &HubConfig) -> Result<Vec<CatalogModelEntry>> {
@@ -507,35 +600,60 @@ impl ModelRegistry {
     }
 
     pub fn remove(&mut self, id: &str, delete_files: bool) -> Result<Option<InstalledModel>> {
-        let Some(removed) = self.models.remove(id) else {
+        let Some(entry) = self.models.get(id) else {
             return Ok(None);
         };
         if delete_files {
-            for f in &removed.files {
+            // Attempt every deletion before removing the registry entry so partial
+            // failures keep the entry registered for retry.
+            let mut errors: Vec<String> = Vec::new();
+            for f in &entry.files {
                 match fs::remove_file(&f.path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => {
-                        return Err(err)
-                            .with_context(|| format!("remove model file {}", f.path.display()));
+                        errors.push(format!("remove model file {}: {err}", f.path.display()));
                     }
                 }
             }
-            if let Some(dir) = removed.primary_path.parent()
+            if let Some(dir) = entry.primary_path.parent()
                 && dir.file_name().and_then(|s| s.to_str()) == Some(id)
-                && fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
             {
-                match fs::remove_dir(dir) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                let is_empty = match fs::read_dir(dir) {
+                    Ok(mut it) => match it.next().transpose() {
+                        Ok(next) => next.is_none(),
+                        Err(err) => {
+                            errors.push(format!("read model dir {}: {err}", dir.display()));
+                            false
+                        }
+                    },
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
                     Err(err) => {
-                        return Err(err)
-                            .with_context(|| format!("remove model dir {}", dir.display()));
+                        errors.push(format!("read model dir {}: {err}", dir.display()));
+                        false
+                    }
+                };
+                if is_empty {
+                    match fs::remove_dir(dir) {
+                        Ok(()) => {}
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                            ) => {}
+                        Err(err) => {
+                            errors.push(format!("remove model dir {}: {err}", dir.display()));
+                        }
                     }
                 }
             }
+            ensure!(
+                errors.is_empty(),
+                "failed to remove model '{id}': {}",
+                errors.join("; ")
+            );
         }
-        Ok(Some(removed))
+        Ok(self.models.remove(id))
     }
 
     pub fn resolve_path(&self, id_or_path: &str) -> Option<PathBuf> {

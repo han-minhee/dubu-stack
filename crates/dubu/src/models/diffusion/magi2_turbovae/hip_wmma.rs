@@ -7,7 +7,6 @@ use anyhow::{Result, ensure};
 use cubecl::hip::compute::HipServer;
 use cubecl::server::ServerError;
 
-use super::cpu::concat_time;
 use super::gpu::{
     GpuTurboVaedPrecision, pack_f16_u32, reorder_conv2d_to_okc, reorder_conv3d_to_okc,
 };
@@ -1098,30 +1097,6 @@ impl HipTurboVaedWmma {
             .read_f32(&out)
             .map_err(|e| anyhow::anyhow!("read_f32 turbovae hip_wmma: {e}"))?;
         Ok((host, out_c, cur_t, nh, nw))
-    }
-
-    pub fn decode(
-        &self,
-        latents: &[f32],
-        b: usize,
-        frames: usize,
-        h: usize,
-        w: usize,
-    ) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
-        let mut chunks: Vec<(Vec<f32>, usize)> = Vec::new();
-        let (oc, out_t, oh, ow) = self.decode_chunked_with_callback(
-            latents,
-            b,
-            frames,
-            h,
-            w,
-            |_, pixels, _, chunk_t, _, _| {
-                chunks.push((pixels, chunk_t));
-                Ok(())
-            },
-        )?;
-        let out = concat_time(&chunks, b, oc, oh, ow);
-        Ok((out, oc, out_t, oh, ow))
     }
 
     pub fn decode_chunked_with_callback<F>(

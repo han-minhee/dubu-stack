@@ -214,7 +214,10 @@ impl Geometry<'_> {
         )?;
         let heads = heads(self.get("attention.head_count_kv"), self.layers)?;
         let window = u128::from(self.pos("attention.sliding_window")?);
-        let sliding_cells = self.context.min(window + self.microbatch).div_ceil(256) * 256;
+        let window_plus_batch = window
+            .checked_add(self.microbatch)
+            .context("KV size overflow")?;
+        let sliding_cells = self.context.min(window_plus_batch).div_ceil(256) * 256;
         if gemma {
             let shared = self.as_usize("attention.shared_kv_layers", 0)?;
             ensure!(
@@ -279,16 +282,20 @@ impl Geometry<'_> {
             .get(&self.key("loop.varying"))
             .map_or(Some(false), Value::as_bool)
             .context("invalid Inkling loop mode")?;
+        let effective_layers = passes
+            .checked_sub(1)
+            .and_then(|extra| {
+                end.checked_sub(start)
+                    .and_then(|span| extra.checked_mul(span))
+            })
+            .and_then(|added| self.layers.checked_add(added));
         ensure!(
             (varying || passes >= 2)
                 && start < end
                 && end <= self.layers
                 && start.is_multiple_of(block)
                 && end.is_multiple_of(block)
-                && self
-                    .layers
-                    .saturating_add((passes - 1).saturating_mul(end - start))
-                    <= 512
+                && effective_layers.is_some_and(|total| total <= 512)
                 && self.number("nextn_predict_layers", 0)? == 0,
             "invalid Inkling loop geometry"
         );
@@ -341,10 +348,11 @@ impl Geometry<'_> {
         let index = u128::from(self.pos("attention.indexer.key_length")?) * 2;
         let full = self.repeated(self.context, self.slots, 1)?;
         let window = u128::from(self.pos("attention.sliding_window")?);
-        let swa = full
-            .min(self.repeated(window, self.slots, 1)? + self.microbatch)
-            .div_ceil(256)
-            * 256;
+        let swa_raw = self
+            .repeated(window, self.slots, 1)?
+            .checked_add(self.microbatch)
+            .context("KV size overflow")?;
+        let swa = full.min(swa_raw).div_ceil(256) * 256;
         self.sum_layers([
             self.repeated(row(u128::from(key_swa), self.kind)?, swa, windows as u128),
             self.repeated(

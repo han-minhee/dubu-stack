@@ -199,7 +199,17 @@ pub fn assess_catalog(
     generation_only_catalog: bool,
 ) -> Vec<ModelAssessment> {
     let paths = Paths::resolve();
-    let registry = ModelRegistry::load(&paths.registry_path).unwrap_or_default();
+    let registry = match ModelRegistry::load(&paths.registry_path) {
+        Ok(reg) => reg,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %paths.registry_path.display(),
+                "failed to load model registry; ignoring installed models"
+            );
+            ModelRegistry::default()
+        }
+    };
     assess_catalog_with_registry(
         hw,
         catalog_entries,
