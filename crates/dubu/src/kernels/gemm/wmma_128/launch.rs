@@ -176,7 +176,7 @@ pub(in super::super) fn try_launch_q8_0_128x128(
     if !(dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
         && dev.profile.max_shared_mem_bytes >= 28 * 1024
-        && batch >= 32
+        && batch >= 16
         && rows >= 32
         && cols.is_multiple_of(32)
         && qs.len.is_multiple_of(4)

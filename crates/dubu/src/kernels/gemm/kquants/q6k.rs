@@ -816,7 +816,7 @@ pub fn gemm_q6k_gate_up_swiglu_wmma(
     cols: usize,
 ) -> bool {
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if batch >= 32
+    if batch >= 16
         && rows >= 32
         && cols.is_multiple_of(256)
         && crate::kernels::hiprtc::try_gemm_q6k_soa_gate_up_swiglu(
@@ -1192,7 +1192,7 @@ pub fn gemm_q6k_soa(
     let compact = crate::kernels::q4k_scales::q6k_soa_is_compact(scales.len, rows, cols);
     #[cfg(all(feature = "hip", target_os = "linux"))]
     if !compact
-        && batch >= 32
+        && batch >= 16
         && rows >= 32
         && cols.is_multiple_of(256)
         && crate::kernels::hiprtc::try_gemm_q6k_soa(dev, ql, qh, scales, x, out, batch, rows, cols)

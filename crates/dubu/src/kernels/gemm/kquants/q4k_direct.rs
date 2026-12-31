@@ -943,7 +943,7 @@ pub fn gemm_q4k_direct(
     cols: usize,
 ) {
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if batch >= 32
+    if batch >= 16
         && rows >= 32
         && cols.is_multiple_of(256)
         && crate::kernels::hiprtc::try_gemm_q4k_direct(dev, raw_u32, x, out, batch, rows, cols)
@@ -1017,7 +1017,7 @@ pub fn gemm_q4k_direct_gate_up_swiglu_wmma(
     cols: usize,
 ) -> bool {
     #[cfg(all(feature = "hip", target_os = "linux"))]
-    if batch >= 32
+    if batch >= 16
         && rows >= 32
         && cols.is_multiple_of(256)
         && crate::kernels::hiprtc::try_gemm_q4k_direct_gate_up_swiglu(
