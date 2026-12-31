@@ -72,6 +72,11 @@ impl LatencyHistogram {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn observe_seconds(&self, seconds: f64) {
         if !seconds.is_finite() || seconds < 0.0 {
             return;
@@ -179,8 +184,13 @@ impl MetricsRegistry {
             .clone()
     }
 
-    pub(crate) fn record_generation(&self, model_id: &str, stats: &GenerationStats) {
-        self.record_generation_with_elapsed(model_id, stats, None);
+    pub(crate) fn record_generation(
+        &self,
+        model_id: &str,
+        stats: &GenerationStats,
+        prefix_queried_tokens: usize,
+    ) {
+        self.record_generation_with_elapsed(model_id, stats, None, prefix_queried_tokens);
     }
 
     pub(crate) fn record_generation_with_elapsed(
@@ -188,6 +198,7 @@ impl MetricsRegistry {
         model_id: &str,
         stats: &GenerationStats,
         wall_elapsed_s: Option<f64>,
+        prefix_queried_tokens: usize,
     ) {
         let m = self.model_entry(model_id);
         m.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -196,7 +207,7 @@ impl MetricsRegistry {
         m.generation_tokens
             .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
         m.prefix_queried_tokens
-            .fetch_add(stats.prompt_tokens as u64, Ordering::Relaxed);
+            .fetch_add(prefix_queried_tokens as u64, Ordering::Relaxed);
         m.prefix_hit_tokens
             .fetch_add(stats.prefix_reused_tokens as u64, Ordering::Relaxed);
         m.spec_proposed_tokens

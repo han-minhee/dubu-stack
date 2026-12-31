@@ -215,6 +215,7 @@ pub(crate) fn timeout_error_response() -> Response {
 
 pub(super) async fn run_generation_with_timeout<F>(
     state: &ServerState,
+    model_id: &str,
     fut: F,
 ) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError>
 where
@@ -224,10 +225,7 @@ where
         Ok(Ok(res)) => Ok(res),
         Ok(Err(e)) => Err(GenerationCallError::Other(e)),
         Err(_) => {
-            state
-                .metrics
-                .requests_timed_out
-                .fetch_add(1, Ordering::Relaxed);
+            state.record_timeout(model_id);
             Err(GenerationCallError::Timeout)
         }
     }
@@ -237,12 +235,14 @@ pub(crate) async fn run_text_generation_with_timeout(
     state: &ServerState,
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
+    model_id: &str,
     prompt: String,
     params: GenerateParams,
 ) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError> {
     let suffix_batcher = state.suffix_batcher_enabled();
     run_generation_with_timeout(
         state,
+        model_id,
         run_text_generation(engine, batcher, suffix_batcher, prompt, params),
     )
     .await
@@ -252,12 +252,14 @@ pub(super) async fn run_token_generation_with_timeout(
     state: &ServerState,
     engine: Arc<Engine>,
     batcher: Option<Arc<ContinuousBatcher>>,
+    model_id: &str,
     ids: Vec<u32>,
     params: GenerateParams,
 ) -> std::result::Result<(String, Vec<u32>, GenerationStats), GenerationCallError> {
     let suffix_batcher = state.suffix_batcher_enabled();
     run_generation_with_timeout(
         state,
+        model_id,
         run_token_generation(engine, batcher, suffix_batcher, ids, params),
     )
     .await
@@ -581,6 +583,10 @@ impl ServerState {
             requests_failed: self.metrics.requests_failed.load(Ordering::Relaxed),
             requests_cancelled: self.metrics.requests_cancelled.load(Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn record_timeout(&self, model_id: &str) {
+        record_timeout_metrics(&self.metrics, &self.metrics_registry, model_id);
     }
 
     pub(crate) fn note_error(&self, route: &str, err: &str) -> StatusCode {
@@ -1180,11 +1186,7 @@ impl ServerState {
             .responses_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.retain(|r| r.id != rec.id);
-        while store.len() >= MAX_RESPONSE_HISTORY {
-            store.pop_front();
-        }
-        store.push_back(rec);
+        store_response_in(&mut store, rec);
     }
 
     pub(crate) fn update_stored_response(&self, id: &str, body: Value, messages: Vec<ChatMessage>) {
@@ -1192,20 +1194,7 @@ impl ServerState {
             .responses_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(rec) = store.iter_mut().rev().find(|r| r.id == id) {
-            let already_cancelled = rec
-                .body
-                .get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s == "cancelled");
-            // Do not let a racing completion/timeout overwrite an explicit cancellation.
-            if already_cancelled {
-                return;
-            }
-            rec.body = body;
-            rec.messages = messages;
-            rec.cancel = None;
-        }
+        update_stored_response_in(&mut store, id, body, messages);
     }
 
     pub(crate) fn get_stored_response(&self, id: &str) -> Option<Value> {
@@ -1225,18 +1214,7 @@ impl ServerState {
             .responses_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = store.len();
-        store.retain(|r| {
-            if r.id == id {
-                if let Some(cancel) = &r.cancel {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        store.len() < before
+        delete_stored_response_in(&mut store, id, &self.metrics)
     }
 
     pub(crate) fn cancel_stored_response(&self, id: &str) -> Option<Value> {
@@ -1244,17 +1222,7 @@ impl ServerState {
             .responses_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let rec = store.iter_mut().rev().find(|r| r.id == id)?;
-        if let Some(cancel) = rec.cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-            self.metrics
-                .requests_cancelled
-                .fetch_add(1, Ordering::Relaxed);
-            if let Some(obj) = rec.body.as_object_mut() {
-                obj.insert("status".to_owned(), json!("cancelled"));
-            }
-        }
-        Some(rec.body.clone())
+        cancel_stored_response_in(&mut store, id, &self.metrics)
     }
 
     pub(crate) fn get_response_history(&self, id: &str) -> Option<Vec<ChatMessage>> {
@@ -1318,5 +1286,297 @@ impl ServerState {
                 json!({"error": {"message": "no model is currently loaded", "type": "server_error"}}),
             ),
         ))
+    }
+}
+
+fn record_timeout_metrics(
+    metrics: &ServerMetrics,
+    registry: &crate::metrics::MetricsRegistry,
+    model_id: &str,
+) {
+    metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+    registry.record_model_failure(model_id);
+}
+
+fn store_response_in(store: &mut VecDeque<StoredResponse>, rec: StoredResponse) {
+    store.retain(|r| r.id != rec.id);
+    while store.len() >= MAX_RESPONSE_HISTORY {
+        // Prefer evicting the oldest terminal record; if every record still holds a cancel
+        // handle (e.g. client disconnects before terminal update), evict and cancel the oldest
+        // so history stays strictly bounded at MAX_RESPONSE_HISTORY.
+        if let Some(evict_idx) = store.iter().position(|r| r.cancel.is_none()) {
+            store.remove(evict_idx);
+        } else if let Some(evicted) = store.pop_front()
+            && let Some(cancel) = evicted.cancel
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    store.push_back(rec);
+}
+
+fn update_stored_response_in(
+    store: &mut VecDeque<StoredResponse>,
+    id: &str,
+    body: Value,
+    messages: Vec<ChatMessage>,
+) {
+    if let Some(rec) = store.iter_mut().rev().find(|r| r.id == id) {
+        let current_status = rec.body.get("status").and_then(Value::as_str);
+        // Refuse overwriting terminal states (cancelled/failed/completed/incomplete); allow
+        // in_progress or status-less records only.
+        if current_status.is_some_and(|s| s != "in_progress") {
+            return;
+        }
+        rec.body = body;
+        rec.messages = messages;
+        rec.cancel = None;
+    }
+}
+
+fn delete_stored_response_in(
+    store: &mut VecDeque<StoredResponse>,
+    id: &str,
+    metrics: &ServerMetrics,
+) -> bool {
+    let before = store.len();
+    let mut cancelled = false;
+    store.retain(|r| {
+        if r.id == id {
+            if let Some(cancel) = &r.cancel {
+                cancel.store(true, Ordering::Relaxed);
+                cancelled = true;
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if cancelled {
+        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+    store.len() < before
+}
+
+fn cancel_stored_response_in(
+    store: &mut VecDeque<StoredResponse>,
+    id: &str,
+    metrics: &ServerMetrics,
+) -> Option<Value> {
+    let rec = store.iter_mut().rev().find(|r| r.id == id)?;
+    if let Some(cancel) = rec.cancel.take() {
+        cancel.store(true, Ordering::Relaxed);
+        metrics.requests_cancelled.fetch_add(1, Ordering::Relaxed);
+        if let Some(obj) = rec.body.as_object_mut() {
+            obj.insert("status".to_owned(), json!("cancelled"));
+        }
+    }
+    Some(rec.body.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn stored(id: &str, status: &str, cancel: Option<Arc<AtomicBool>>) -> StoredResponse {
+        StoredResponse {
+            id: id.to_owned(),
+            body: json!({"id": id, "status": status}),
+            messages: vec![ChatMessage {
+                role: "user".to_owned(),
+                content: id.to_owned(),
+            }],
+            cancel,
+        }
+    }
+
+    fn stats(prompt_tokens: usize, prefix_reused_tokens: usize) -> GenerationStats {
+        GenerationStats {
+            prompt_tokens,
+            prefix_reused_tokens,
+            generated_tokens: 2,
+            ttft_ms: 10.0,
+            tpot_ms: 5.0,
+            itl_ms: vec![5.0],
+            prefill_tok_s: 100.0,
+            decode_tok_s: 100.0,
+            effective_bandwidth_gbs: 1.0,
+            peak_bandwidth_pct: 1.0,
+            kernel_launches: 1,
+            draft_accepted_tokens: 0,
+            draft_proposed_tokens: 0,
+            comm_ms: 0.0,
+            rdma_tx_bytes: 0,
+            rdma_rx_bytes: 0,
+            allreduce_calls: 0,
+            kv_compactions: 0,
+            kv_tokens_evicted: 0,
+            npu: None,
+        }
+    }
+
+    #[test]
+    fn store_response_evicts_oldest_terminal_never_active() {
+        let mut store = VecDeque::new();
+        let active_flag = Arc::new(AtomicBool::new(false));
+        store.push_back(stored(
+            "active",
+            "in_progress",
+            Some(Arc::clone(&active_flag)),
+        ));
+        for i in 0..(MAX_RESPONSE_HISTORY - 1) {
+            store.push_back(stored(&format!("t{i}"), "completed", None));
+        }
+        assert_eq!(store.len(), MAX_RESPONSE_HISTORY);
+        store_response_in(&mut store, stored("new", "completed", None));
+        assert_eq!(store.len(), MAX_RESPONSE_HISTORY);
+        let active = store
+            .iter()
+            .find(|r| r.id == "active")
+            .expect("active response must survive eviction");
+        assert!(active.cancel.is_some());
+        assert!(!active_flag.load(Ordering::Relaxed));
+        assert!(!store.iter().any(|r| r.id == "t0"));
+        assert!(store.iter().any(|r| r.id == "new"));
+        assert!(store.iter().any(|r| r.id == "t1"));
+
+        // When every entry is still active, stay hard-capped at MAX_RESPONSE_HISTORY.
+        let mut all_active = VecDeque::new();
+        let oldest_flag = Arc::new(AtomicBool::new(false));
+        all_active.push_back(stored("a0", "in_progress", Some(Arc::clone(&oldest_flag))));
+        for i in 1..MAX_RESPONSE_HISTORY {
+            all_active.push_back(stored(
+                &format!("a{i}"),
+                "in_progress",
+                Some(Arc::new(AtomicBool::new(false))),
+            ));
+        }
+        store_response_in(
+            &mut all_active,
+            stored(
+                "a_new",
+                "in_progress",
+                Some(Arc::new(AtomicBool::new(false))),
+            ),
+        );
+        assert_eq!(all_active.len(), MAX_RESPONSE_HISTORY);
+        assert!(!all_active.iter().any(|r| r.id == "a0"));
+        assert!(oldest_flag.load(Ordering::Relaxed));
+        assert!(all_active.iter().any(|r| r.id == "a_new"));
+    }
+
+    #[test]
+    fn delete_stored_response_cancels_and_counts_once() {
+        let mut store = VecDeque::new();
+        let metrics = ServerMetrics::default();
+        let flag = Arc::new(AtomicBool::new(false));
+        store.push_back(stored("r1", "in_progress", Some(Arc::clone(&flag))));
+        assert!(delete_stored_response_in(&mut store, "r1", &metrics));
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+        assert!(!delete_stored_response_in(&mut store, "r1", &metrics));
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+        assert!(cancel_stored_response_in(&mut store, "r1", &metrics).is_none());
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancel_stored_response_wins_over_completion_update() {
+        let mut store = VecDeque::new();
+        let metrics = ServerMetrics::default();
+        let flag = Arc::new(AtomicBool::new(false));
+        store.push_back(stored("r2", "in_progress", Some(Arc::clone(&flag))));
+        let cancelled =
+            cancel_stored_response_in(&mut store, "r2", &metrics).expect("response exists");
+        assert_eq!(
+            cancelled.get("status").and_then(Value::as_str),
+            Some("cancelled")
+        );
+        assert!(flag.load(Ordering::Relaxed));
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+        assert!(cancel_stored_response_in(&mut store, "r2", &metrics).is_some());
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+        update_stored_response_in(
+            &mut store,
+            "r2",
+            json!({"id": "r2", "status": "completed"}),
+            vec![ChatMessage {
+                role: "assistant".to_owned(),
+                content: "late".to_owned(),
+            }],
+        );
+        let rec = store.iter().find(|r| r.id == "r2").unwrap();
+        assert_eq!(
+            rec.body.get("status").and_then(Value::as_str),
+            Some("cancelled")
+        );
+        assert_eq!(rec.messages.len(), 1);
+        assert!(rec.cancel.is_none());
+
+        // Completed/failed records also refuse overwrite.
+        store.push_back(stored("done", "completed", None));
+        update_stored_response_in(
+            &mut store,
+            "done",
+            json!({"id": "done", "status": "failed"}),
+            Vec::new(),
+        );
+        assert_eq!(
+            store
+                .iter()
+                .find(|r| r.id == "done")
+                .unwrap()
+                .body
+                .get("status")
+                .and_then(Value::as_str),
+            Some("completed")
+        );
+    }
+
+    #[test]
+    fn prefix_queried_tokens_excludes_disabled_cache() {
+        use crate::metrics::MetricsRegistry;
+        let registry = MetricsRegistry::default();
+        let st = stats(10, 4);
+        registry.record_generation_with_elapsed("m", &st, None, 0);
+        let entries = registry.snapshot_models();
+        let m = entries.iter().find(|(id, _)| id == "m").unwrap().1.clone();
+        assert_eq!(m.prefix_queried_tokens.load(Ordering::Relaxed), 0);
+        assert_eq!(m.prefix_hit_tokens.load(Ordering::Relaxed), 4);
+
+        registry.record_generation_with_elapsed("m", &st, None, 10);
+        assert_eq!(m.prefix_queried_tokens.load(Ordering::Relaxed), 10);
+        let queried = m.prefix_queried_tokens.load(Ordering::Relaxed);
+        let hits = m.prefix_hit_tokens.load(Ordering::Relaxed);
+        let ratio = hits as f64 / queried as f64;
+        assert!((ratio - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn timeout_records_model_failure_once() {
+        use crate::metrics::MetricsRegistry;
+        let metrics = ServerMetrics::default();
+        let registry = MetricsRegistry::default();
+        record_timeout_metrics(&metrics, &registry, "m");
+        assert_eq!(metrics.requests_timed_out.load(Ordering::Relaxed), 1);
+        let entries = registry.snapshot_models();
+        let m = entries.iter().find(|(id, _)| id == "m").unwrap().1.clone();
+        assert_eq!(m.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(m.requests_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(m.requests_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn infill_records_e2e_and_queue_histograms() {
+        use crate::metrics::MetricsRegistry;
+        let registry = MetricsRegistry::default();
+        let st = stats(8, 2);
+        registry.record_generation_with_elapsed("m", &st, Some(0.25), 8);
+        let entries = registry.snapshot_models();
+        let m = entries.iter().find(|(id, _)| id == "m").unwrap().1.clone();
+        assert_eq!(m.e2e_latency.count(), 1);
+        assert_eq!(m.queue_time.count(), 1);
+        assert_eq!(m.prefix_queried_tokens.load(Ordering::Relaxed), 8);
     }
 }

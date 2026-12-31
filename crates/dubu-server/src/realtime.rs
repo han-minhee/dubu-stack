@@ -713,6 +713,8 @@ async fn handle_response_create(
     let prompt_ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
+    let prefix_eligible =
+        engine.prefix_cache_eligible(prompt_ids.len(), params.lora_adapter.as_deref());
     let reservation =
         match crate::handlers::reserve_kv_pages_async(state, &engine, prompt_ids.len(), &params)
             .await
@@ -843,7 +845,7 @@ async fn handle_response_create(
                 _ = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
                     cancel_loop.store(true, Ordering::Relaxed);
-                    state_ref.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    state_ref.record_timeout(&model_id);
                     send_error(&out_tx_task, "timeout_error", "request_timeout", "request timed out").await;
                     break;
                 }
@@ -957,7 +959,11 @@ async fn handle_response_create(
         };
         let stats_val = match tokio::time::timeout_at(deadline, stats_rx).await {
             Ok(Ok(Ok(s))) => {
-                state_ref.metrics_registry.record_generation(&model_id, &s);
+                state_ref.metrics_registry.record_generation(
+                    &model_id,
+                    &s,
+                    if prefix_eligible { s.prompt_tokens } else { 0 },
+                );
                 serde_json::to_value(s).unwrap_or(Value::Null)
             }
             _ => Value::Null,

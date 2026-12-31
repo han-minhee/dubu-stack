@@ -82,7 +82,7 @@ pub(super) fn worker_loop(
             let avail = max_batch.saturating_sub(reserved_slots);
             let Some(pick_idx) = select_next_pending_index(
                 &pending,
-                &prefix_hints,
+                &mut prefix_hints,
                 block_size,
                 &opts,
                 avail,

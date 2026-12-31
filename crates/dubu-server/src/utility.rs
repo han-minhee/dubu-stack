@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::State;
@@ -205,6 +206,7 @@ pub(crate) async fn infill_handler(
     State(state): State<Arc<ServerState>>,
     Json(req): Json<InfillReq>,
 ) -> Response {
+    let req_started = Instant::now();
     let permit = match state.acquire_request_slot_async().await {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -252,6 +254,7 @@ pub(crate) async fn infill_handler(
     let ids = engine
         .tokenizer
         .encode(&combined, engine.tokenizer.add_bos_token);
+    let prefix_eligible = engine.prefix_cache_eligible(ids.len(), params.lora_adapter.as_deref());
     let reservation = if params.kv_compaction.mode == KvCompactionMode::Off {
         let required = ids.len().max(1).saturating_add(params.max_tokens);
         if required > engine.max_context_len() {
@@ -338,7 +341,7 @@ pub(crate) async fn infill_handler(
                     }
                     _ = tokio::time::sleep_until(deadline) => {
                         cancel.store(true, Ordering::Relaxed);
-                        state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                        state.record_timeout(&model_id);
                         let _ = ev_tx.send(Ok(Event::default().data(json!({
                             "content": "", "stop": true, "error": "request timed out"
                         }).to_string()))).await;
@@ -377,19 +380,68 @@ pub(crate) async fn infill_handler(
                     }
                 }
             }
-            if let Ok(Ok(Ok(stats))) = tokio::time::timeout_at(deadline, stats_rx).await {
-                state.metrics_registry.record_generation(&model_id, &stats);
-                let _ = ev_tx
-                    .send(Ok(Event::default().data(
-                        json!({
-                            "content": "",
-                            "stop": true,
-                            "stopped_limit": !hit_stop && stats.generated_tokens >= max_tokens,
-                            "timings": build_timings_json(&stats),
-                        })
-                        .to_string(),
-                    )))
-                    .await;
+            match tokio::time::timeout_at(deadline, stats_rx).await {
+                Ok(Ok(Ok(stats))) => {
+                    state.metrics_registry.record_generation_with_elapsed(
+                        &model_id,
+                        &stats,
+                        Some(req_started.elapsed().as_secs_f64()),
+                        if prefix_eligible {
+                            stats.prompt_tokens
+                        } else {
+                            0
+                        },
+                    );
+                    let _ = ev_tx
+                        .send(Ok(Event::default().data(
+                            json!({
+                                "content": "",
+                                "stop": true,
+                                "stopped_limit": !hit_stop && stats.generated_tokens >= max_tokens,
+                                "timings": build_timings_json(&stats),
+                            })
+                            .to_string(),
+                        )))
+                        .await;
+                }
+                Ok(Ok(Err(err))) => {
+                    let _ = ev_tx
+                        .send(Ok(Event::default().data(
+                            json!({
+                                "content": "",
+                                "stop": true,
+                                "error": err,
+                            })
+                            .to_string(),
+                        )))
+                        .await;
+                }
+                Ok(Err(_)) => {
+                    let _ = ev_tx
+                        .send(Ok(Event::default().data(
+                            json!({
+                                "content": "",
+                                "stop": true,
+                                "error": "generation stats channel closed",
+                            })
+                            .to_string(),
+                        )))
+                        .await;
+                }
+                Err(_) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    state.record_timeout(&model_id);
+                    let _ = ev_tx
+                        .send(Ok(Event::default().data(
+                            json!({
+                                "content": "",
+                                "stop": true,
+                                "error": "request timed out",
+                            })
+                            .to_string(),
+                        )))
+                        .await;
+                }
             }
         });
         return Sse::new(ReceiverStream(ev_rx))
@@ -399,9 +451,18 @@ pub(crate) async fn infill_handler(
 
     let _permits = (permit, reservation);
     let _in_flight = state.enter_request();
-    match run_token_generation_with_timeout(&state, engine, batcher, ids, params).await {
+    match run_token_generation_with_timeout(&state, engine, batcher, &model_id, ids, params).await {
         Ok((raw_text, _out_ids, stats)) => {
-            state.metrics_registry.record_generation(&model_id, &stats);
+            state.metrics_registry.record_generation_with_elapsed(
+                &model_id,
+                &stats,
+                Some(req_started.elapsed().as_secs_f64()),
+                if prefix_eligible {
+                    stats.prompt_tokens
+                } else {
+                    0
+                },
+            );
             let (text, hit_stop) = apply_stop_strings(&raw_text, &stops);
             Json(json!({
                 "model": model_id,

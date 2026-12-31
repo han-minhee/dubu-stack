@@ -333,6 +333,8 @@ pub(crate) async fn responses_handler(
     let prompt_ids = engine
         .tokenizer
         .encode(&prompt, engine.tokenizer.add_bos_token);
+    let prefix_eligible =
+        engine.prefix_cache_eligible(prompt_ids.len(), params.lora_adapter.as_deref());
     let reservation = match reserve_kv_pages_async(&state, &engine, prompt_ids.len(), &params).await
     {
         Ok(r) => r,
@@ -363,12 +365,19 @@ pub(crate) async fn responses_handler(
     let _permits = (permit, reservation);
     let _in_flight = state.enter_request();
     let engine_for_decode = Arc::clone(&engine);
-    match run_token_generation_with_timeout(&state, engine, batcher, prompt_ids, params).await {
+    match run_token_generation_with_timeout(&state, engine, batcher, &model_id, prompt_ids, params)
+        .await
+    {
         Ok((raw_text, out_ids, stats)) => {
             state.metrics_registry.record_generation_with_elapsed(
                 &model_id,
                 &stats,
                 Some(req_started.elapsed().as_secs_f64()),
+                if prefix_eligible {
+                    stats.prompt_tokens
+                } else {
+                    0
+                },
             );
             let now = epoch_secs();
             let resp_id = format!("resp_dubu_{}", Uuid::new_v4().simple());
@@ -542,6 +551,8 @@ fn stream_responses_sse(
     let state_err = Arc::clone(&state);
     let model_err = model_id.clone();
     let decoder = use_reasoning.then(|| Arc::clone(&engine));
+    let prefix_eligible =
+        engine.prefix_cache_eligible(prompt_ids.len(), params.lora_adapter.as_deref());
     let in_flight = state.enter_request();
     let deadline = tokio::time::Instant::now() + state.request_timeout();
 
@@ -673,7 +684,7 @@ fn stream_responses_sse(
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     cancel.store(true, Ordering::Relaxed);
-                    state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    state.record_timeout(&model_id);
                     let failed = timeout_failed_response_body(&resp_id, now, &model_id);
                     if store {
                         state.update_stored_response(&resp_id, failed.clone(), messages.clone());
@@ -966,7 +977,7 @@ fn stream_responses_sse(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.store(true, Ordering::Relaxed);
-                state.metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                state.record_timeout(&model_id);
                 let failed = timeout_failed_response_body(&resp_id, now, &model_id);
                 if store {
                     state.update_stored_response(&resp_id, failed.clone(), messages.clone());
@@ -983,6 +994,11 @@ fn stream_responses_sse(
                     &model_id,
                     &stats,
                     Some(req_started.elapsed().as_secs_f64()),
+                    if prefix_eligible {
+                        stats.prompt_tokens
+                    } else {
+                        0
+                    },
                 );
                 let st = if !stopped_by_seq && stats.generated_tokens >= max_tokens {
                     "incomplete"
