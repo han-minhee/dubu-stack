@@ -54,13 +54,18 @@ pub(in super::super) fn load_1d_or_matrix_opt(
     let info = gguf.tensor_info(name)?;
     if info.dims.len() == 1 {
         let v = read_f32_vector(gguf, name)?;
-        let cols = v.len().max(h);
+        if v.len() != h {
+            return Err(ModelError::Unsupported(format!(
+                "1D tensor {name} length {} does not match hidden size {h}",
+                v.len()
+            )));
+        }
         *bytes += (v.len() * 4) as u64;
         let words: Vec<u32> = v.iter().map(|f| f.to_bits()).collect();
         Ok(Some(WeightMatrix::F32 {
             buf: dev.create_u32(&words),
             rows: 1,
-            cols,
+            cols: h,
         }))
     } else {
         load_opt_matrix(dev, gguf, name, opts, bytes)
@@ -226,18 +231,29 @@ pub(in super::super) fn try_concat_q8_0_soa_rows(
                 scales_per_row_u32: b_sstride,
             },
         ) if a_cols == b_cols && a_qstride == b_qstride && a_sstride == b_sstride => {
+            let a_q_len = a_rows.checked_mul(*a_qstride)?;
+            let a_sc_len = a_rows.checked_mul(*a_sstride)?;
+            let b_q_len = b_rows.checked_mul(*b_qstride)?;
+            let b_sc_len = b_rows.checked_mul(*b_sstride)?;
+            let rows = a_rows.checked_add(*b_rows)?;
             let mut qs_all = dev.read_u32(a_qs).ok()?;
-            qs_all.truncate(a_rows * a_qstride);
+            if qs_all.len() < a_q_len {
+                return None;
+            }
+            qs_all.truncate(a_q_len);
             let b_qs_v = dev.read_u32(b_qs).ok()?;
-            qs_all.extend_from_slice(&b_qs_v[..b_rows * b_qstride]);
+            qs_all.extend_from_slice(b_qs_v.get(..b_q_len)?);
             let mut sc_all = dev.read_u32(a_sc).ok()?;
-            sc_all.truncate(a_rows * a_sstride);
+            if sc_all.len() < a_sc_len {
+                return None;
+            }
+            sc_all.truncate(a_sc_len);
             let b_sc_v = dev.read_u32(b_sc).ok()?;
-            sc_all.extend_from_slice(&b_sc_v[..b_rows * b_sstride]);
+            sc_all.extend_from_slice(b_sc_v.get(..b_sc_len)?);
             Some(WeightMatrix::Q8_0SoA {
                 qs: dev.create_u32(&qs_all),
                 scales: dev.create_u32(&sc_all),
-                rows: a_rows + b_rows,
+                rows,
                 cols: *a_cols,
                 qs_row_stride_u32: *a_qstride,
                 scales_per_row_u32: *a_sstride,
@@ -265,13 +281,19 @@ pub(in super::super) fn try_concat_f32_rows(
                 cols: b_cols,
             },
         ) if a_cols == b_cols && *b_rows == 1 => {
+            let a_len = a_rows.checked_mul(*a_cols)?;
+            let b_len = b_rows.checked_mul(*b_cols)?;
+            let rows = a_rows.checked_add(*b_rows)?;
             let mut all = dev.read_f32(a_buf).ok()?;
-            all.truncate(a_rows * a_cols);
+            if all.len() < a_len {
+                return None;
+            }
+            all.truncate(a_len);
             let b_f = dev.read_f32(b_buf).ok()?;
-            all.extend_from_slice(&b_f[..b_rows * b_cols]);
+            all.extend_from_slice(b_f.get(..b_len)?);
             Some(WeightMatrix::F32 {
                 buf: dev.create_f32(&all),
-                rows: a_rows + b_rows,
+                rows,
                 cols: *a_cols,
             })
         }

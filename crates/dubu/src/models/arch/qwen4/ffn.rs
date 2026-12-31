@@ -330,18 +330,6 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
         {
             return None;
         }
-        if !ffn.router_has_shared_gate
-            && !sh_gate_fused_in_router
-            && let Some(gi) = &sh.gate_inp
-        {
-            gi.linear(
-                dev,
-                &scratch.q4_cur,
-                &scratch.q4_moe_sh_gate,
-                &scratch.partial_scratch,
-                batch,
-            );
-        }
         let sh_w = crate::models::npu_bridge::prepare_shared_expert_weights(
             dev, n, &sh.gate, &sh.up, &sh.down,
         )?;
@@ -421,17 +409,7 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                     );
                 }
             } else if let Some(n) = shared_npu
-                && (n.should_parallel_split_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    sh.gate.rows(),
-                    sh.gate.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    sh.gate.rows(),
-                    sh.gate.cols(),
-                ))
+                && crate::models::npu_bridge::will_dispatch_pair_npu(Some(n), &sh.up, batch)
             {
                 n.record_shared_expert_op();
                 crate::models::npu_bridge::linear_pair_gpu_npu(
@@ -3009,6 +2987,18 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
             handle.join().ok().flatten()
         });
         if let Some(sh_host) = sh_res {
+            if !ffn.router_has_shared_gate
+                && !sh_gate_fused_in_router
+                && let Some(gi) = &sh.gate_inp
+            {
+                gi.linear(
+                    dev,
+                    &scratch.q4_cur,
+                    &scratch.q4_moe_sh_gate,
+                    &scratch.partial_scratch,
+                    batch,
+                );
+            }
             let n_write = sh_host.len().min(scratch.q4_moe_sh_out.len);
             dev.write_f32_inplace(&scratch.q4_moe_sh_out, &sh_host[..n_write]);
             if ffn.router_has_shared_gate || sh.gate_inp.is_some() {

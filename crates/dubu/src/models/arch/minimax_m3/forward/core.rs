@@ -247,29 +247,8 @@ pub(crate) fn gpu_forward_minimax_m3_core(
         }
         let mut normed_q8_ready = false;
         if !attn_fwht_q8_alt_ready
-            && npu_prefill.is_some_and(|n| {
-                n.should_parallel_split_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    layer.wk.rows(),
-                    layer.wk.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    layer.wq.rows(),
-                    layer.wq.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    layer.wk.rows(),
-                    layer.wk.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    layer.wv.rows(),
-                    layer.wv.cols(),
-                )
-            })
+            && (crate::models::npu_bridge::will_dispatch_weight_npu(npu_prefill, &layer.wq, batch)
+                || crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, &layer.wv, batch))
         {
             layer.wq.linear_maybe_npu(
                 dev,
@@ -1094,7 +1073,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
             } else {
                 &scratch.x
             };
-            if npu_prefill.is_some() {
+            if crate::models::npu_bridge::will_dispatch_weight_npu(npu_prefill, &layer.wo, batch) {
                 layer.wo.linear_maybe_npu(
                     dev,
                     npu_prefill,
@@ -1337,19 +1316,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
         match &layer.ffn {
             MiniMaxM3FfnWeights::Dense { gate, up, down } => {
                 let t_sh = Instant::now();
-                if npu_prefill.is_some_and(|n| {
-                    n.should_parallel_split_gemm(
-                        crate::core::DType::F16,
-                        batch,
-                        gate.rows(),
-                        gate.cols(),
-                    ) || n.should_offload_prefill_gemm(
-                        crate::core::DType::F16,
-                        batch,
-                        gate.rows(),
-                        gate.cols(),
-                    )
-                }) {
+                if crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, up, batch) {
                     crate::models::npu_bridge::linear_pair_gpu_npu(
                         dev,
                         npu_prefill,
@@ -1533,17 +1500,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
                 let has_shared =
                     if let (Some(sg), Some(su), Some(sd)) = (shared_gate, shared_up, shared_down) {
                         if let Some(n) = npu_prefill
-                            && (n.should_parallel_split_gemm(
-                                crate::core::DType::F16,
-                                batch,
-                                sg.rows(),
-                                sg.cols(),
-                            ) || n.should_offload_prefill_gemm(
-                                crate::core::DType::F16,
-                                batch,
-                                sg.rows(),
-                                sg.cols(),
-                            ))
+                            && crate::models::npu_bridge::will_dispatch_pair_npu(Some(n), su, batch)
                         {
                             n.record_shared_expert_op();
                             crate::models::npu_bridge::linear_pair_gpu_npu(
@@ -2348,6 +2305,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
             batch * h,
         )?;
         seq.seq_len = total_tokens;
+        seq.token_history.truncate(start_pos);
         seq.token_history.extend_from_slice(tokens);
         if let Some(p) = profile.as_deref_mut() {
             let _ = dev.sync();
@@ -2489,6 +2447,7 @@ pub(crate) fn gpu_forward_minimax_m3_core(
     }
 
     seq.seq_len = total_tokens;
+    seq.token_history.truncate(start_pos);
     seq.token_history.extend_from_slice(tokens);
 
     if let Some(p) = profile {

@@ -4,12 +4,62 @@ use crate::kv::{PagedKvCache, SequenceKv};
 use crate::models::arch::{
     PackedMoeProj, compute_ngram_hash_indices, copy_slice, cpu_sigmoid, split_deltanet_qkv,
 };
-use crate::models::config::{ModelConfig, Result};
+use crate::models::config::{ModelConfig, ModelError, Result};
 use crate::models::dist::DistContext;
 use crate::models::lora::LoraRuntimeContext;
 use crate::models::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use std::time::Instant;
+
+#[allow(clippy::too_many_arguments)]
+fn host_deltanet_gates(
+    dev: &Device,
+    ba_buf: &GpuBuffer,
+    ssm_dt: &GpuBuffer,
+    ssm_a: &GpuBuffer,
+    batch: usize,
+    nvh: usize,
+    ba_off: usize,
+    ba_str: usize,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let slots = batch
+        .checked_mul(nvh)
+        .ok_or_else(|| ModelError::Unsupported("deltanet gate slot overflow".into()))?;
+    if batch == 0 || nvh == 0 {
+        return Ok((vec![0.0f32; slots], vec![0.0f32; slots]));
+    }
+    let needed_ba = batch
+        .checked_sub(1)
+        .and_then(|last| {
+            last.checked_mul(ba_str)
+                .and_then(|v| v.checked_add(ba_off))
+                .and_then(|v| v.checked_add(nvh.checked_mul(2)?))
+        })
+        .ok_or_else(|| ModelError::Unsupported("deltanet gate index overflow".into()))?;
+    let ba_host = dev.read_f32(ba_buf)?;
+    let dt_host = dev.read_f32(ssm_dt)?;
+    let sa_host = dev.read_f32(ssm_a)?;
+    if ba_host.len() < needed_ba || dt_host.len() < nvh || sa_host.len() < nvh {
+        return Err(ModelError::Unsupported(format!(
+            "deltanet gate host buffers too small: ba={} < {needed_ba}, dt={} < {nvh}, sa={} < {nvh}",
+            ba_host.len(),
+            dt_host.len(),
+            sa_host.len(),
+        )));
+    }
+    let mut b_h = vec![0.0f32; slots];
+    let mut g_h = vec![0.0f32; slots];
+    for t in 0..batch {
+        let row_off = t * ba_str + ba_off;
+        for vh in 0..nvh {
+            b_h[t * nvh + vh] = cpu_sigmoid(ba_host[row_off + vh]);
+            let ain = ba_host[row_off + nvh + vh] + dt_host[vh];
+            let sp = ain.max(0.0) + (1.0 + (-ain.abs()).exp()).ln();
+            g_h[t * nvh + vh] = sp * sa_host[vh];
+        }
+    }
+    Ok((b_h, g_h))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gpu_forward_qwen4_core(
@@ -227,8 +277,9 @@ pub(crate) fn gpu_forward_qwen4_core(
                 if let Some(existing) = seqs[0].indexer_k_raw.get(&il) {
                     if existing.len < needed_raw {
                         let grown = dev.empty_f32(alloc_raw);
-                        if start_pos > 0 {
-                            copy_slice(dev, existing, &grown, 0, 0, start_pos * idx_dim);
+                        let copy_len = start_pos.saturating_mul(idx_dim).min(existing.len);
+                        if copy_len > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, copy_len);
                         }
                         seqs[0].indexer_k_raw.insert(il, grown);
                         idx_reallocated = true;
@@ -244,8 +295,9 @@ pub(crate) fn gpu_forward_qwen4_core(
                 if let Some(existing) = seqs[0].indexer_k_pool.get(&il) {
                     if existing.len < needed_pools {
                         let grown = dev.empty_f32(alloc_pools);
-                        if done > 0 {
-                            copy_slice(dev, existing, &grown, 0, 0, done * idx_dim);
+                        let copy_len = done.saturating_mul(idx_dim).min(existing.len);
+                        if copy_len > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, copy_len);
                         }
                         seqs[0].indexer_k_pool.insert(il, grown);
                         idx_reallocated = true;
@@ -375,7 +427,8 @@ pub(crate) fn gpu_forward_qwen4_core(
                             xn_r: &mut bool,
                             xn_f: &mut bool,
                             xn_ff: &mut bool,
-                            xn_s: &mut bool| {
+                            xn_s: &mut bool|
+     -> Result<()> {
         let layer = &weights.layers[local_il];
         let il = weights.layer_offset + local_il;
         let mut xn_ready = *xn_r;
@@ -1351,24 +1404,13 @@ pub(crate) fn gpu_forward_qwen4_core(
                                 && scratch.q4_dn_q.len.is_multiple_of(4)
                                 && scratch.q4_dn_k.len.is_multiple_of(4)));
                     if !use_fused_step_128 && has_ba {
-                        let ba_host = dev.read_f32(ba_buf).unwrap_or_default();
-                        let dt_host = dev.read_f32(ssm_dt).unwrap_or_default();
-                        let sa_host = dev.read_f32(ssm_a).unwrap_or_default();
-                        let mut b_h = vec![0.0f32; batch * nvh];
-                        let mut g_h = vec![0.0f32; batch * nvh];
-                        for t in 0..batch {
-                            let row_off = t * ba_str + ba_off;
-                            for vh in 0..nvh {
-                                b_h[t * nvh + vh] = cpu_sigmoid(ba_host[row_off + vh]);
-                                let ain = ba_host[row_off + nvh + vh] + dt_host[vh];
-                                let sp = ain.max(0.0) + (1.0 + (-ain.abs()).exp()).ln();
-                                g_h[t * nvh + vh] = sp * sa_host[vh];
-                            }
-                        }
+                        let (b_h, g_h) = host_deltanet_gates(
+                            dev, ba_buf, ssm_dt, ssm_a, batch, nvh, ba_off, ba_str,
+                        )?;
                         let gb = dev.create_f32(&b_h);
                         let gg = dev.create_f32(&g_h);
-                        copy_slice(dev, &gb, &scratch.q4_dn_beta, 0, 0, batch * nvh);
-                        copy_slice(dev, &gg, &scratch.q4_dn_g, 0, 0, batch * nvh);
+                        copy_slice(dev, &gb, &scratch.q4_dn_beta, 0, 0, b_h.len());
+                        copy_slice(dev, &gg, &scratch.q4_dn_g, 0, 0, g_h.len());
                     }
                     for s in seqs.iter_mut() {
                         s.ssm_states
@@ -1597,24 +1639,13 @@ pub(crate) fn gpu_forward_qwen4_core(
                                     && scratch.q4_dn_k.len.is_multiple_of(4)
                                     && sstate.len.is_multiple_of(4)));
                         if !use_fused_step_128 && has_ba {
-                            let ba_host = dev.read_f32(ba_buf).unwrap_or_default();
-                            let dt_host = dev.read_f32(ssm_dt).unwrap_or_default();
-                            let sa_host = dev.read_f32(ssm_a).unwrap_or_default();
-                            let mut b_h = vec![0.0f32; batch * nvh];
-                            let mut g_h = vec![0.0f32; batch * nvh];
-                            for t in 0..batch {
-                                let row_off = t * ba_str + ba_off;
-                                for vh in 0..nvh {
-                                    b_h[t * nvh + vh] = cpu_sigmoid(ba_host[row_off + vh]);
-                                    let ain = ba_host[row_off + nvh + vh] + dt_host[vh];
-                                    let sp = ain.max(0.0) + (1.0 + (-ain.abs()).exp()).ln();
-                                    g_h[t * nvh + vh] = sp * sa_host[vh];
-                                }
-                            }
+                            let (b_h, g_h) = host_deltanet_gates(
+                                dev, ba_buf, ssm_dt, ssm_a, batch, nvh, ba_off, ba_str,
+                            )?;
                             let gb = dev.create_f32(&b_h);
                             let gg = dev.create_f32(&g_h);
-                            copy_slice(dev, &gb, &scratch.q4_dn_beta, 0, 0, batch * nvh);
-                            copy_slice(dev, &gg, &scratch.q4_dn_g, 0, 0, batch * nvh);
+                            copy_slice(dev, &gb, &scratch.q4_dn_beta, 0, 0, b_h.len());
+                            copy_slice(dev, &gg, &scratch.q4_dn_g, 0, 0, g_h.len());
                         }
                         for step in 0..batch {
                             if use_fused_step_128 {
@@ -1819,20 +1850,9 @@ pub(crate) fn gpu_forward_qwen4_core(
                         );
                     } else {
                         if has_ba {
-                            let ba_host = dev.read_f32(ba_buf).unwrap_or_default();
-                            let dt_host = dev.read_f32(ssm_dt).unwrap_or_default();
-                            let sa_host = dev.read_f32(ssm_a).unwrap_or_default();
-                            let mut b_h = vec![0.0f32; batch * nvh];
-                            let mut g_h = vec![0.0f32; batch * nvh];
-                            for t in 0..batch {
-                                let row_off = t * ba_str + ba_off;
-                                for vh in 0..nvh {
-                                    b_h[t * nvh + vh] = cpu_sigmoid(ba_host[row_off + vh]);
-                                    let ain = ba_host[row_off + nvh + vh] + dt_host[vh];
-                                    let sp = ain.max(0.0) + (1.0 + (-ain.abs()).exp()).ln();
-                                    g_h[t * nvh + vh] = sp * sa_host[vh];
-                                }
-                            }
+                            let (b_h, g_h) = host_deltanet_gates(
+                                dev, ba_buf, ssm_dt, ssm_a, batch, nvh, ba_off, ba_str,
+                            )?;
                             let gb = dev.create_f32(&b_h);
                             let gg = dev.create_f32(&g_h);
                             deltanet::gated_delta_rule_step(
@@ -2645,6 +2665,7 @@ pub(crate) fn gpu_forward_qwen4_core(
         *xn_f = xn_fwht_q8_ready;
         *xn_ff = xn_f32_fwht_ready;
         *xn_s = xn_slim_ready;
+        Ok(())
     };
 
     let run_output_hc_and_lm_head_b1 = |scratch: &mut ExecutionScratch, xn_is_ready: bool| {
@@ -2882,7 +2903,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                         &mut cur_fwht,
                         &mut cur_f32_fwht,
                         &mut cur_slim,
-                    );
+                    )?;
                 }
                 if run_lm_head {
                     run_output_hc_and_lm_head_b1(scratch, cur_xn);
@@ -2978,7 +2999,7 @@ pub(crate) fn gpu_forward_qwen4_core(
                             &mut cur_fwht,
                             &mut cur_f32_fwht,
                             &mut cur_slim,
-                        );
+                        )?;
                     }
                     Ok((cur_xn, cur_fwht, cur_f32_fwht, cur_slim))
                 },
@@ -3013,7 +3034,7 @@ pub(crate) fn gpu_forward_qwen4_core(
             &mut xn_fwht_q8_ready,
             &mut xn_f32_fwht_ready,
             &mut xn_slim_ready,
-        );
+        )?;
 
         let is_qsa = matches!(&layer.attn, Qwen4AttnWeights::Qsa { .. });
         let layer_kind = if is_qsa {

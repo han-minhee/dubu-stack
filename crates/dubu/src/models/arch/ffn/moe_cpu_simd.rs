@@ -2165,25 +2165,29 @@ pub fn try_eval_host_spilled_moe_cpu(
         || up.rows_per_expert != d_ff
         || down.cols != d_ff
         || down.rows_per_expert != in_dim
+        || gate.n_experts != up.n_experts
+        || gate.n_experts != down.n_experts
     {
         return None;
     }
-    if x.len() < batch * in_dim || top_idx.len() < batch * k || top_w.len() < batch * k {
+    let batch_in_dim = batch.checked_mul(in_dim)?;
+    let batch_k = batch.checked_mul(k)?;
+    if x.len() < batch_in_dim || top_idx.len() < batch_k || top_w.len() < batch_k {
         return None;
     }
 
     let stage1_needs_fwht = gate.layout.expects_fwht_input() || up.layout.expects_fwht_input();
     let down_needs_fwht = down.layout.expects_fwht_input();
     let x_rot = if stage1_needs_fwht {
-        let mut r = x[..batch * in_dim].to_vec();
+        let mut r = x[..batch_in_dim].to_vec();
         fwht_blocks32(&mut r).ok()?;
         Some(r)
     } else {
         None
     };
 
-    let n_experts = gate.n_experts.max(up.n_experts).max(down.n_experts);
-    let n_slots = batch * k;
+    let n_experts = gate.n_experts;
+    let n_slots = batch_k;
 
     // Zero-grouping fast path for single-token decode.
     if batch == 1 {
@@ -2343,7 +2347,7 @@ pub fn try_eval_host_spilled_moe_cpu(
     }
 
     // Deterministic accumulation order across `(token, slot)`.
-    let mut out = vec![0.0f32; batch * in_dim];
+    let mut out = vec![0.0f32; batch_in_dim];
     for t in 0..batch {
         let dst = &mut out[t * in_dim..(t + 1) * in_dim];
         for s in 0..k {

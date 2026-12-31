@@ -108,10 +108,8 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
         }
     } else if let Some(n) = npu_prefill
         && !cur_fwht_q8_1_ready
-        && (n.should_parallel_split_gemm(crate::core::DType::F16, batch, wv.rows(), wv.cols())
-            || n.should_offload_prefill_gemm(crate::core::DType::F16, batch, wq.rows(), wq.cols())
-            || n.should_offload_prefill_gemm(crate::core::DType::F16, batch, wk.rows(), wk.cols())
-            || n.should_offload_prefill_gemm(crate::core::DType::F16, batch, wv.rows(), wv.cols()))
+        && (crate::models::npu_bridge::will_dispatch_weight_npu(Some(n), wq, batch)
+            || crate::models::npu_bridge::will_dispatch_pair_npu(Some(n), wv, batch))
     {
         wq.linear_maybe_npu(
             dev,
@@ -487,8 +485,9 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 if let Some(existing) = s.indexer_k_raw.get(&layer_idx) {
                     if existing.len < needed_raw {
                         let grown = dev.empty_f32(alloc_raw);
-                        if s_pos > 0 {
-                            copy_slice(dev, existing, &grown, 0, 0, s_pos * idx_dim);
+                        let copy_len = s_pos.saturating_mul(idx_dim).min(existing.len);
+                        if copy_len > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, copy_len);
                         }
                         s.indexer_k_raw.insert(layer_idx, grown);
                     }
@@ -513,8 +512,9 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 if let Some(existing) = s.indexer_k_pool.get(&layer_idx) {
                     if existing.len < needed_pools {
                         let grown = dev.empty_f32(alloc_pools);
-                        if done > 0 {
-                            copy_slice(dev, existing, &grown, 0, 0, done * idx_dim);
+                        let copy_len = done.saturating_mul(idx_dim).min(existing.len);
+                        if copy_len > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, copy_len);
                         }
                         s.indexer_k_pool.insert(layer_idx, grown);
                     }
@@ -776,8 +776,9 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 if let Some(existing) = seq.indexer_k_raw.get(&layer_idx) {
                     if existing.len < needed_raw {
                         let grown = dev.empty_f32(alloc_raw);
-                        if start_pos > 0 {
-                            copy_slice(dev, existing, &grown, 0, 0, start_pos * idx_dim);
+                        let copy_len = start_pos.saturating_mul(idx_dim).min(existing.len);
+                        if copy_len > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, copy_len);
                         }
                         seq.indexer_k_raw.insert(layer_idx, grown);
                     }
@@ -803,8 +804,9 @@ pub(super) fn gpu_run_qsa_layer_into_scratch(
                 if let Some(existing) = seq.indexer_k_pool.get(&layer_idx) {
                     if existing.len < needed_pools {
                         let grown = dev.empty_f32(alloc_pools);
-                        if done > 0 {
-                            copy_slice(dev, existing, &grown, 0, 0, done * idx_dim);
+                        let copy_len = done.saturating_mul(idx_dim).min(existing.len);
+                        if copy_len > 0 {
+                            copy_slice(dev, existing, &grown, 0, 0, copy_len);
                         }
                         seq.indexer_k_pool.insert(layer_idx, grown);
                     }

@@ -439,14 +439,7 @@ pub fn gpu_forward_ffn_with_npu(
                     )
                 {
                     done = true;
-                } else if parallel_split
-                    || n.should_offload_prefill_gemm(
-                        crate::core::DType::F16,
-                        batch,
-                        gate.rows(),
-                        gate.cols(),
-                    )
-                {
+                } else if crate::models::npu_bridge::will_dispatch_pair_npu(Some(n), up, batch) {
                     let g_buf = scratch.gate.clone();
                     let u_buf = scratch.up.clone();
                     crate::models::npu_bridge::linear_pair_gpu_npu(
