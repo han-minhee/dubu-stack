@@ -24,7 +24,7 @@ const DEFAULT_MR_BYTES: usize = 48 * 1024 * 1024;
 const CTRL_TAG_BASE: u64 = 0x554D_4100_0000_0000;
 const STANDING_IMM_RECVS: u32 = 6;
 const STANDING_IMM_REFILL_AT: u32 = 3;
-const DEFAULT_SPIN_US: u64 = 100;
+const DEFAULT_SPIN_US: u64 = 2_000;
 const DEFAULT_IDLE_SLEEP_US: u64 = 500;
 const MAX_SPIN_US: u64 = 50_000;
 const MAX_IDLE_SLEEP_US: u64 = 10_000;
@@ -585,14 +585,14 @@ mod tests {
 
     #[test]
     fn poll_backoff_defaults_escalate_and_cap() {
-        assert_eq!(parse_micros(None, DEFAULT_SPIN_US, 0, MAX_SPIN_US), 100);
+        assert_eq!(parse_micros(None, DEFAULT_SPIN_US, 0, MAX_SPIN_US), 2_000);
         assert_eq!(
             parse_micros(Some("250"), DEFAULT_SPIN_US, 0, MAX_SPIN_US),
             250
         );
         assert_eq!(
             parse_micros(Some("bad"), DEFAULT_SPIN_US, 0, MAX_SPIN_US),
-            100
+            2_000
         );
         assert_eq!(
             parse_micros(Some("999999"), DEFAULT_SPIN_US, 0, MAX_SPIN_US),
@@ -605,19 +605,19 @@ mod tests {
 
         let budget = Duration::from_micros(DEFAULT_SPIN_US);
         assert_eq!(
-            escalating_backoff(Duration::from_micros(99), budget),
+            escalating_backoff(Duration::from_micros(1_999), budget),
             BackoffAction::Spin
         );
         assert_eq!(
-            escalating_backoff(Duration::from_micros(100), budget),
+            escalating_backoff(Duration::from_micros(2_000), budget),
             BackoffAction::Yield
         );
         assert_eq!(
-            escalating_backoff(Duration::from_micros(150), budget),
+            escalating_backoff(Duration::from_micros(2_050), budget),
             BackoffAction::Sleep(Duration::from_micros(50))
         );
         assert_eq!(
-            escalating_backoff(Duration::from_millis(2), budget),
+            escalating_backoff(Duration::from_millis(4), budget),
             BackoffAction::Sleep(Duration::from_micros(200))
         );
         assert_eq!(
