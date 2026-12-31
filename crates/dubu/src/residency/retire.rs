@@ -128,15 +128,28 @@ impl RetireQueue {
         let mut stats = ReclaimStats::default();
         self.deferred_scratch.clear();
         while let Some(Reverse(slot)) = self.heap.pop() {
-            if slot.is_reclaimable(hal) {
-                if slot.owns_pool_slot {
-                    let _ = alloc.free_slot(slot.domain, slot.byte_offset, slot.len);
-                }
-                ledger.release_physical_alias(slot.phys_alloc_id, slot.domain);
-                stats.reclaimed_slots += 1;
-                stats.reclaimed_bytes = stats.reclaimed_bytes.saturating_add(slot.len);
-            } else {
+            if !slot.is_reclaimable(hal) {
                 self.deferred_scratch.push(Reverse(slot));
+                continue;
+            }
+            if slot.owns_pool_slot {
+                // Keep the physical pool slot until every live alias reservation has retired.
+                if ledger.physical_alias_refcount(slot.phys_alloc_id) > 1 {
+                    self.deferred_scratch.push(Reverse(slot));
+                    continue;
+                }
+                if alloc
+                    .free_slot(slot.domain, slot.byte_offset, slot.len)
+                    .is_err()
+                {
+                    self.deferred_scratch.push(Reverse(slot));
+                    continue;
+                }
+            }
+            ledger.release_physical_alias(slot.phys_alloc_id, slot.domain);
+            stats.reclaimed_slots += 1;
+            if slot.owns_pool_slot {
+                stats.reclaimed_bytes = stats.reclaimed_bytes.saturating_add(slot.len);
             }
         }
         for item in self.deferred_scratch.drain(..) {

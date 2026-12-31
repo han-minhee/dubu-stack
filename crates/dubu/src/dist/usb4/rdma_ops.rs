@@ -66,15 +66,14 @@ impl Usb4Inner {
             return Ok(());
         }
         let p = self.peer(1 - self.rank)?;
-        let prev = p.posted_imm_recvs.fetch_sub(1, Ordering::Relaxed);
-        let rem = prev.saturating_sub(1);
-        if rem > self.standing_imm_refill_at {
-            return Ok(());
-        }
         let _op = self
             .op_lock
             .lock()
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
+        let rem = decrement_posted_imm_recv(&p.posted_imm_recvs)?;
+        if rem > self.standing_imm_refill_at {
+            return Ok(());
+        }
         self.refill_standing_imm_recvs(p, false)
     }
 
@@ -142,8 +141,7 @@ impl Usb4Inner {
 
     #[inline]
     pub(super) fn consume_and_refill_imm_recv(&self, p: &PeerRdma) -> Result<()> {
-        let prev = p.posted_imm_recvs.fetch_sub(1, Ordering::Relaxed);
-        let rem = prev.saturating_sub(1);
+        let rem = decrement_posted_imm_recv(&p.posted_imm_recvs)?;
         if rem <= self.standing_imm_refill_at {
             self.refill_standing_imm_recvs(p, false)?;
         }
@@ -213,7 +211,7 @@ impl Usb4Inner {
         p: &PeerRdma,
         timeout: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
-        let spin_budget = Duration::from_millis(50);
+        let spin_budget = resolve_spin_budget();
         let mut s_done: Option<WorkCompletion> = p.pop_overflow_send();
         let mut r_done: Option<WorkCompletion> = p.pop_overflow_recv();
         if let (Some(sw), Some(rw)) = (s_done, r_done) {
@@ -222,7 +220,7 @@ impl Usb4Inner {
                 check_wc(rw, "rdma_write_imm recv")?,
             ));
         }
-        let mut start: Option<Instant> = None;
+        let start = Instant::now();
         let mut spins = 0u32;
         let mut batch = [empty_wc(); 4];
 
@@ -248,16 +246,17 @@ impl Usb4Inner {
                 ));
             }
             spins = spins.wrapping_add(1);
-            if (spins & 255) == 0 {
-                let s = *start.get_or_insert_with(Instant::now);
-                let elapsed = s.elapsed();
+            if (spins & 31) == 0 {
+                let elapsed = start.elapsed();
                 if elapsed >= timeout {
                     return Err(DistError::Timeout(
                         "usb4-rdma collective poll timed out".into(),
                     ));
                 }
-                if elapsed >= spin_budget {
-                    std::thread::sleep(Duration::from_micros(5));
+                match escalating_backoff(elapsed, spin_budget) {
+                    BackoffAction::Spin => {}
+                    BackoffAction::Yield => std::thread::yield_now(),
+                    BackoffAction::Sleep(delay) => std::thread::sleep(delay),
                 }
             }
             std::hint::spin_loop();
@@ -277,9 +276,9 @@ impl Usb4Inner {
         } {
             return check_wc(wc, what);
         }
-        let mut start: Option<Instant> = None;
-        let spin_budget = Duration::from_millis(50);
-        let idle_backoff_threshold = Duration::from_secs(1);
+        let start = Instant::now();
+        let spin_budget = resolve_spin_budget();
+        let idle_sleep = resolve_idle_sleep();
         let mut spins = 0u32;
         let mut batch = [empty_wc(); 4];
         loop {
@@ -296,18 +295,28 @@ impl Usb4Inner {
                 return check_wc(wc, what);
             }
             spins = spins.wrapping_add(1);
-            if (spins & 255) == 0 {
-                let s = *start.get_or_insert_with(Instant::now);
-                let elapsed = s.elapsed();
+            if (spins & 31) == 0 {
+                let elapsed = start.elapsed();
                 if let Some(limit) = timeout
                     && elapsed >= limit
                 {
                     return Err(DistError::Timeout(format!("{what} timed out")));
                 }
-                if timeout.is_none() && elapsed >= idle_backoff_threshold {
-                    std::thread::sleep(Duration::from_micros(250));
-                } else if elapsed >= spin_budget {
-                    std::thread::sleep(Duration::from_micros(5));
+                let action = if elapsed >= spin_budget {
+                    if timeout.is_none()
+                        || timeout.is_some_and(|limit| limit >= Duration::from_secs(1))
+                    {
+                        BackoffAction::Sleep(idle_sleep)
+                    } else {
+                        escalating_backoff(elapsed, spin_budget)
+                    }
+                } else {
+                    BackoffAction::Spin
+                };
+                match action {
+                    BackoffAction::Spin => {}
+                    BackoffAction::Yield => std::thread::yield_now(),
+                    BackoffAction::Sleep(delay) => std::thread::sleep(delay),
                 }
             }
             std::hint::spin_loop();

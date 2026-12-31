@@ -53,6 +53,7 @@ pub use wire::add_wire_floats;
 pub use wire::init_comm;
 pub use wire::init_comm_with_capability;
 pub use wire::pack_and_round_wire_floats;
+pub use wire::pack_and_round_wire_floats_in_place;
 pub use wire::pack_wire_floats;
 pub use wire::peer_slot_layout;
 pub use wire::peer_slot_offset;

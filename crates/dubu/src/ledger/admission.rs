@@ -43,7 +43,9 @@ pub fn evaluate_host_admission(
     required_bytes: u64,
 ) -> AdmissionDecision {
     if let Some(temp_c) = snapshot.junction_temp_c
-        && temp_c >= limits.max_junction_c
+        && (!temp_c.is_finite()
+            || !limits.max_junction_c.is_finite()
+            || temp_c >= limits.max_junction_c)
     {
         return AdmissionDecision::Denied {
             code: "thermal_throttled",

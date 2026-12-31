@@ -32,13 +32,15 @@ pub fn peer_slot_offset(rank_idx: usize, slot: usize, slot_cap: usize) -> usize 
 #[inline]
 pub(crate) fn f32_to_bf16_bits_fast(v: f32) -> u16 {
     let bits = v.to_bits();
-    // Preserve NaN payload with quiet bit forced; match IEEE-754 RNE for finite/inf/subnormal values.
-    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-        ((bits >> 16) as u16) | 0x0040
-    } else {
-        let rounding_bias = 0x7FFFu32.wrapping_add((bits >> 16) & 1);
-        (bits.wrapping_add(rounding_bias) >> 16) as u16
-    }
+    // Branchless select: preserve NaN payload with quiet bit forced; match IEEE-754 RNE for
+    // finite/inf/subnormal values. Keeping the NaN check out of a branch lets the pack/add loops
+    // auto-vectorize.
+    let is_nan = (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+    let nan_bits = ((bits >> 16) as u16) | 0x0040;
+    let rounding_bias = 0x7FFFu32.wrapping_add((bits >> 16) & 1);
+    let rounded_bits = (bits.wrapping_add(rounding_bias) >> 16) as u16;
+    let mask = 0u16.wrapping_sub(is_nan as u16);
+    (nan_bits & mask) | (rounded_bits & !mask)
 }
 
 #[inline]
@@ -130,6 +132,31 @@ pub fn pack_and_round_wire_floats(
                 let b = f32_to_bf16_bits_fast(v);
                 *c = b.to_le_bytes();
                 *r = bf16_bits_to_f32_fast(b);
+            }
+        }
+    }
+}
+
+/// Encode `[f32]` into wire bytes (`F32` or `BF16` little-endian) and overwrite the input with
+/// the wire-rounded `f32` values in one pass (avoids a second pass over the in-flight send MR).
+#[inline]
+pub fn pack_and_round_wire_floats_in_place(data: &mut [f32], wire: WireDType, wire_dst: &mut [u8]) {
+    match wire {
+        WireDType::F32 => {
+            debug_assert_eq!(wire_dst.len(), data.len() * 4);
+            for (&v, c) in data.iter().zip(wire_dst.as_chunks_mut::<4>().0.iter_mut()) {
+                *c = v.to_le_bytes();
+            }
+        }
+        WireDType::Bf16 => {
+            debug_assert_eq!(wire_dst.len(), data.len() * 2);
+            for (v, c) in data
+                .iter_mut()
+                .zip(wire_dst.as_chunks_mut::<2>().0.iter_mut())
+            {
+                let b = f32_to_bf16_bits_fast(*v);
+                *c = b.to_le_bytes();
+                *v = bf16_bits_to_f32_fast(b);
             }
         }
     }

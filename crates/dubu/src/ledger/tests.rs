@@ -311,3 +311,219 @@ fn host_admission_checks_thermal_and_domain_cap() {
         }
     ));
 }
+
+#[test]
+fn duplicate_attach_alias_same_domain_tracks_each_release() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let host_ram = AllocDomainId(0);
+    let igpu_gtt = AllocDomainId(1);
+    let uma_bg = BackingGroupId(0);
+    let phys = PhysicalAllocId(77);
+    let alloc = ledger
+        .try_reserve(
+            &ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id: phys,
+                domain: host_ram,
+                bytes: 4096,
+                kind: AllocationKind::Weight,
+            }),
+        )
+        .unwrap();
+    let a1 = ledger
+        .try_reserve(&ReservationTxn::new().push(ReservationOp::AttachAlias {
+            phys_id: phys,
+            domain: igpu_gtt,
+        }))
+        .unwrap();
+    let a2 = ledger
+        .try_reserve(&ReservationTxn::new().push(ReservationOp::AttachAlias {
+            phys_id: phys,
+            domain: igpu_gtt,
+        }))
+        .unwrap();
+    assert_eq!(
+        ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes,
+        4096
+    );
+    assert_eq!(
+        ledger.domain_snapshot(igpu_gtt).unwrap().total_used_bytes,
+        4096
+    );
+    ledger.verify_invariants().unwrap();
+
+    ledger.release(a1.clone());
+    assert_eq!(
+        ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes,
+        4096
+    );
+    assert_eq!(
+        ledger.domain_snapshot(igpu_gtt).unwrap().total_used_bytes,
+        4096
+    );
+    ledger.release(a1.clone());
+    ledger.verify_invariants().unwrap();
+
+    ledger.release(a2);
+    assert_eq!(
+        ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes,
+        4096
+    );
+    assert_eq!(
+        ledger.domain_snapshot(igpu_gtt).unwrap().total_used_bytes,
+        0
+    );
+    ledger.verify_invariants().unwrap();
+
+    ledger.release(alloc);
+    assert_eq!(ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes, 0);
+    assert_eq!(
+        ledger.domain_snapshot(host_ram).unwrap().total_used_bytes,
+        0
+    );
+    ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn reservation_receipt_replay_is_idempotent_and_preserves_other_charges() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let host_ram = AllocDomainId(0);
+    let uma_bg = BackingGroupId(0);
+    let a = ledger
+        .try_reserve(&ReservationTxn::new().push(ReservationOp::ReserveScratch {
+            domain: host_ram,
+            bytes: 4 * GIB,
+        }))
+        .unwrap();
+    let b = ledger
+        .try_reserve(
+            &ReservationTxn::new()
+                .push(ReservationOp::ReserveScratch {
+                    domain: host_ram,
+                    bytes: 6 * GIB,
+                })
+                .push(ReservationOp::ReserveStaging {
+                    domain: host_ram,
+                    bytes: 2 * GIB,
+                }),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.domain_snapshot(host_ram).unwrap().scratch_bytes,
+        10 * GIB
+    );
+    assert_eq!(
+        ledger.domain_snapshot(host_ram).unwrap().staging_bytes,
+        2 * GIB
+    );
+    assert_eq!(
+        ledger.backing_snapshot(uma_bg).unwrap().scratch_bytes,
+        10 * GIB
+    );
+    ledger.verify_invariants().unwrap();
+
+    ledger.release(a.clone());
+    assert_eq!(
+        ledger.domain_snapshot(host_ram).unwrap().scratch_bytes,
+        6 * GIB
+    );
+    ledger.verify_invariants().unwrap();
+
+    ledger.release(a.clone());
+    ledger.release(a);
+    assert_eq!(
+        ledger.domain_snapshot(host_ram).unwrap().scratch_bytes,
+        6 * GIB
+    );
+    assert_eq!(
+        ledger.domain_snapshot(host_ram).unwrap().staging_bytes,
+        2 * GIB
+    );
+    ledger.verify_invariants().unwrap();
+
+    ledger.release(b);
+    assert_eq!(ledger.domain_snapshot(host_ram).unwrap().scratch_bytes, 0);
+    assert_eq!(ledger.domain_snapshot(host_ram).unwrap().staging_bytes, 0);
+    ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn host_admission_rejects_non_finite_junction_temperature() {
+    let base = HostMemorySnapshot {
+        backing_usable_bytes: 116 * GIB,
+        backing_available_bytes: 40 * GIB,
+        domain_cap_bytes: None,
+        domain_used_bytes: 0,
+        junction_temp_c: Some(80.0),
+    };
+    let limits = ThermalLimits {
+        reserve_bytes: 12 * GIB,
+        max_junction_c: 95.0,
+    };
+    let nan_temp = HostMemorySnapshot {
+        junction_temp_c: Some(f32::NAN),
+        ..base.clone()
+    };
+    assert!(matches!(
+        evaluate_host_admission(&nan_temp, &limits, GIB),
+        crate::ledger::admission::AdmissionDecision::Denied {
+            code: "thermal_throttled",
+            ..
+        }
+    ));
+    let inf_temp = HostMemorySnapshot {
+        junction_temp_c: Some(f32::INFINITY),
+        ..base.clone()
+    };
+    assert!(matches!(
+        evaluate_host_admission(&inf_temp, &limits, GIB),
+        crate::ledger::admission::AdmissionDecision::Denied {
+            code: "thermal_throttled",
+            ..
+        }
+    ));
+    let nan_limit = ThermalLimits {
+        max_junction_c: f32::NAN,
+        ..limits
+    };
+    assert!(matches!(
+        evaluate_host_admission(&base, &nan_limit, GIB),
+        crate::ledger::admission::AdmissionDecision::Denied {
+            code: "thermal_throttled",
+            ..
+        }
+    ));
+    assert!(matches!(
+        evaluate_host_admission(&base, &limits, GIB),
+        crate::ledger::admission::AdmissionDecision::Admitted { .. }
+    ));
+}
+
+#[test]
+fn cgroup_controller_sanitizes_non_finite_watermarks() {
+    let mut ctrl = PageCacheBudgetController::new(1000, f64::NAN, f64::NAN);
+    let sample = CgroupMemorySample {
+        current_bytes: 90 * GIB,
+        high_bytes: Some(100 * GIB),
+        max_bytes: Some(100 * GIB),
+        file_bytes: 20 * GIB,
+        active_file_bytes: 10 * GIB,
+        inactive_file_bytes: 10 * GIB,
+        sampled_at_ms: 1000,
+    };
+    assert_eq!(
+        ctrl.ingest_sample(sample).pressure_level,
+        MemoryPressureLevel::High
+    );
+
+    let mut ctrl = PageCacheBudgetController::new(1000, 0.85, f64::NAN);
+    let sample = CgroupMemorySample {
+        current_bytes: 80 * GIB,
+        sampled_at_ms: 1000,
+        ..sample
+    };
+    let advice = ctrl.ingest_sample(sample);
+    assert_eq!(advice.pressure_level, MemoryPressureLevel::Moderate);
+    assert!((advice.direct_bypass_fraction - 0.40).abs() < 1e-6);
+}
