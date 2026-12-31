@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use super::ffi::{HIP_SUCCESS, HipApi, HipModule};
@@ -68,7 +69,9 @@ pub(super) fn write_hsaco_cache(root: &Path, path: &Path, bytes: &[u8]) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let tmp = path.with_extension(format!("hsaco.tmp.{}", std::process::id()));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("hsaco.tmp.{}.{seq}", std::process::id()));
     if std::fs::write(&tmp, bytes).is_ok() {
         if std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -156,6 +159,9 @@ pub(super) fn load_or_compile_hsaco(
         let rc =
             unsafe { (api.hip_module_load_data)(&mut module, cached.as_ptr().cast::<c_void>()) };
         if rc == HIP_SUCCESS && !module.is_null() {
+            if let Ok(f) = std::fs::File::options().write(true).open(path) {
+                let _ = f.set_modified(SystemTime::now());
+            }
             tracing::info!(
                 "hiprtc cache hit arch={arch} strict={strict} bytes={}",
                 cached.len()
