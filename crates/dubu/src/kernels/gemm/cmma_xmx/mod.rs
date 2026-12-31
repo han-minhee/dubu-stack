@@ -2,6 +2,9 @@ use super::kquants::decode_q4k_direct_scales_gemm;
 use super::swizzle_tile_packed;
 use crate::kernels::backend::{Device, GpuBuffer};
 use crate::kernels::fp16_util::{sign_extend_i8, unpack_f16_hi, unpack_f16_lo, unpack_f16_pair};
+use crate::kernels::q4k_scales::{
+    q4k_soa_is_compact, unpack_q4k_compact_chunk, unpack_q4k_compact_sub,
+};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 use half::f16;

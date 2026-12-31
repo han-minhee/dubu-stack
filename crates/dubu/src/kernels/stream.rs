@@ -30,7 +30,8 @@ fn stream_read_vec4_kernel(
     let mut acc3 = Vector::<f32, Const<4>>::new(0.0f32);
     let mut i = tid;
     let stride4 = total_threads * 4usize;
-    while i + total_threads * 3usize < n {
+    let triple = total_threads * 3usize;
+    while n > triple && i < n - triple {
         acc0 = acc0 + src[i];
         acc1 = acc1 + src[i + total_threads];
         acc2 = acc2 + src[i + total_threads * 2usize];

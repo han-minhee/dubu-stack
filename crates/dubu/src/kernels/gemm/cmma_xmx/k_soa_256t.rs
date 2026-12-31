@@ -5,13 +5,14 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
     qs: &[u32],
-    scales_mins: &[f16],
+    scales_mins: &[u32],
     x: &[Vector<f32, Const<4>>],
     out: &mut [f32],
     batch: u32,
     rows: u32,
     cols: u32,
     #[comptime] two_m: bool,
+    #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -26,8 +27,10 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
     let cols_u = cols as usize;
     let vec4_cols = cols_u / 4usize;
     let k_tiles = cols_u / 64usize;
-    let qs_stride = (cols_u / 256usize) * 32usize;
-    let spr_f16 = (cols_u / 256usize) * 16usize;
+    let sb_per_row = cols_u / 256usize;
+    let qs_stride = sb_per_row * 32usize;
+    let spr_u32 = sb_per_row * 8usize;
+    let compact_sm_row = sb_per_row * 5usize;
 
     let mut sh_x = Shared::<[f16]>::new_slice(4096usize);
     let mut sh_w = Shared::<[f16]>::new_slice(4096usize);
@@ -49,32 +52,32 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
             let w_kc = wt % 8usize;
             let sb = blk / 4usize;
             let chunk = blk % 4usize;
-            let sm_off = sb * 16usize + chunk * 4usize;
+            let sm_off = sb * 8usize + chunk * 2usize;
             let q_off = sb * 32usize + chunk * 8usize + w_kc;
             #[unroll]
             for pass in 0..4usize {
                 let lr = pass * 16usize + w_r0;
                 let gr = r_base + lr;
                 let valid = gr < rows_u;
-                let d0 = if valid {
-                    f32::cast_from(scales_mins[gr * spr_f16 + sm_off])
+                let (d0, m0, d1, m1) = if valid {
+                    if compact {
+                        unpack_q4k_compact_chunk(
+                            scales_mins,
+                            gr * compact_sm_row + sb * 5usize,
+                            chunk,
+                        )
+                    } else {
+                        let w0 = scales_mins[gr * spr_u32 + sm_off];
+                        let w1 = scales_mins[gr * spr_u32 + sm_off + 1usize];
+                        (
+                            unpack_f16_lo(w0),
+                            unpack_f16_hi(w0),
+                            unpack_f16_lo(w1),
+                            unpack_f16_hi(w1),
+                        )
+                    }
                 } else {
-                    0.0f32
-                };
-                let m0 = if valid {
-                    f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 1usize])
-                } else {
-                    0.0f32
-                };
-                let d1 = if valid {
-                    f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 2usize])
-                } else {
-                    0.0f32
-                };
-                let m1 = if valid {
-                    f32::cast_from(scales_mins[gr * spr_f16 + sm_off + 3usize])
-                } else {
-                    0.0f32
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32)
                 };
                 let qw = if valid {
                     qs[gr * qs_stride + q_off]
