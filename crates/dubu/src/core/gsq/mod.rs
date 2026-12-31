@@ -268,6 +268,8 @@ use block32::{
 #[cfg(test)]
 use block32::{gsq_relax_block32, gsq_relax_block32_dispatch_k4, gsq_relax_block32_dispatch_k8};
 use block64::gsq_optimize_block64;
+#[cfg(target_arch = "x86_64")]
+use block64::snap_scale_pair_quad;
 use hessian::gsq_quantize_fwht_codes_diag;
 pub use hessian::{gsq_quantize_fwht_codes_block32_hessian, gsq_quantize_fwht_codes_hessian};
 pub use quantize::{
