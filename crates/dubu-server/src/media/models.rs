@@ -14,9 +14,9 @@ pub fn load_lock(path: &Path) -> Result<ModelLock> {
     if path == Path::new(DEFAULT_LOCK_PATH) && !path.try_exists()? {
         let assets: serde_json::Value =
             serde_json::from_str(include_str!("../../media-defaults.json"))?;
-        let mut file = tempfile::NamedTempFile::new()?;
-        serde_json::to_writer(&mut file, &assets["models.json"])?;
-        return dubu::serving::load_lock(file.path()).map_err(Into::into);
+        let lock: ModelLock = serde_json::from_value(assets["models.json"].clone())
+            .context("parse embedded media-defaults.json models.json lock")?;
+        return Ok(lock);
     }
     dubu::serving::load_lock(path).map_err(Into::into)
 }

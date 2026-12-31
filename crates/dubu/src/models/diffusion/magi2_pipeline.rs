@@ -158,39 +158,79 @@ impl Magi2AvDecoder {
     pub fn decode(&self, latents: &Magi2AvLatents) -> Result<Magi2AvOutput> {
         let t_total = Instant::now();
 
-        let t_v = Instant::now();
-        let (video, v_c, v_t, v_h, v_w) = match &self.video {
-            VideoBackend::Cpu(m) => m.decode_cpu(
-                &latents.video,
-                latents.v_batch,
-                latents.v_frames,
-                latents.v_h,
-                latents.v_w,
-            )?,
-            VideoBackend::Gpu(m) => m.decode_gpu(
-                &latents.video,
-                latents.v_batch,
-                latents.v_frames,
-                latents.v_h,
-                latents.v_w,
-            )?,
-        };
-        let video_decode_ms = t_v.elapsed().as_secs_f64() * 1e3;
+        let can_overlap = matches!(
+            (&self.video, &self.audio),
+            (VideoBackend::Gpu(_), AudioBackend::Cpu(_))
+        );
+        let (video_res, video_decode_ms, audio_res, audio_decode_ms) = if can_overlap {
+            std::thread::scope(|s| {
+                let h_audio = s.spawn(|| {
+                    let t_a = Instant::now();
+                    let out = match &self.audio {
+                        AudioBackend::Cpu(m) => m
+                            .decode_cpu(&latents.audio, latents.a_batch, latents.a_frames)
+                            .map(|v| (v, m.config.io_channels, m.config.hop_size())),
+                        AudioBackend::Gpu(m) => m
+                            .decode_gpu(&latents.audio, latents.a_batch, latents.a_frames)
+                            .map(|v| (v, m.config.io_channels, m.config.hop_size())),
+                    };
+                    (out, t_a.elapsed().as_secs_f64() * 1e3)
+                });
+                let t_v = Instant::now();
+                let v_out = match &self.video {
+                    VideoBackend::Cpu(m) => m.decode_cpu(
+                        &latents.video,
+                        latents.v_batch,
+                        latents.v_frames,
+                        latents.v_h,
+                        latents.v_w,
+                    ),
+                    VideoBackend::Gpu(m) => m.decode_gpu(
+                        &latents.video,
+                        latents.v_batch,
+                        latents.v_frames,
+                        latents.v_h,
+                        latents.v_w,
+                    ),
+                };
+                let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
+                let (a_out, a_ms) = h_audio.join().expect("audio decode thread panicked");
+                (v_out, v_ms, a_out, a_ms)
+            })
+        } else {
+            let t_v = Instant::now();
+            let v_out = match &self.video {
+                VideoBackend::Cpu(m) => m.decode_cpu(
+                    &latents.video,
+                    latents.v_batch,
+                    latents.v_frames,
+                    latents.v_h,
+                    latents.v_w,
+                ),
+                VideoBackend::Gpu(m) => m.decode_gpu(
+                    &latents.video,
+                    latents.v_batch,
+                    latents.v_frames,
+                    latents.v_h,
+                    latents.v_w,
+                ),
+            };
+            let v_ms = t_v.elapsed().as_secs_f64() * 1e3;
 
-        let t_a = Instant::now();
-        let (audio, io_ch, hop) = match &self.audio {
-            AudioBackend::Cpu(m) => (
-                m.decode_cpu(&latents.audio, latents.a_batch, latents.a_frames)?,
-                m.config.io_channels,
-                m.config.hop_size(),
-            ),
-            AudioBackend::Gpu(m) => (
-                m.decode_gpu(&latents.audio, latents.a_batch, latents.a_frames)?,
-                m.config.io_channels,
-                m.config.hop_size(),
-            ),
+            let t_a = Instant::now();
+            let a_out = match &self.audio {
+                AudioBackend::Cpu(m) => m
+                    .decode_cpu(&latents.audio, latents.a_batch, latents.a_frames)
+                    .map(|v| (v, m.config.io_channels, m.config.hop_size())),
+                AudioBackend::Gpu(m) => m
+                    .decode_gpu(&latents.audio, latents.a_batch, latents.a_frames)
+                    .map(|v| (v, m.config.io_channels, m.config.hop_size())),
+            };
+            let a_ms = t_a.elapsed().as_secs_f64() * 1e3;
+            (v_out, v_ms, a_out, a_ms)
         };
-        let audio_decode_ms = t_a.elapsed().as_secs_f64() * 1e3;
+        let (video, v_c, v_t, v_h, v_w) = video_res?;
+        let (audio, io_ch, hop) = audio_res?;
         let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
         let samples_per_ch = latents.a_frames * hop;
 

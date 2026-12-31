@@ -7,7 +7,7 @@ use crate::models::arch::{
     extract_strided_cols, linear_blocksum, linear_normed_group, mean_cols, scatter_strided_cols,
     signed_sqrt_dot_gate,
 };
-use crate::models::config::{ModelConfig, Result};
+use crate::models::config::{ModelConfig, ModelError, Result};
 use crate::models::dist::DistContext;
 use crate::models::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
@@ -348,7 +348,18 @@ pub(super) fn gpu_forward_deepseek41_core(
     let tp_dist = dist.filter(|d| d.is_tp());
     let tp_ws = tp_dist.map_or(1, DistContext::world_size);
     let batch = tokens.len();
-    let npu_prefill = npu.filter(|n| batch > 1 && n.supports_f16_gemm());
+    let npu_prefill = npu.filter(|n| {
+        batch > 1 && batch >= n.config.effective_prefill_min_batch() && n.supports_f16_gemm()
+    });
+    if kv.config.dtype.uses_fwht() {
+        return Err(ModelError::Unsupported(format!(
+            "DeepSeekV41 does not yet support rotated KV dtype {:?}; use f16 or q8",
+            kv.config.dtype
+        )));
+    }
+    let dsv41_graph_enabled =
+        crate::kernels::env::env_bool("DUBU_DSV41_GPU_GRAPH", dev.recipe_gpu_graph());
+    let batch_sync_stride = dev.profile.periodic_batch_sync_stride();
     static DSV41_PROF_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let env_prof = batch == 1
         && tp_dist.is_none_or(|d| d.rank() == 0)
@@ -376,6 +387,34 @@ pub(super) fn gpu_forward_deepseek41_core(
     kv.ensure_capacity(dev, seq, start_pos + batch)?;
     seq.clear_step_caches();
 
+    // Dynamic power-of-two growth for CSA2 staging/compressed caches (avoids eager 256 MiB/layer allocs).
+    let ensure_seq_map_f32 = |map: &mut HashMap<usize, GpuBuffer>,
+                              slot: usize,
+                              needed: usize,
+                              max_cap: usize,
+                              copy_elems: usize,
+                              resized: &mut bool|
+     -> GpuBuffer {
+        if let Some(existing) = map.get(&slot) {
+            if existing.len >= needed {
+                return existing.clone();
+            }
+            let new_cap = needed.max(256).next_power_of_two().min(max_cap.max(needed));
+            let grown = dev.zeros_f32(new_cap);
+            if copy_elems > 0 {
+                copy_slice(dev, existing, &grown, 0, 0, copy_elems.min(existing.len));
+            }
+            map.insert(slot, grown.clone());
+            *resized = true;
+            grown
+        } else {
+            let init_cap = needed.max(256).next_power_of_two().min(max_cap.max(needed));
+            let buf = dev.zeros_f32(init_cap);
+            map.insert(slot, buf.clone());
+            *resized = true;
+            buf
+        }
+    };
     let prev_hist = &seq.token_history;
 
     if tp_ws > 1 {
@@ -636,8 +675,6 @@ pub(super) fn gpu_forward_deepseek41_core(
         }
 
         // Single-pass mHC attention sublayer
-        let dsv41_graph_enabled =
-            crate::kernels::env::env_bool("DUBU_DSV41_GPU_GRAPH", dev.recipe_gpu_graph());
         let attn_in_prequant = batch == 1
             && layer.wq_a.supports_fwht_q8_1_dp4a(dev)
             && h.is_multiple_of(32)
@@ -846,18 +883,34 @@ pub(super) fn gpu_forward_deepseek41_core(
                     .attn_comp_wgate
                     .as_ref()
                     .is_some_and(|w| w.rows() == hd);
-                let st_kv = seq
-                    .comp_staging_kv
-                    .entry(comp_slot)
-                    .or_insert_with(|| dev.zeros_f32(max_len * hd))
-                    .clone();
-                let st_g = seq
-                    .comp_staging_gates
-                    .entry(comp_slot)
-                    .or_insert_with(|| {
-                        dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len })
-                    })
-                    .clone();
+                let mut csa_resized = false;
+                let st_kv = ensure_seq_map_f32(
+                    &mut seq.comp_staging_kv,
+                    comp_slot,
+                    (start_pos + batch) * hd,
+                    max_len * hd,
+                    start_pos * hd,
+                    &mut csa_resized,
+                );
+                let st_g = ensure_seq_map_f32(
+                    &mut seq.comp_staging_gates,
+                    comp_slot,
+                    if per_dim_gate {
+                        (start_pos + batch) * hd
+                    } else {
+                        start_pos + batch
+                    },
+                    if per_dim_gate { max_len * hd } else { max_len },
+                    if per_dim_gate {
+                        start_pos * hd
+                    } else {
+                        start_pos
+                    },
+                    &mut csa_resized,
+                );
+                if csa_resized {
+                    seq.clear_gpu_graphs();
+                }
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
                 let batch_ckv = scratch.k.clone();
                 if comp_wkv.linear_prequantized_fwht_q8_1_blocksum(
@@ -963,23 +1016,43 @@ pub(super) fn gpu_forward_deepseek41_core(
             linear_normed_group(dev, scratch, &normed_in, batch, h, &proj_refs);
 
             if let Some(batch_ckv) = comp_kv_tmp {
-                let st_kv = seq
-                    .comp_staging_kv
-                    .entry(comp_slot)
-                    .or_insert_with(|| dev.zeros_f32(max_len * hd))
-                    .clone();
+                let mut csa_resized = false;
+                let st_kv = ensure_seq_map_f32(
+                    &mut seq.comp_staging_kv,
+                    comp_slot,
+                    (start_pos + batch) * hd,
+                    max_len * hd,
+                    start_pos * hd,
+                    &mut csa_resized,
+                );
+                if csa_resized {
+                    seq.clear_gpu_graphs();
+                }
                 copy_slice(dev, &batch_ckv, &st_kv, 0, start_pos * hd, batch * hd);
                 precomputed_comp_kv = true;
             }
             if let Some((gw, g_rows)) = comp_gate_tmp {
                 let per_dim_gate = g_rows == hd;
-                let st_g = seq
-                    .comp_staging_gates
-                    .entry(comp_slot)
-                    .or_insert_with(|| {
-                        dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len })
-                    })
-                    .clone();
+                let mut csa_resized = false;
+                let st_g = ensure_seq_map_f32(
+                    &mut seq.comp_staging_gates,
+                    comp_slot,
+                    if per_dim_gate {
+                        (start_pos + batch) * hd
+                    } else {
+                        start_pos + batch
+                    },
+                    if per_dim_gate { max_len * hd } else { max_len },
+                    if per_dim_gate {
+                        start_pos * hd
+                    } else {
+                        start_pos
+                    },
+                    &mut csa_resized,
+                );
+                if csa_resized {
+                    seq.clear_gpu_graphs();
+                }
                 if per_dim_gate {
                     copy_slice(dev, &gw, &st_g, 0, start_pos * hd, batch * hd);
                 } else {
@@ -1067,7 +1140,26 @@ pub(super) fn gpu_forward_deepseek41_core(
                     &[(&layer.wq_b, &q_out), (iq_b, &iq_buf)],
                 );
                 precomputed_iq = true;
-            } else {
+            } else if !npu_prefill.is_some_and(|n| {
+                crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                    dev,
+                    Some(n),
+                    &layer.wq_b,
+                    &qr_norm,
+                    &q_out,
+                    &scratch.partial_scratch,
+                    batch,
+                    false,
+                ) || crate::models::npu_bridge::try_linear_npu(
+                    dev,
+                    n,
+                    &layer.wq_b,
+                    &qr_norm,
+                    &q_out,
+                    batch,
+                    false,
+                )
+            }) {
                 linear_blocksum(dev, scratch, &layer.wq_b, &qr_norm, &q_out, batch);
             }
         }
@@ -1115,16 +1207,34 @@ pub(super) fn gpu_forward_deepseek41_core(
                 .attn_comp_wgate
                 .as_ref()
                 .is_some_and(|w| w.rows() == hd);
-            let st_kv = seq
-                .comp_staging_kv
-                .entry(comp_slot)
-                .or_insert_with(|| dev.zeros_f32(max_len * hd))
-                .clone();
-            let st_g = seq
-                .comp_staging_gates
-                .entry(comp_slot)
-                .or_insert_with(|| dev.zeros_f32(if per_dim_gate { max_len * hd } else { max_len }))
-                .clone();
+            let mut csa_resized = false;
+            let st_kv = ensure_seq_map_f32(
+                &mut seq.comp_staging_kv,
+                comp_slot,
+                (start_pos + batch) * hd,
+                max_len * hd,
+                start_pos * hd,
+                &mut csa_resized,
+            );
+            let st_g = ensure_seq_map_f32(
+                &mut seq.comp_staging_gates,
+                comp_slot,
+                if per_dim_gate {
+                    (start_pos + batch) * hd
+                } else {
+                    start_pos + batch
+                },
+                if per_dim_gate { max_len * hd } else { max_len },
+                if per_dim_gate {
+                    start_pos * hd
+                } else {
+                    start_pos
+                },
+                &mut csa_resized,
+            );
+            if csa_resized {
+                seq.clear_gpu_graphs();
+            }
             if !precomputed_comp_kv {
                 ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.k, batch * hd);
                 let batch_ckv = scratch.k.clone();
@@ -1151,17 +1261,27 @@ pub(super) fn gpu_forward_deepseek41_core(
             let n_comp = total_tokens / ratio;
             if n_comp > done {
                 let max_comp = max_len.div_ceil(ratio).max(1);
-                let comp_kv_buf = seq
-                    .comp_kv_cache
-                    .entry(comp_slot)
-                    .or_insert_with(|| dev.zeros_f32(max_comp * hd))
-                    .clone();
-                let comp_ik_buf = seq
-                    .comp_ik_cache
-                    .entry(comp_slot)
-                    .or_insert_with(|| dev.zeros_f32(max_comp * ds.csa2_indexer_dim))
-                    .clone();
-                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_latent_in, max_comp * hd);
+                let mut csa_comp_resized = false;
+                let comp_kv_buf = ensure_seq_map_f32(
+                    &mut seq.comp_kv_cache,
+                    comp_slot,
+                    n_comp * hd,
+                    max_comp * hd,
+                    done * hd,
+                    &mut csa_comp_resized,
+                );
+                let comp_ik_buf = ensure_seq_map_f32(
+                    &mut seq.comp_ik_cache,
+                    comp_slot,
+                    n_comp * ds.csa2_indexer_dim,
+                    max_comp * ds.csa2_indexer_dim,
+                    done * ds.csa2_indexer_dim,
+                    &mut csa_comp_resized,
+                );
+                if csa_comp_resized {
+                    seq.clear_gpu_graphs();
+                }
+                ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.hy4_latent_in, n_comp * hd);
                 let raw_comp = scratch.hy4_latent_in.clone();
                 if per_dim_gate {
                     indexer::csa2_compress_block_perdim(
@@ -1460,6 +1580,11 @@ pub(super) fn gpu_forward_deepseek41_core(
             && !env_prof
             && !sync_prof
             && scoped.is_none();
+        let (rc, rn) = if res_alt {
+            (&next_streams, &res_base)
+        } else {
+            (&res_base, &next_streams)
+        };
         let run_wo_proj = |scratch: &mut ExecutionScratch| -> Result<()> {
             if local_ng == 1
                 && let Some(wo_g) = layer.wo_a.first()
@@ -1511,11 +1636,37 @@ pub(super) fn gpu_forward_deepseek41_core(
                     );
                 }
             }
-            linear_blocksum(dev, scratch, &layer.wo_b, &oa_all, &block_out, batch);
+            if !npu_prefill.is_some_and(|n| {
+                crate::models::npu_bridge::try_linear_m_split_gpu_npu(
+                    dev,
+                    Some(n),
+                    &layer.wo_b,
+                    &oa_all,
+                    &block_out,
+                    &scratch.partial_scratch,
+                    batch,
+                    false,
+                ) || crate::models::npu_bridge::try_linear_npu(
+                    dev,
+                    n,
+                    &layer.wo_b,
+                    &oa_all,
+                    &block_out,
+                    batch,
+                    false,
+                )
+            }) {
+                linear_blocksum(dev, scratch, &layer.wo_b, &oa_all, &block_out, batch);
+            }
+            if tp_dist.is_none() {
+                hyperconn::dsv41_mhc_post_with_peer(
+                    dev, &block_out, None, rc, &attn_post, &attn_comb, rn, batch, hc, h,
+                );
+            }
             Ok(())
         };
         if can_graph_wo {
-            let gkey_wo = 0x14000usize | l_idx;
+            let gkey_wo = 0x14000usize | ((res_alt as usize) << 12) | l_idx;
             let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(
                 dev,
                 seq,
@@ -1527,11 +1678,6 @@ pub(super) fn gpu_forward_deepseek41_core(
         } else {
             run_wo_proj(scratch)?;
         }
-        let (rc, rn) = if res_alt {
-            (&next_streams, &res_base)
-        } else {
-            (&res_base, &next_streams)
-        };
         #[cfg(all(feature = "hip", target_os = "linux"))]
         let use_prefill_quant_tp = batch >= 64
             && (batch * h).is_multiple_of(32)
@@ -1556,7 +1702,11 @@ pub(super) fn gpu_forward_deepseek41_core(
         };
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         let fused_ok = false;
-        let comm_attn_ms = if fused_ok {
+        let comm_attn_ms = if tp_dist.is_none() {
+            // Already executed (and graph-captured when enabled) inside `run_wo_proj`.
+            res_alt = !res_alt;
+            0.0
+        } else if fused_ok {
             res_alt = !res_alt;
             0.0
         } else if use_prefill_quant_tp && tp_dist.is_some() {
@@ -1799,6 +1949,12 @@ pub(super) fn gpu_forward_deepseek41_core(
             ms
         };
         has_pre_prev = true;
+        if batch > 1
+            && let Some(stride) = batch_sync_stride
+            && (l_idx + 1).is_multiple_of(stride)
+        {
+            let _ = dev.sync();
+        }
         if sync_prof {
             let _ = dev.sync();
         }

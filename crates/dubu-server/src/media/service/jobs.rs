@@ -3,11 +3,11 @@ use crate::media::errors::MediaError;
 use crate::media::jobs::{
     JobStatus, MediaJob, PublicMediaJob, StoreError, TransitionPatch, validate_job_id,
 };
-use crate::media::video::{VCN_CODEC_ORDER, transcode_to_mp4_atomic};
+use crate::media::video::{VCN_CODEC_ORDER, transcode_to_mp4_atomic_async};
 use crate::media::workflows::canonical_digest;
 use anyhow::Result;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -95,10 +95,10 @@ impl MediaService {
         Ok(PublicMediaJob::from(&job))
     }
 
-    pub fn get_media_artifact(
+    pub fn get_media_artifact_meta(
         &self,
         job_id: &str,
-    ) -> Result<(Vec<u8>, String, String), MediaError> {
+    ) -> Result<(PathBuf, u64, String, String), MediaError> {
         validate_job_id(job_id)
             .map_err(|_| MediaError::bad_request("invalid_job_id", "Invalid job_id"))?;
         let job = self
@@ -116,18 +116,28 @@ impl MediaService {
             .artifact_path
             .as_deref()
             .ok_or_else(|| MediaError::not_found("artifact_missing", ""))?;
-        let path = Path::new(path_str);
-        if !path.is_file() {
-            return Err(MediaError::not_found("artifact_missing", ""));
-        }
-        let raw = std::fs::read(path)
-            .map_err(|e| MediaError::bad_gateway("artifact_read_error", e.to_string()))?;
+        let path = PathBuf::from(path_str);
+        let meta = std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file())
+            .ok_or_else(|| MediaError::not_found("artifact_missing", ""))?;
         Ok((
-            raw,
+            path,
+            meta.len(),
             job.artifact_mime
                 .unwrap_or_else(|| "application/octet-stream".to_owned()),
             job.artifact_sha256.unwrap_or_default(),
         ))
+    }
+
+    pub fn get_media_artifact(
+        &self,
+        job_id: &str,
+    ) -> Result<(Vec<u8>, String, String), MediaError> {
+        let (path, _len, mime, sha) = self.get_media_artifact_meta(job_id)?;
+        let raw = std::fs::read(&path)
+            .map_err(|e| MediaError::bad_gateway("artifact_read_error", e.to_string()))?;
+        Ok((raw, mime, sha))
     }
 
     pub(super) async fn job_worker_loop(self: Arc<Self>) {
@@ -461,21 +471,19 @@ impl MediaService {
         let render_device = self.config.render_device.clone();
         let transcode_res = tokio::time::timeout(
             Duration::from_secs(600),
-            tokio::task::spawn_blocking(move || {
-                transcode_to_mp4_atomic(
-                    &raw_path,
-                    &scratch,
-                    &final_mp4,
-                    &render_device,
-                    VCN_CODEC_ORDER,
-                    fps,
-                    22,
-                )
-            }),
+            transcode_to_mp4_atomic_async(
+                &raw_path,
+                &scratch,
+                &final_mp4,
+                &render_device,
+                VCN_CODEC_ORDER,
+                fps,
+                22,
+            ),
         )
         .await;
         match transcode_res {
-            Ok(Ok(Ok(report))) => {
+            Ok(Ok(report)) => {
                 if self.job_store.is_cancel_requested(job_id) {
                     let _ = std::fs::remove_file(&report.path);
                     let _ = self.job_store.transition(
@@ -496,8 +504,7 @@ impl MediaService {
                     },
                 );
             }
-            Ok(Ok(Err(err))) => self.fail_job(job_id, "transcode_failed", err.to_string()),
-            Ok(Err(join_err)) => self.fail_job(job_id, "transcode_panicked", join_err.to_string()),
+            Ok(Err(err)) => self.fail_job(job_id, "transcode_failed", err.to_string()),
             Err(_) => self.fail_job(
                 job_id,
                 "transcode_timeout",

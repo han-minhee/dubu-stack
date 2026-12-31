@@ -18,6 +18,7 @@ pub enum NpuLaneKind {
     Prefill,
     Embedding,
     Vision,
+    Diffusion,
     Audio,
     Draft,
 }
@@ -28,6 +29,7 @@ impl NpuLaneKind {
             Self::Prefill => "prefill",
             Self::Embedding => "embedding",
             Self::Vision => "vision",
+            Self::Diffusion => "diffusion",
             Self::Audio => "audio",
             Self::Draft => "draft",
         }
@@ -46,6 +48,8 @@ pub struct NpuLaneSnapshot {
     pub prefill_ops: u64,
     pub embedding_ops: u64,
     pub vision_ops: u64,
+    #[serde(default)]
+    pub diffusion_ops: u64,
     pub audio_ops: u64,
     pub draft_ops: u64,
 }
@@ -56,6 +60,7 @@ pub struct NpuLaneTelemetry {
     prefill_ops: AtomicU64,
     embedding_ops: AtomicU64,
     vision_ops: AtomicU64,
+    diffusion_ops: AtomicU64,
     audio_ops: AtomicU64,
     draft_ops: AtomicU64,
 }
@@ -66,6 +71,7 @@ impl NpuLaneTelemetry {
             NpuLaneKind::Prefill => self.prefill_ops.fetch_add(1, Ordering::Relaxed),
             NpuLaneKind::Embedding => self.embedding_ops.fetch_add(1, Ordering::Relaxed),
             NpuLaneKind::Vision => self.vision_ops.fetch_add(1, Ordering::Relaxed),
+            NpuLaneKind::Diffusion => self.diffusion_ops.fetch_add(1, Ordering::Relaxed),
             NpuLaneKind::Audio => self.audio_ops.fetch_add(1, Ordering::Relaxed),
             NpuLaneKind::Draft => self.draft_ops.fetch_add(1, Ordering::Relaxed),
         };
@@ -76,6 +82,7 @@ impl NpuLaneTelemetry {
             prefill_ops: self.prefill_ops.load(Ordering::Relaxed),
             embedding_ops: self.embedding_ops.load(Ordering::Relaxed),
             vision_ops: self.vision_ops.load(Ordering::Relaxed),
+            diffusion_ops: self.diffusion_ops.load(Ordering::Relaxed),
             audio_ops: self.audio_ops.load(Ordering::Relaxed),
             draft_ops: self.draft_ops.load(Ordering::Relaxed),
         }

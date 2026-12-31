@@ -3889,18 +3889,24 @@ turbovae_conv_64x64_k64_skip_w8(
 /// GPU-accelerated channel-last `sand-ai/MAGI-2-TurboVAED` decoder using direct
 /// implicit-GEMM FP16 WMMA on RDNA HIP (zero `im2col`, FP16 activations, fused
 /// bias/residual/upsample) and tiled `im2col + GEMM` elsewhere.
+enum TurboVaedGpuBackend {
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    HipWmma(Box<hip_wmma::HipTurboVaedWmma>),
+    CubeCl {
+        conv_in: GpuConv3dCl,
+        mid_resnets: Vec<GpuResNet3d>,
+        up_blocks: Vec<GpuUpBlock3d>,
+        conv_out: GpuConv3dCl,
+    },
+}
+
 pub struct GpuMagi2TurboVaed {
     pub dev: Arc<Device>,
     pub config: Magi2TurboVaedConfig,
     pub precision: GpuTurboVaedPrecision,
-    conv_in: GpuConv3dCl,
-    mid_resnets: Vec<GpuResNet3d>,
-    up_blocks: Vec<GpuUpBlock3d>,
-    conv_out: GpuConv3dCl,
+    backend: TurboVaedGpuBackend,
     mean: Vec<f32>,
     std: Vec<f32>,
-    #[cfg(all(feature = "hip", target_os = "linux"))]
-    hip_wmma: Option<hip_wmma::HipTurboVaedWmma>,
 }
 
 impl GpuMagi2TurboVaed {
@@ -3913,6 +3919,25 @@ impl GpuMagi2TurboVaed {
         cpu: &Magi2TurboVaed,
         precision: GpuTurboVaedPrecision,
     ) -> Self {
+        // Try direct implicit-GEMM HIP WMMA first so we never upload a duplicate CubeCL weight copy.
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        if matches!(
+            precision,
+            GpuTurboVaedPrecision::F16Packed
+                | GpuTurboVaedPrecision::Fp8E4M3
+                | GpuTurboVaedPrecision::W8A8Int8
+        ) && std::env::var_os("DUBU_MAGI2_NO_IMPLICIT_WMMA").is_none()
+            && let Some(hw) = hip_wmma::HipTurboVaedWmma::try_new(dev.clone(), cpu, precision)
+        {
+            return Self {
+                dev,
+                config: cpu.config.clone(),
+                precision,
+                backend: TurboVaedGpuBackend::HipWmma(Box::new(hw)),
+                mean: cpu.weights.mean.clone(),
+                std: cpu.weights.std.clone(),
+            };
+        }
         let conv_in = GpuConv3dCl::from_host(&dev, &cpu.weights.conv_in, precision);
         let mid_resnets = cpu
             .weights
@@ -3945,65 +3970,59 @@ impl GpuMagi2TurboVaed {
             })
             .collect();
         let conv_out = GpuConv3dCl::from_host(&dev, &cpu.weights.conv_out, precision);
-        #[cfg(all(feature = "hip", target_os = "linux"))]
-        let hip_wmma = if matches!(
-            precision,
-            GpuTurboVaedPrecision::F16Packed
-                | GpuTurboVaedPrecision::Fp8E4M3
-                | GpuTurboVaedPrecision::W8A8Int8
-        ) && std::env::var_os("DUBU_MAGI2_NO_IMPLICIT_WMMA").is_none()
-        {
-            hip_wmma::HipTurboVaedWmma::try_new(dev.clone(), cpu, precision)
-        } else {
-            None
-        };
         Self {
             dev,
             config: cpu.config.clone(),
             precision,
-            conv_in,
-            mid_resnets,
-            up_blocks,
-            conv_out,
+            backend: TurboVaedGpuBackend::CubeCl {
+                conv_in,
+                mid_resnets,
+                up_blocks,
+                conv_out,
+            },
             mean: cpu.weights.mean.clone(),
             std: cpu.weights.std.clone(),
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            hip_wmma,
         }
     }
 
     /// Exact device-resident weight (+ scale + bias) byte count for the active backend.
     pub fn weight_bytes(&self) -> usize {
-        #[cfg(all(feature = "hip", target_os = "linux"))]
-        if let Some(hw) = &self.hip_wmma {
-            return hw.weight_bytes();
+        match &self.backend {
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            TurboVaedGpuBackend::HipWmma(hw) => hw.weight_bytes(),
+            TurboVaedGpuBackend::CubeCl {
+                conv_in,
+                mid_resnets,
+                up_blocks,
+                conv_out,
+            } => {
+                let conv3 = |c: &GpuConv3dCl| c.w.bytes() + c.b.byte_len();
+                let conv2 = |c: &GpuConv2dCl| c.w.bytes() + c.b.byte_len();
+                let res = |r: &GpuResNet3d| {
+                    conv3(&r.conv1) + conv3(&r.conv2) + r.conv_shortcut.as_ref().map_or(0, conv3)
+                };
+                conv3(conv_in)
+                    + mid_resnets.iter().map(res).sum::<usize>()
+                    + up_blocks
+                        .iter()
+                        .map(|u| {
+                            u.conv_in.as_ref().map_or(0, res)
+                                + u.resample
+                                    .as_ref()
+                                    .map_or(0, |(c2, tc)| conv2(c2) + tc.as_ref().map_or(0, conv3))
+                                + u.resnets.iter().map(res).sum::<usize>()
+                        })
+                        .sum::<usize>()
+                    + conv3(conv_out)
+            }
         }
-        let conv3 = |c: &GpuConv3dCl| c.w.bytes() + c.b.byte_len();
-        let conv2 = |c: &GpuConv2dCl| c.w.bytes() + c.b.byte_len();
-        let res = |r: &GpuResNet3d| {
-            conv3(&r.conv1) + conv3(&r.conv2) + r.conv_shortcut.as_ref().map_or(0, conv3)
-        };
-        conv3(&self.conv_in)
-            + self.mid_resnets.iter().map(res).sum::<usize>()
-            + self
-                .up_blocks
-                .iter()
-                .map(|u| {
-                    u.conv_in.as_ref().map_or(0, res)
-                        + u.resample
-                            .as_ref()
-                            .map_or(0, |(c2, tc)| conv2(c2) + tc.as_ref().map_or(0, conv3))
-                        + u.resnets.iter().map(res).sum::<usize>()
-                })
-                .sum::<usize>()
-            + conv3(&self.conv_out)
     }
 
     /// Returns true when the direct implicit-GEMM RDNA HIP WMMA backend is active.
     pub fn uses_implicit_wmma(&self) -> bool {
         #[cfg(all(feature = "hip", target_os = "linux"))]
         {
-            self.hip_wmma.is_some()
+            matches!(&self.backend, TurboVaedGpuBackend::HipWmma(_))
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
@@ -4092,12 +4111,24 @@ impl GpuMagi2TurboVaed {
         }
         self.dev.record_launch();
 
-        let mut x = self.conv_in.forward_cl(&self.dev, &x_cl, b, t, h, w, None);
-        let (mut cur_c, mut cur_t, mut cur_h, mut cur_w) = (self.conv_in.out_c, t, h, w);
-        for res in &self.mid_resnets {
+        let (conv_in, mid_resnets, up_blocks, conv_out) = match &self.backend {
+            TurboVaedGpuBackend::CubeCl {
+                conv_in,
+                mid_resnets,
+                up_blocks,
+                conv_out,
+            } => (conv_in, mid_resnets, up_blocks, conv_out),
+            #[cfg(all(feature = "hip", target_os = "linux"))]
+            TurboVaedGpuBackend::HipWmma(_) => {
+                unreachable!("decode_chunk_gpu called on HipWmma backend")
+            }
+        };
+        let mut x = conv_in.forward_cl(&self.dev, &x_cl, b, t, h, w, None);
+        let (mut cur_c, mut cur_t, mut cur_h, mut cur_w) = (conv_in.out_c, t, h, w);
+        for res in mid_resnets {
             x = self.resnet3d_cl(&x, b, cur_c, cur_t, cur_h, cur_w, res);
         }
-        for up in &self.up_blocks {
+        for up in up_blocks {
             if let Some(res_in) = &up.conv_in {
                 x = self.resnet3d_cl(&x, b, cur_c, cur_t, cur_h, cur_w, res_in);
                 cur_c = res_in.conv2.out_c;
@@ -4140,12 +4171,10 @@ impl GpuMagi2TurboVaed {
         }
         let rows = b * cur_t * cur_h * cur_w;
         x = self.rmsnorm_act_cl(&x, rows, cur_c, 1e-8, 1u32);
-        x = self
-            .conv_out
-            .forward_cl(&self.dev, &x, b, cur_t, cur_h, cur_w, None);
+        x = conv_out.forward_cl(&self.dev, &x, b, cur_t, cur_h, cur_w, None);
 
         let p = self.config.patch_size;
-        let out_c = self.conv_out.out_c / (p * p);
+        let out_c = conv_out.out_c / (p * p);
         let nh = cur_h * p;
         let nw = cur_w * p;
         let total_p = b * out_c * cur_t * nh * nw;
@@ -4184,7 +4213,7 @@ impl GpuMagi2TurboVaed {
         w: usize,
     ) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
         #[cfg(all(feature = "hip", target_os = "linux"))]
-        if let Some(hw) = &self.hip_wmma {
+        if let TurboVaedGpuBackend::HipWmma(hw) = &self.backend {
             return hw.decode(latents, b, frames, h, w);
         }
         let c = self.config.latent_channels;
@@ -4276,7 +4305,7 @@ impl GpuMagi2TurboVaed {
         F: FnMut(usize, Vec<f32>, usize, usize, usize, usize) -> Result<()>,
     {
         #[cfg(all(feature = "hip", target_os = "linux"))]
-        if let Some(hw) = &self.hip_wmma {
+        if let TurboVaedGpuBackend::HipWmma(hw) = &self.backend {
             return hw.decode_chunked_with_callback(latents, b, frames, h, w, on_chunk);
         }
         decode_sliding_chunks(

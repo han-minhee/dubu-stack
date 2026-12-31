@@ -205,6 +205,11 @@ pub fn validate_job_id(job_id: &str) -> Result<()> {
 }
 
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_bytes_opts(path, data, true)
+}
+
+/// Write `data` atomically via temp file + rename, optionally skipping `fsync` for transient progress updates.
+pub fn atomic_write_bytes_opts(path: &Path, data: &[u8], sync: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -214,7 +219,9 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     let write_res = (|| -> Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -228,13 +235,16 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// Only scheduling metadata lives in memory. The ledger remains authoritative.
+// Scheduling metadata and cached job summaries live in memory. The ledger remains authoritative.
 #[derive(Default)]
 struct JobIndex {
     loaded: bool,
     by_key: std::collections::HashMap<String, String>,
     active: std::collections::HashMap<String, (u8, u64)>,
     queued: std::collections::BTreeSet<(u8, u64, String)>,
+    queued_models: std::collections::HashMap<String, String>,
+    cancelled_ids: std::collections::HashSet<String>,
+    summaries: std::collections::HashMap<String, MediaJob>,
 }
 impl JobIndex {
     fn update(&mut self, job: &MediaJob) {
@@ -244,14 +254,61 @@ impl JobIndex {
         // bits of a floating-point timestamp between persistence and claim.
         if let Some((rank, time)) = self.active.remove(&job.job_id) {
             self.queued.remove(&(rank, time, job.job_id.clone()));
+            self.queued_models.remove(&job.job_id);
+        }
+        if job.cancel_requested {
+            self.cancelled_ids.insert(job.job_id.clone());
         }
         if !job.status.is_terminal() {
             let key = (job.priority_rank, job.created_at.to_bits());
             self.active.insert(job.job_id.clone(), key);
             if job.status == JobStatus::Queued {
                 self.queued.insert((key.0, key.1, job.job_id.clone()));
+                self.queued_models
+                    .insert(job.job_id.clone(), job.model.clone());
             }
         }
+        self.summaries.insert(job.job_id.clone(), job.clone());
+    }
+
+    fn remove_missing(&mut self, job_id: &str) {
+        if let Some((rank, time)) = self.active.remove(job_id) {
+            self.queued.remove(&(rank, time, job_id.to_owned()));
+        }
+        self.queued_models.remove(job_id);
+        self.cancelled_ids.remove(job_id);
+        self.summaries.remove(job_id);
+        self.by_key.retain(|_, id| id != job_id);
+    }
+
+    fn pick_next_queued(
+        &self,
+        preferred_models: &[String],
+        max_aging_secs: f64,
+    ) -> Option<(u8, u64, String)> {
+        let first = self.queued.first()?;
+        if preferred_models.is_empty() {
+            return Some(first.clone());
+        }
+        let target_rank = first.0;
+        let oldest_created = f64::from_bits(first.1);
+        let now = now_secs();
+        if max_aging_secs >= 0.0 && (now - oldest_created) >= max_aging_secs {
+            return Some(first.clone());
+        }
+        for entry in self.queued.iter() {
+            if entry.0 != target_rank {
+                break;
+            }
+            if self
+                .queued_models
+                .get(&entry.2)
+                .is_some_and(|m| preferred_models.iter().any(|p| p == m))
+            {
+                return Some(entry.clone());
+            }
+        }
+        Some(first.clone())
     }
 }
 
@@ -358,9 +415,18 @@ impl JobStore {
     }
 
     fn write_job_locked(&self, index: &mut JobIndex, job: &MediaJob) -> Result<()> {
+        self.write_job_locked_opts(index, job, true)
+    }
+
+    fn write_job_locked_opts(
+        &self,
+        index: &mut JobIndex,
+        job: &MediaJob,
+        sync: bool,
+    ) -> Result<()> {
         validate_job_id(&job.job_id)?;
         let bytes = serde_json::to_vec_pretty(job)?;
-        atomic_write_bytes(&self.job_path(&job.job_id), &bytes)?;
+        atomic_write_bytes_opts(&self.job_path(&job.job_id), &bytes, sync)?;
         index.update(job);
         Ok(())
     }
@@ -443,20 +509,28 @@ impl JobStore {
     }
 
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<MediaJob>> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut jobs = self.read_all_locked()?;
+        let index = self.index()?;
+        let mut jobs: Vec<MediaJob> = index.summaries.values().cloned().collect();
         jobs.sort_by(|a, b| b.created_at.total_cmp(&a.created_at));
         jobs.truncate(limit);
         Ok(jobs)
     }
 
     pub fn claim_next_queued(&self) -> Result<Option<MediaJob>> {
+        self.claim_next_queued_with_affinity(&[], 0.0)
+    }
+
+    /// Claim the next queued job, preferring `preferred_models` within the highest non-empty
+    /// priority tier unless the oldest job in that tier has waited at least `max_aging_secs`.
+    pub fn claim_next_queued_with_affinity(
+        &self,
+        preferred_models: &[String],
+        max_aging_secs: f64,
+    ) -> Result<Option<MediaJob>> {
         let mut index = self.index()?;
-        while let Some(order) = index.queued.first().cloned() {
+        while let Some(order) = index.pick_next_queued(preferred_models, max_aging_secs) {
             let Some(mut job) = self.read_job_locked(&order.2)? else {
-                index.queued.remove(&order);
-                index.active.remove(&order.2);
-                index.by_key.retain(|_, id| *id != order.2);
+                index.remove_missing(&order.2);
                 continue;
             };
             ensure!(job.job_id == order.2, "job ID does not match ledger file");
@@ -523,7 +597,9 @@ impl JobStore {
                 job.retries = v;
             }
             job.updated_at = now_secs();
-            self.write_job_locked(&mut index, &job)?;
+            let durable =
+                job.status == JobStatus::Queued || job.status.is_terminal() || job.cancel_requested;
+            self.write_job_locked_opts(&mut index, &job, durable)?;
             job
         };
         if new_status.is_terminal() {
@@ -563,11 +639,10 @@ impl JobStore {
         if validate_job_id(job_id).is_err() {
             return false;
         }
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read_job_locked(job_id)
-            .ok()
-            .flatten()
-            .is_some_and(|j| j.cancel_requested)
+        let Ok(index) = self.index() else {
+            return false;
+        };
+        index.cancelled_ids.contains(job_id)
     }
 
     pub fn recover_incomplete_jobs(&self) -> Result<Vec<String>> {
@@ -629,5 +704,99 @@ impl JobStore {
         fs::rename(&tmp_path, &final_path)?;
         self.purge_scratch(job_id);
         Ok((final_path, digest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_store() -> (tempfile::TempDir, JobStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = JobStore::new(dir.path()).expect("store");
+        (dir, store)
+    }
+
+    #[test]
+    fn cancel_flag_is_served_from_memory_index() {
+        let (_dir, store) = temp_store();
+        let (job, _) = store
+            .submit_job("k1", "h1", "image", "model-a", "P2_image", json!({}), 4)
+            .expect("submit");
+        assert!(!store.is_cancel_requested(&job.job_id));
+        store.request_cancel(&job.job_id).expect("cancel");
+        // Removing the backing file proves the hot poll path does not hit disk.
+        let _ = fs::remove_file(store.job_path(&job.job_id));
+        assert!(store.is_cancel_requested(&job.job_id));
+    }
+
+    #[test]
+    fn claim_with_affinity_respects_priority_and_aging() {
+        let (_dir, store) = temp_store();
+        let (j_a, _) = store
+            .submit_job("ka", "ha", "image", "model-a", "P2_image", json!({}), 4)
+            .expect("submit a");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (j_b, _) = store
+            .submit_job("kb", "hb", "image", "model-b", "P2_image", json!({}), 4)
+            .expect("submit b");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (j_p1, _) = store
+            .submit_job("kp1", "hp1", "tts", "model-c", "P1_audio", json!({}), 1)
+            .expect("submit p1");
+
+        let preferred = vec!["model-b".to_owned()];
+        // Higher-priority tier (P1_audio) still wins over preferred model in P2_image.
+        let first = store
+            .claim_next_queued_with_affinity(&preferred, 60.0)
+            .expect("claim 1")
+            .expect("job 1");
+        assert_eq!(first.job_id, j_p1.job_id);
+
+        // Within P2_image and before aging deadline, model-b affinity wins.
+        let second = store
+            .claim_next_queued_with_affinity(&preferred, 60.0)
+            .expect("claim 2")
+            .expect("job 2");
+        assert_eq!(second.job_id, j_b.job_id);
+
+        // Aging deadline of 0.0 forces strict FIFO even for preferred model.
+        let (j_d, _) = store
+            .submit_job("kd", "hd", "image", "model-b", "P2_image", json!({}), 4)
+            .expect("submit d");
+        let third = store
+            .claim_next_queued_with_affinity(&preferred, 0.0)
+            .expect("claim 3")
+            .expect("job 3");
+        assert_eq!(third.job_id, j_a.job_id);
+        let fourth = store
+            .claim_next_queued_with_affinity(&preferred, 60.0)
+            .expect("claim 4")
+            .expect("job 4");
+        assert_eq!(fourth.job_id, j_d.job_id);
+    }
+
+    #[test]
+    fn list_jobs_uses_cached_summaries_and_tracks_transitions() {
+        let (_dir, store) = temp_store();
+        let (j1, _) = store
+            .submit_job("k1", "h1", "image", "model-a", "P2_image", json!({}), 4)
+            .expect("submit 1");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (j2, _) = store
+            .submit_job("k2", "h2", "image", "model-b", "P2_image", json!({}), 4)
+            .expect("submit 2");
+        store
+            .transition(&j1.job_id, JobStatus::Scheduled, TransitionPatch::default())
+            .expect("transition scheduled");
+        store
+            .transition(&j1.job_id, JobStatus::Encoding, TransitionPatch::default())
+            .expect("transition encoding");
+        let listed = store.list_jobs(10).expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].job_id, j2.job_id);
+        assert_eq!(listed[1].job_id, j1.job_id);
+        assert_eq!(listed[1].status, JobStatus::Encoding);
     }
 }

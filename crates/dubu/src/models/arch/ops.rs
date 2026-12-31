@@ -206,17 +206,159 @@ pub(crate) fn linear_normed_group(
         && proj.iter().filter(|(m, _)| m.expects_fwht_input()).count() > 1
     {
         scratch.ensure_mm_normed_fwht(dev, batch * cols);
-        quant::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * cols);
         let mut prev_plain: Option<&WeightMatrix> = None;
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        let shared_f16_ready = if batch >= 64
+            && cols.is_multiple_of(64)
+            && proj
+                .iter()
+                .filter(|(m, _)| {
+                    matches!(
+                        m,
+                        WeightMatrix::UProg24 { .. }
+                            | WeightMatrix::U3Sliced { .. }
+                            | WeightMatrix::UProg45 { .. }
+                            | WeightMatrix::UProg46 { .. }
+                            | WeightMatrix::U8H { .. }
+                    )
+                })
+                .count()
+                >= 2
+        {
+            let ldx = crate::kernels::hiprtc::fp16_packed_row_stride(cols);
+            let need_f32_equiv = batch * (ldx / 2);
+            ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.partial_scratch, need_f32_equiv);
+            crate::kernels::hiprtc::try_fwht32_f32_to_f16(
+                dev,
+                inp,
+                &scratch.partial_scratch,
+                Some(&scratch.mm_normed_fwht),
+                batch,
+                cols,
+            )
+        } else {
+            false
+        };
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        let shared_f16_ready = false;
+        if !shared_f16_ready {
+            quant::fwht_rows_block32(dev, inp, &scratch.mm_normed_fwht, batch * cols);
+        }
         for &(mat, out) in proj {
             if mat.expects_fwht_input() {
-                mat.linear_pre_fwht(
-                    dev,
-                    &scratch.mm_normed_fwht,
-                    out,
-                    &scratch.partial_scratch,
-                    batch,
-                );
+                #[cfg(all(feature = "hip", target_os = "linux"))]
+                let f16_done = shared_f16_ready
+                    && match mat {
+                        WeightMatrix::UProg24 {
+                            plane_hi,
+                            plane_lo,
+                            scales,
+                            rows,
+                            cols: mcols,
+                            ..
+                        } => crate::kernels::hiprtc::try_gemm_uprog24_128x128_f16(
+                            dev,
+                            plane_hi,
+                            plane_lo,
+                            scales,
+                            &scratch.partial_scratch,
+                            out,
+                            batch,
+                            *rows,
+                            *mcols,
+                        ),
+                        WeightMatrix::U3Sliced {
+                            plane_b2,
+                            plane_b1,
+                            scales,
+                            rows,
+                            cols: mcols,
+                            ..
+                        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+                            dev,
+                            plane_b2,
+                            plane_b1,
+                            scales,
+                            scales,
+                            &scratch.partial_scratch,
+                            out,
+                            batch,
+                            *rows,
+                            *mcols,
+                            1,
+                        ),
+                        WeightMatrix::UProg45 {
+                            plane_b4,
+                            plane_b1,
+                            scales,
+                            rows,
+                            cols: mcols,
+                            ..
+                        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+                            dev,
+                            plane_b4,
+                            plane_b1,
+                            scales,
+                            scales,
+                            &scratch.partial_scratch,
+                            out,
+                            batch,
+                            *rows,
+                            *mcols,
+                            3,
+                        ),
+                        WeightMatrix::UProg46 {
+                            plane_b4,
+                            plane_b2,
+                            scales,
+                            rows,
+                            cols: mcols,
+                            ..
+                        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+                            dev,
+                            plane_b4,
+                            plane_b2,
+                            scales,
+                            scales,
+                            &scratch.partial_scratch,
+                            out,
+                            batch,
+                            *rows,
+                            *mcols,
+                            4,
+                        ),
+                        WeightMatrix::U8H {
+                            qs,
+                            scales,
+                            rows,
+                            cols: mcols,
+                            ..
+                        } => crate::kernels::hiprtc::try_gemm_rq_128x128_f16(
+                            dev,
+                            qs,
+                            qs,
+                            scales,
+                            scales,
+                            &scratch.partial_scratch,
+                            out,
+                            batch,
+                            *rows,
+                            *mcols,
+                            5,
+                        ),
+                        _ => false,
+                    };
+                #[cfg(not(all(feature = "hip", target_os = "linux")))]
+                let f16_done = false;
+                if !f16_done {
+                    mat.linear_pre_fwht(
+                        dev,
+                        &scratch.mm_normed_fwht,
+                        out,
+                        &scratch.partial_scratch,
+                        batch,
+                    );
+                }
             } else if prev_plain.is_some_and(|p| can_reuse_x_blocksum(p, mat, batch)) {
                 mat.linear_with_q8_1_reuse_x_blocksum(
                     dev,
@@ -744,7 +886,11 @@ pub fn compute_ngram_hash_indices(
         t
     };
 
-    let mut full: Vec<u32> = prev_history.iter().map(|&t| map_tok(t)).collect();
+    let tail_needed = ngram_size.saturating_sub(1);
+    let tail_start = prev_history.len().saturating_sub(tail_needed);
+    let tail = &prev_history[tail_start..];
+    let mut full: Vec<u32> = Vec::with_capacity(tail.len() + batch_tokens.len());
+    full.extend(tail.iter().map(|&t| map_tok(t)));
     let base_idx = full.len();
     full.extend(batch_tokens.iter().map(|&t| map_tok(t)));
     let eos = map_tok(eos_token);
@@ -801,6 +947,70 @@ impl core::ops::Deref for StagedGpuBuf<'_> {
         match self {
             Self::Borrowed(b) => b,
             Self::Owned(b) => b,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_ngram_hash_indices;
+
+    #[test]
+    fn ngram_hash_tail_slice_matches_full_history_across_eos_cuts() {
+        let mults = [
+            0x9E37_79B9_7F4A_7C15u64,
+            0xBF58_476D_1CE4_E5B9,
+            0x94D0_49BB_1331_11EB,
+        ];
+        let vsizes = [1009u64, 1013, 1019, 1021];
+        let offs = [0u64, 1009, 2022, 3041];
+        let full_ref = |prev: &[u32], batch: &[u32], ngram: usize, eos: u32| -> Vec<u32> {
+            let mut full = prev.to_vec();
+            let base = full.len();
+            full.extend_from_slice(batch);
+            let mut out = Vec::new();
+            for b in 0..batch.len() {
+                let pos = base + b;
+                let mut ctx = vec![eos as u64; ngram];
+                ctx[0] = full[pos] as u64;
+                let mut cut = false;
+                for s in 1..ngram {
+                    if pos < s {
+                        cut = true;
+                    }
+                    let t = if cut { eos } else { full[pos - s] };
+                    if t == eos {
+                        cut = true;
+                    }
+                    ctx[s] = if cut { eos as u64 } else { t as u64 };
+                }
+                for n in 2..=ngram {
+                    let mut mixed = ctx[0].wrapping_mul(mults[0]);
+                    for j in 1..n {
+                        mixed ^= ctx[j].wrapping_mul(mults[j]);
+                    }
+                    let base_h = (n - 2) * 2;
+                    for g in 0..2 {
+                        let h_i = base_h + g;
+                        out.push(((mixed % vsizes[h_i]) + offs[h_i]) as u32);
+                    }
+                }
+            }
+            out
+        };
+
+        let long_hist: Vec<u32> = (0..4096u32).map(|i| (i * 17 + 3) % 500 + 1).collect();
+        let eos_hist = [10, 20, 2, 30, 40];
+        for (hist, batch) in [
+            (&[][..], &[5u32, 6, 7][..]),
+            (&[11u32][..], &[12u32, 13][..]),
+            (&eos_hist[..], &[99u32, 100][..]),
+            (&long_hist[..], &[42u32, 43, 44][..]),
+        ] {
+            let got =
+                compute_ngram_hash_indices(hist, batch, None, 3, 4, 2, &mults, &vsizes, &offs, 2);
+            let want = full_ref(hist, batch, 3, 2);
+            assert_eq!(got, want);
         }
     }
 }

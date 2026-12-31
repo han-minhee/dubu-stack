@@ -13,7 +13,21 @@ use serde::{Deserialize, Serialize};
 use crate::kernels::{Device, GpuBuffer};
 use crate::models::diffusion::gpu_ops::{add_inplace_gpu, sub_gpu};
 
-/// Configuration for TeaCache / residual-delta step caching.
+/// Feature forecasting order for residual step caching.
+///
+/// `ZeroOrder` is classic TeaCache residual reuse. `FirstOrder` and `SecondOrder`
+/// apply TaylorSeer finite-difference extrapolation over the most recent computed
+/// backbone residuals, permitting longer skip runs with lower trajectory drift.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForecastOrder {
+    #[default]
+    ZeroOrder,
+    FirstOrder,
+    SecondOrder,
+}
+
+/// Configuration for TeaCache / TaylorSeer residual-delta step caching.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TeaCacheConfig {
     /// Master switch. When `false` or `rel_l1_thresh <= 0.0`, every step executes verbatim.
@@ -29,6 +43,9 @@ pub struct TeaCacheConfig {
     pub last_step_unconditional: bool,
     /// Upper bound on consecutive cached steps before forcing a fresh evaluation.
     pub max_consecutive_skips: usize,
+    /// Residual forecasting order (defaults to `ZeroOrder` for exact TeaCache compatibility).
+    #[serde(default)]
+    pub forecast_order: ForecastOrder,
 }
 
 impl TeaCacheConfig {
@@ -41,6 +58,7 @@ impl TeaCacheConfig {
             first_step_unconditional: true,
             last_step_unconditional: true,
             max_consecutive_skips: 0,
+            forecast_order: ForecastOrder::ZeroOrder,
         }
     }
 
@@ -53,6 +71,7 @@ impl TeaCacheConfig {
             first_step_unconditional: true,
             last_step_unconditional: true,
             max_consecutive_skips: 1,
+            forecast_order: ForecastOrder::ZeroOrder,
         }
     }
 
@@ -65,6 +84,7 @@ impl TeaCacheConfig {
             first_step_unconditional: true,
             last_step_unconditional: true,
             max_consecutive_skips: 2,
+            forecast_order: ForecastOrder::ZeroOrder,
         }
     }
 
@@ -77,6 +97,20 @@ impl TeaCacheConfig {
             first_step_unconditional: true,
             last_step_unconditional: true,
             max_consecutive_skips: 3,
+            forecast_order: ForecastOrder::ZeroOrder,
+        }
+    }
+
+    /// TaylorSeer 2nd-order finite-difference forecasting preset (`max_consecutive_skips = 3`).
+    pub const fn taylor_seer() -> Self {
+        Self {
+            enabled: true,
+            rel_l1_thresh: 0.28,
+            poly_coeffs: [0.0, 0.0, 0.0, 1.0, 0.0],
+            first_step_unconditional: true,
+            last_step_unconditional: true,
+            max_consecutive_skips: 3,
+            forecast_order: ForecastOrder::SecondOrder,
         }
     }
 
@@ -235,11 +269,18 @@ impl TeaCacheController {
     }
 }
 
-/// CPU-resident TeaCache state holding the cached DiT backbone residual (`hidden_out - hidden_in`).
+/// CPU-resident TeaCache / TaylorSeer state holding up to 3 recent backbone residuals
+/// (`hidden_out - hidden_in`) for 0th/1st/2nd-order finite-difference forecasting.
 #[derive(Debug, Clone)]
 pub struct TeaCacheHostState {
     controller: TeaCacheController,
     cached_residual: Vec<f32>,
+    prev_residual_1: Vec<f32>,
+    prev_residual_2: Vec<f32>,
+    history_depth: usize,
+    last_compute_step: Option<usize>,
+    prev_compute_gap: usize,
+    last_skip_offset: usize,
 }
 
 impl TeaCacheHostState {
@@ -247,12 +288,24 @@ impl TeaCacheHostState {
         Self {
             controller: TeaCacheController::new(config),
             cached_residual: Vec::new(),
+            prev_residual_1: Vec::new(),
+            prev_residual_2: Vec::new(),
+            history_depth: 0,
+            last_compute_step: None,
+            prev_compute_gap: 1,
+            last_skip_offset: 1,
         }
     }
 
     pub fn reset(&mut self) {
         self.controller.reset();
         self.cached_residual.clear();
+        self.prev_residual_1.clear();
+        self.prev_residual_2.clear();
+        self.history_depth = 0;
+        self.last_compute_step = None;
+        self.prev_compute_gap = 1;
+        self.last_skip_offset = 1;
     }
 
     pub fn stats(&self) -> TeaCacheStats {
@@ -265,10 +318,22 @@ impl TeaCacheHostState {
         total_steps: usize,
         fingerprint: &[f32],
     ) -> TeaCacheDecision {
-        self.controller.decide(step_idx, total_steps, fingerprint)
+        let decision = self.controller.decide(step_idx, total_steps, fingerprint);
+        if decision == TeaCacheDecision::Compute {
+            if let Some(prev) = self.last_compute_step {
+                self.prev_compute_gap = step_idx.saturating_sub(prev).max(1);
+            }
+            self.last_compute_step = Some(step_idx);
+            self.last_skip_offset = 1;
+        } else {
+            self.last_skip_offset = self
+                .last_compute_step
+                .map_or(1, |prev| step_idx.saturating_sub(prev).max(1));
+        }
+        decision
     }
 
-    /// Store `cached_residual = hidden_out - hidden_in`.
+    /// Store `cached_residual = hidden_out - hidden_in` and shift finite-difference history.
     pub fn store_residual(&mut self, hidden_out: &[f32], hidden_in: &[f32]) -> Result<()> {
         ensure!(
             hidden_out.len() == hidden_in.len(),
@@ -276,6 +341,17 @@ impl TeaCacheHostState {
             hidden_out.len(),
             hidden_in.len()
         );
+        if self.controller.config.forecast_order != ForecastOrder::ZeroOrder
+            && self.cached_residual.len() == hidden_out.len()
+        {
+            if self.prev_residual_1.len() == hidden_out.len() {
+                std::mem::swap(&mut self.prev_residual_2, &mut self.prev_residual_1);
+            }
+            std::mem::swap(&mut self.prev_residual_1, &mut self.cached_residual);
+            self.history_depth = (self.history_depth + 1).min(3);
+        } else {
+            self.history_depth = 1;
+        }
         self.cached_residual.resize(hidden_out.len(), 0.0);
         for ((dst, &o), &i) in self
             .cached_residual
@@ -289,7 +365,7 @@ impl TeaCacheHostState {
         Ok(())
     }
 
-    /// Apply cached residual in-place: `hidden[i] += cached_residual[i]`.
+    /// Apply cached (or Taylor-extrapolated) residual in-place onto `hidden`.
     pub fn apply_residual(&self, hidden: &mut [f32]) -> Result<()> {
         ensure!(
             self.cached_residual.len() == hidden.len(),
@@ -297,18 +373,52 @@ impl TeaCacheHostState {
             self.cached_residual.len(),
             hidden.len()
         );
-        for (dst, &r) in hidden.iter_mut().zip(self.cached_residual.iter()) {
-            *dst += r;
+        let dt = (self.last_skip_offset as f32) / (self.prev_compute_gap.max(1) as f32);
+        match (self.controller.config.forecast_order, self.history_depth) {
+            (ForecastOrder::SecondOrder, d)
+                if d >= 3
+                    && self.prev_residual_1.len() == hidden.len()
+                    && self.prev_residual_2.len() == hidden.len() =>
+            {
+                let c0 = 1.0 + 1.5 * dt + 0.5 * dt * dt;
+                let c1 = -2.0 * dt - dt * dt;
+                let c2 = 0.5 * dt + 0.5 * dt * dt;
+                for i in 0..hidden.len() {
+                    hidden[i] += c0 * self.cached_residual[i]
+                        + c1 * self.prev_residual_1[i]
+                        + c2 * self.prev_residual_2[i];
+                }
+            }
+            (ForecastOrder::FirstOrder | ForecastOrder::SecondOrder, d)
+                if d >= 2 && self.prev_residual_1.len() == hidden.len() =>
+            {
+                let c0 = 1.0 + dt;
+                let c1 = -dt;
+                for i in 0..hidden.len() {
+                    hidden[i] += c0 * self.cached_residual[i] + c1 * self.prev_residual_1[i];
+                }
+            }
+            _ => {
+                for (dst, &r) in hidden.iter_mut().zip(self.cached_residual.iter()) {
+                    *dst += r;
+                }
+            }
         }
         Ok(())
     }
 }
 
-/// GPU-resident TeaCache state keeping the cached DiT backbone residual directly in VRAM
+/// GPU-resident TeaCache / TaylorSeer state keeping up to 3 recent backbone residuals in VRAM
 /// (zero host roundtrips on cache hits or misses).
 pub struct TeaCacheGpuState {
     controller: TeaCacheController,
     cached_residual: Option<GpuBuffer>,
+    prev_residual_1: Option<GpuBuffer>,
+    prev_residual_2: Option<GpuBuffer>,
+    history_depth: usize,
+    last_compute_step: Option<usize>,
+    prev_compute_gap: usize,
+    last_skip_offset: usize,
     cached_elems: usize,
 }
 
@@ -317,12 +427,22 @@ impl TeaCacheGpuState {
         Self {
             controller: TeaCacheController::new(config),
             cached_residual: None,
+            prev_residual_1: None,
+            prev_residual_2: None,
+            history_depth: 0,
+            last_compute_step: None,
+            prev_compute_gap: 1,
+            last_skip_offset: 1,
             cached_elems: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.controller.reset();
+        self.history_depth = 0;
+        self.last_compute_step = None;
+        self.prev_compute_gap = 1;
+        self.last_skip_offset = 1;
         self.cached_elems = 0;
     }
 
@@ -336,7 +456,19 @@ impl TeaCacheGpuState {
         total_steps: usize,
         fingerprint: &[f32],
     ) -> TeaCacheDecision {
-        self.controller.decide(step_idx, total_steps, fingerprint)
+        let decision = self.controller.decide(step_idx, total_steps, fingerprint);
+        if decision == TeaCacheDecision::Compute {
+            if let Some(prev) = self.last_compute_step {
+                self.prev_compute_gap = step_idx.saturating_sub(prev).max(1);
+            }
+            self.last_compute_step = Some(step_idx);
+            self.last_skip_offset = 1;
+        } else {
+            self.last_skip_offset = self
+                .last_compute_step
+                .map_or(1, |prev| step_idx.saturating_sub(prev).max(1));
+        }
+        decision
     }
 
     /// Compute and cache `cached_residual = hidden_out - hidden_in` directly on GPU.
@@ -347,6 +479,18 @@ impl TeaCacheGpuState {
         hidden_in: &GpuBuffer,
         elems: usize,
     ) {
+        if self.controller.config.forecast_order != ForecastOrder::ZeroOrder
+            && self.cached_elems == elems
+            && self.cached_residual.is_some()
+        {
+            if self.prev_residual_1.is_some() {
+                std::mem::swap(&mut self.prev_residual_2, &mut self.prev_residual_1);
+            }
+            std::mem::swap(&mut self.prev_residual_1, &mut self.cached_residual);
+            self.history_depth = (self.history_depth + 1).min(3);
+        } else {
+            self.history_depth = 1;
+        }
         let needs_alloc = match &self.cached_residual {
             Some(buf) => buf.len < elems,
             None => true,
@@ -361,9 +505,9 @@ impl TeaCacheGpuState {
         }
     }
 
-    /// Add cached residual directly onto `hidden` on GPU (`hidden += cached_residual`).
+    /// Add cached (or Taylor-extrapolated) residual directly onto `hidden` on GPU.
     pub fn apply_residual_gpu(&self, dev: &Device, hidden: &GpuBuffer, elems: usize) -> Result<()> {
-        let buf = self
+        let r0 = self
             .cached_residual
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("TeaCacheGpuState has no cached residual"))?;
@@ -372,7 +516,36 @@ impl TeaCacheGpuState {
             "TeaCache GPU cached residual elems ({}) != requested ({elems})",
             self.cached_elems
         );
-        add_inplace_gpu(dev, hidden, buf, elems);
+        let dt = (self.last_skip_offset as f32) / (self.prev_compute_gap.max(1) as f32);
+        match (self.controller.config.forecast_order, self.history_depth) {
+            (ForecastOrder::SecondOrder, d)
+                if d >= 3
+                    && let (Some(r1), Some(r2)) =
+                        (self.prev_residual_1.as_ref(), self.prev_residual_2.as_ref())
+                    && r1.len >= elems
+                    && r2.len >= elems =>
+            {
+                let c0 = 1.0 + 1.5 * dt + 0.5 * dt * dt;
+                let c1 = -2.0 * dt - dt * dt;
+                let c2 = 0.5 * dt + 0.5 * dt * dt;
+                crate::kernels::sampling::scale_add_f32(dev, hidden, r0, c0, elems);
+                crate::kernels::sampling::scale_add_f32(dev, hidden, r1, c1, elems);
+                crate::kernels::sampling::scale_add_f32(dev, hidden, r2, c2, elems);
+            }
+            (ForecastOrder::FirstOrder | ForecastOrder::SecondOrder, d)
+                if d >= 2
+                    && let Some(r1) = self.prev_residual_1.as_ref()
+                    && r1.len >= elems =>
+            {
+                let c0 = 1.0 + dt;
+                let c1 = -dt;
+                crate::kernels::sampling::scale_add_f32(dev, hidden, r0, c0, elems);
+                crate::kernels::sampling::scale_add_f32(dev, hidden, r1, c1, elems);
+            }
+            _ => {
+                add_inplace_gpu(dev, hidden, r0, elems);
+            }
+        }
         Ok(())
     }
 }
@@ -415,6 +588,41 @@ mod tests {
             fast.stats()
         );
         assert!(fast.stats().skip_ratio() >= 0.35);
+    }
+
+    #[test]
+    fn taylor_seer_extrapolates_linear_and_quadratic_trajectories() {
+        let mut cfg = TeaCacheConfig::taylor_seer();
+        cfg.rel_l1_thresh = 10.0;
+        cfg.first_step_unconditional = false;
+        cfg.last_step_unconditional = false;
+        cfg.max_consecutive_skips = 0;
+
+        let mut st = TeaCacheHostState::new(cfg);
+        // r(t) = t^2 + 2t + 1 at t = 0, 1, 2 -> [1, 4, 9]; extrapolated at t = 3 -> 16!
+        for t in 0..3 {
+            let r = (t * t + 2 * t + 1) as f32;
+            assert_eq!(st.decide(t, 5, &[t as f32]), TeaCacheDecision::Compute);
+            st.store_residual(&[r], &[0.0]).unwrap();
+        }
+        cfg.max_consecutive_skips = 2;
+        let mut st2 = TeaCacheHostState::new(cfg);
+        for t in 0..3 {
+            let r = (t * t + 2 * t + 1) as f32;
+            if t == 0 {
+                assert_eq!(st2.decide(t, 5, &[1.0]), TeaCacheDecision::Compute);
+            } else {
+                // Force compute by jumping fingerprint exponentially so rel_l1 > rel_l1_thresh.
+                let fp = 100.0_f32.powi(t as i32);
+                assert_eq!(st2.decide(t, 5, &[fp]), TeaCacheDecision::Compute);
+            }
+            st2.store_residual(&[r], &[0.0]).unwrap();
+        }
+        // Step 3 with identical fingerprint hits cache and extrapolates quadratic r(3) = 16.0.
+        assert_eq!(st2.decide(3, 5, &[10_000.0]), TeaCacheDecision::ReuseCached);
+        let mut h = [0.0f32];
+        st2.apply_residual(&mut h).unwrap();
+        assert!((h[0] - 16.0).abs() < 1e-4, "expected 16.0, got {}", h[0]);
     }
 
     #[test]

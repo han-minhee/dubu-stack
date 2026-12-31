@@ -32,7 +32,7 @@ pub use dist::{
     try_dsv41_mhc_pre_rms_norm_fwht_q8_1,
 };
 pub(crate) use gemm::{
-    enter_fp16_rq_wmma, try_fwht32_f32_to_f16, try_geglu_fwht32_f32_to_f16,
+    enter_fp16_rq_wmma, fp16_packed_row_stride, try_fwht32_f32_to_f16, try_geglu_fwht32_f32_to_f16,
     try_gemm_rq_128x128_f16, try_gemm_rq_fmt1_ol_128x128_f16, try_gemm_uprog24_128x128_f16,
 };
 pub use gemm::{

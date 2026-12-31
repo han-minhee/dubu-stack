@@ -30,9 +30,10 @@ pub(super) fn gpu_forward_nemochonk_attn(
     let nc = &cfg.frontier.nemochonk;
     let eps = cfg.rms_norm_eps;
     let h = cfg.hidden_size;
-    let wo_key = format!("blk.{layer_idx}.attn_output.weight");
     let capture_io = scoped.as_ref().is_some_and(|s| s.opts.capture_module_io);
-    let hook_wo = has_lora_target(lora, &wo_key) || capture_io;
+    let wo_key =
+        (capture_io || lora.is_some()).then(|| format!("blk.{layer_idx}.attn_output.weight"));
+    let hook_wo = wo_key.as_deref().is_some_and(|k| has_lora_target(lora, k)) || capture_io;
 
     match attn {
         NemoChonkAttnWeights::Gdp {
@@ -385,12 +386,12 @@ pub(super) fn gpu_forward_nemochonk_attn(
                 );
                 linear_blocksum(dev, scratch, wo, &gated_out, o_out, batch);
             }
-            if hook_wo {
-                if has_lora_target(lora, &wo_key) {
+            if hook_wo && let Some(wo_key) = wo_key.as_deref() {
+                if has_lora_target(lora, wo_key) {
                     apply_lora_2d(
                         dev,
                         lora,
-                        &wo_key,
+                        wo_key,
                         &gated_out,
                         o_out,
                         &scratch.lora_h,
@@ -399,7 +400,15 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     );
                 }
                 if let Some(sc) = scoped.as_deref_mut() {
-                    sc.record_last_row_io(dev, wo_key, &gated_out, wo.cols(), o_out, h, batch)?;
+                    sc.record_last_row_io(
+                        dev,
+                        wo_key.to_owned(),
+                        &gated_out,
+                        wo.cols(),
+                        o_out,
+                        h,
+                        batch,
+                    )?;
                 }
             }
             tp_allreduce_f32_inplace(
@@ -519,11 +528,33 @@ pub(super) fn gpu_forward_nemochonk_attn(
                 idx_dim,
                 nc.layer_norm_eps,
             );
-            let ik_cache = seq
-                .indexer_k_raw
-                .entry(layer_idx)
-                .or_insert_with(|| dev.zeros_f32(max_len * idx_dim))
-                .clone();
+            let needed_ik = (start_pos + batch) * idx_dim;
+            let max_ik = max_len * idx_dim;
+            let ik_cache = if let Some(existing) = seq.indexer_k_raw.get(&layer_idx) {
+                if existing.len >= needed_ik {
+                    existing.clone()
+                } else {
+                    let cap = needed_ik
+                        .max(4096)
+                        .next_power_of_two()
+                        .min(max_ik.max(needed_ik));
+                    let grown = dev.zeros_f32(cap);
+                    if start_pos > 0 {
+                        copy_slice(dev, existing, &grown, 0, 0, start_pos * idx_dim);
+                    }
+                    seq.indexer_k_raw.insert(layer_idx, grown.clone());
+                    seq.clear_gpu_graphs();
+                    grown
+                }
+            } else {
+                let cap = needed_ik
+                    .max(4096)
+                    .next_power_of_two()
+                    .min(max_ik.max(needed_ik));
+                let buf = dev.zeros_f32(cap);
+                seq.indexer_k_raw.insert(layer_idx, buf.clone());
+                buf
+            };
             copy_slice(
                 dev,
                 &scratch.hy4_idx_k,
@@ -641,12 +672,12 @@ pub(super) fn gpu_forward_nemochonk_attn(
 
             let attn_out_buf = scratch.attn_out.clone();
             linear_blocksum(dev, scratch, wo, &attn_out_buf, o_out, batch);
-            if hook_wo {
-                if has_lora_target(lora, &wo_key) {
+            if hook_wo && let Some(wo_key) = wo_key.as_deref() {
+                if has_lora_target(lora, wo_key) {
                     apply_lora_2d(
                         dev,
                         lora,
-                        &wo_key,
+                        wo_key,
                         &attn_out_buf,
                         o_out,
                         &scratch.lora_h,
@@ -655,7 +686,15 @@ pub(super) fn gpu_forward_nemochonk_attn(
                     );
                 }
                 if let Some(sc) = scoped {
-                    sc.record_last_row_io(dev, wo_key, &attn_out_buf, wo.cols(), o_out, h, batch)?;
+                    sc.record_last_row_io(
+                        dev,
+                        wo_key.to_owned(),
+                        &attn_out_buf,
+                        wo.cols(),
+                        o_out,
+                        h,
+                        batch,
+                    )?;
                 }
             }
             tp_allreduce_f32_inplace(

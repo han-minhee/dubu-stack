@@ -1473,11 +1473,58 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
-            ModelWeightsVariant::DeepSeekV41(_)
-            | ModelWeightsVariant::Ernie55(_)
-            | ModelWeightsVariant::NemoChonk(_)
-            | ModelWeightsVariant::Ling3(_)
-            | ModelWeightsVariant::MuseGlimmer(_) => {
+            ModelWeightsVariant::DeepSeekV41(w) => {
+                crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::NemoChonk(w) => {
+                crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::MuseGlimmer(w) => {
+                crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
+                    &self.dev,
+                    &self.config,
+                    w,
+                    &self.weights.token_embd,
+                    &self.weights.output_norm,
+                    lm_head,
+                    tokens,
+                    kv,
+                    seq,
+                    start_pos,
+                    scratch,
+                    self.dist.as_ref(),
+                    verify_k,
+                )?;
+            }
+            ModelWeightsVariant::Ernie55(_) | ModelWeightsVariant::Ling3(_) => {
                 return Err(crate::models::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"
                         .into(),
@@ -1646,7 +1693,7 @@ impl TransformerModel {
                 )?;
             }
             ModelWeightsVariant::NemoChonk(w) => {
-                crate::models::arch::nemochonk::gpu_forward_nemochonk_scoped_with_lora(
+                crate::models::arch::nemochonk::gpu_forward_nemochonk_scoped_with_lora_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -1661,6 +1708,7 @@ impl TransformerModel {
                     self.dist.as_ref(),
                     &mut ctrl,
                     lora,
+                    self.npu.as_deref(),
                 )?;
             }
             ModelWeightsVariant::Ling3(w) => {

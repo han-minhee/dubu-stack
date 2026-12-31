@@ -131,11 +131,24 @@ pub fn canonical_digest(value: &Value) -> String {
 }
 
 pub fn load_workflow_spec(workflows_dir: &Path, name: &str) -> Result<Value> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<std::path::PathBuf, Value>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     let path = workflows_dir.join(name);
+    if let Ok(guard) = cache.read()
+        && let Some(cached) = guard.get(&path)
+    {
+        return Ok(cached.clone());
+    }
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read workflow {}", path.display()))?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse workflow {}", path.display()))
+    let val: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse workflow {}", path.display()))?;
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(path, val.clone());
+    }
+    Ok(val)
 }
 
 pub fn krea2_workflow_sha256(workflows_dir: &Path) -> Result<String> {
