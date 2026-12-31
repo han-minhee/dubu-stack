@@ -40,53 +40,57 @@ pub(super) fn gpu_forward_ling3_ffn(
                 let u_buf = scratch.up.clone();
                 if batch > 1
                     && let Some(n) = npu_prefill
+                    && crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, up, batch)
                 {
-                    if expert_limit <= 0.0
-                        && crate::models::npu_bridge::try_ffn_npu_fused(
-                            dev, n, cfg, gate, up, down, normed_in, o_out, batch, false,
+                    let fused_out = if expert_limit <= 0.0 {
+                        crate::models::npu_bridge::try_ffn_npu_fused_with_act_ex(
+                            dev, n, gate, up, down, normed_in, o_out, batch, false, false,
                         )
-                    {
+                    } else {
+                        crate::models::npu_bridge::FusedFfnOutcome::NotEligible
+                    };
+                    if fused_out == crate::models::npu_bridge::FusedFfnOutcome::Executed {
                         return Ok(());
                     }
-                    crate::models::npu_bridge::linear_pair_gpu_npu(
-                        dev,
-                        Some(n),
-                        gate,
-                        up,
-                        normed_in,
-                        &g_buf,
-                        &u_buf,
-                        &scratch.partial_scratch,
-                        batch,
-                        false,
-                    );
-                    if expert_limit > 0.0 {
-                        activation::fused_swiglu_post_clamped(
+                    if fused_out != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed {
+                        crate::models::npu_bridge::linear_pair_gpu_npu(
                             dev,
+                            Some(n),
+                            gate,
+                            up,
+                            normed_in,
                             &g_buf,
                             &u_buf,
-                            &g_buf,
-                            batch * inter,
-                            expert_limit,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
                         );
-                    } else {
-                        activation::fused_swiglu(dev, &g_buf, &u_buf, &g_buf, batch * inter);
+                        if expert_limit > 0.0 {
+                            activation::fused_swiglu_post_clamped(
+                                dev,
+                                &g_buf,
+                                &u_buf,
+                                &g_buf,
+                                batch * inter,
+                                expert_limit,
+                            );
+                        } else {
+                            activation::fused_swiglu(dev, &g_buf, &u_buf, &g_buf, batch * inter);
+                        }
+                        if !crate::models::npu_bridge::dispatch_linear_gpu_npu(
+                            dev,
+                            Some(n),
+                            down,
+                            &g_buf,
+                            o_out,
+                            &scratch.partial_scratch,
+                            batch,
+                            false,
+                        ) {
+                            ling3_linear(dev, scratch, down, &g_buf, o_out, batch, use_q8);
+                        }
+                        return Ok(());
                     }
-                    if !crate::models::npu_bridge::try_linear_m_split_gpu_npu(
-                        dev,
-                        Some(n),
-                        down,
-                        &g_buf,
-                        o_out,
-                        &scratch.partial_scratch,
-                        batch,
-                        false,
-                    ) && !crate::models::npu_bridge::try_linear_npu(
-                        dev, n, down, &g_buf, o_out, batch, false,
-                    ) {
-                        ling3_linear(dev, scratch, down, &g_buf, o_out, batch, use_q8);
-                    }
-                    return Ok(());
                 }
                 ling3_linear_group(
                     dev,

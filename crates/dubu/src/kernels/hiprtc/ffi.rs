@@ -116,6 +116,12 @@ pub struct HipApi {
     pub hip_device_synchronize: unsafe extern "C" fn() -> HipError,
     pub hip_stream_create_with_flags:
         unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint) -> HipError,
+    pub hip_stream_create_with_priority: Option<
+        unsafe extern "C" fn(stream: *mut HipStream, flags: c_uint, priority: c_int) -> HipError,
+    >,
+    pub hip_device_get_stream_priority_range: Option<
+        unsafe extern "C" fn(least_priority: *mut c_int, greatest_priority: *mut c_int) -> HipError,
+    >,
     pub hip_stream_synchronize: unsafe extern "C" fn(stream: HipStream) -> HipError,
     pub hip_stream_wait_event:
         Option<unsafe extern "C" fn(stream: HipStream, event: HipEvent, flags: c_uint) -> HipError>,
@@ -237,6 +243,14 @@ impl HipApi {
                 hip_memcpy_async: load_sym(hip_lib, "hipMemcpyAsync")?,
                 hip_device_synchronize: load_sym(hip_lib, "hipDeviceSynchronize")?,
                 hip_stream_create_with_flags: load_sym(hip_lib, "hipStreamCreateWithFlags")?,
+                hip_stream_create_with_priority: try_load_sym(
+                    hip_lib,
+                    "hipStreamCreateWithPriority",
+                ),
+                hip_device_get_stream_priority_range: try_load_sym(
+                    hip_lib,
+                    "hipDeviceGetStreamPriorityRange",
+                ),
                 hip_stream_synchronize: load_sym(hip_lib, "hipStreamSynchronize")?,
                 hip_stream_wait_event: try_load_sym(hip_lib, "hipStreamWaitEvent"),
                 hip_host_register: try_load_sym(hip_lib, "hipHostRegister"),

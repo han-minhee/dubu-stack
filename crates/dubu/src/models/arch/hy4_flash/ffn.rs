@@ -32,14 +32,22 @@ pub(super) fn gpu_forward_hy4_ffn(
     match ffn {
         Hy4FlashFfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
+            let dense_ready =
+                crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, up, batch);
             let dense_outcome = npu_prefill
                 .filter(|n| {
-                    n.should_parallel_split_gemm(
-                        crate::core::DType::F16,
-                        batch,
-                        gate.rows(),
-                        gate.cols(),
-                    )
+                    dense_ready
+                        && (n.should_parallel_split_gemm(
+                            crate::core::DType::F16,
+                            batch,
+                            gate.rows(),
+                            gate.cols(),
+                        ) || n.should_offload_prefill_gemm(
+                            crate::core::DType::F16,
+                            batch,
+                            gate.rows(),
+                            gate.cols(),
+                        ))
                 })
                 .map_or(
                     crate::models::npu_bridge::FusedFfnOutcome::NotEligible,
@@ -59,8 +67,8 @@ pub(super) fn gpu_forward_hy4_ffn(
                     },
                 );
             if dense_outcome != crate::models::npu_bridge::FusedFfnOutcome::Executed {
-                let allow_npu_retry =
-                    dense_outcome != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed;
+                let allow_npu_retry = dense_ready
+                    && dense_outcome != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed;
                 if allow_npu_retry
                     && npu_prefill.is_some_and(|n| {
                         n.should_parallel_split_gemm(
@@ -859,19 +867,23 @@ pub(super) fn gpu_forward_hy4_ffn(
 
             let t_sh = Instant::now();
             let sh_inter = shexp_gate.rows();
-            if npu_prefill.is_some_and(|n| {
-                n.should_parallel_split_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    shexp_gate.rows(),
-                    shexp_gate.cols(),
-                ) || n.should_offload_prefill_gemm(
-                    crate::core::DType::F16,
-                    batch,
-                    shexp_gate.rows(),
-                    shexp_gate.cols(),
-                )
-            }) {
+            let shexp_ready =
+                crate::models::npu_bridge::will_dispatch_pair_npu(npu_prefill, shexp_up, batch);
+            if shexp_ready
+                && npu_prefill.is_some_and(|n| {
+                    n.should_parallel_split_gemm(
+                        crate::core::DType::F16,
+                        batch,
+                        shexp_gate.rows(),
+                        shexp_gate.cols(),
+                    ) || n.should_offload_prefill_gemm(
+                        crate::core::DType::F16,
+                        batch,
+                        shexp_gate.rows(),
+                        shexp_gate.cols(),
+                    )
+                })
+            {
                 let shexp_outcome = npu_prefill.map_or(
                     crate::models::npu_bridge::FusedFfnOutcome::NotEligible,
                     |n| {

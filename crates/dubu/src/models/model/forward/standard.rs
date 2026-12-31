@@ -469,20 +469,15 @@ impl TransformerModel {
                             .as_deref()
                             .is_some_and(|k| crate::models::lora::has_lora_target(lora, k));
                     let run_std_dense_ffn = |sc: &mut ExecutionScratch| -> Result<()> {
-                        let use_npu_ffn = crate::models::npu_bridge::will_dispatch_pair_npu(
+                        let npu_pair = crate::models::npu_bridge::will_dispatch_pair_npu(
                             npu_prefill,
                             up,
                             batch,
-                        ) || crate::models::npu_bridge::will_dispatch_weight_npu(
-                            npu_prefill,
-                            gate,
-                            batch,
                         );
-                        if use_npu_ffn
-                            && crate::models::npu_bridge::try_ffn_npu_fused(
+                        let fused_out = if npu_pair && let Some(n) = npu_prefill {
+                            crate::models::npu_bridge::try_ffn_npu_fused_with_act_ex(
                                 &self.dev,
-                                npu_prefill.unwrap(),
-                                &self.config,
+                                n,
                                 gate,
                                 up,
                                 down,
@@ -490,11 +485,19 @@ impl TransformerModel {
                                 &sc.ffn_out,
                                 batch,
                                 false,
+                                self.config.frontier.ffn_activation
+                                    == crate::models::config::FfnActivation::GeGlu,
                             )
-                        {
+                        } else {
+                            crate::models::npu_bridge::FusedFfnOutcome::NotEligible
+                        };
+                        if fused_out == crate::models::npu_bridge::FusedFfnOutcome::Executed {
                             return Ok(());
                         }
-                        if use_npu_ffn {
+                        if npu_pair
+                            && fused_out
+                                != crate::models::npu_bridge::FusedFfnOutcome::AttemptedFailed
+                        {
                             crate::models::npu_bridge::linear_pair_gpu_npu(
                                 &self.dev,
                                 npu_prefill,

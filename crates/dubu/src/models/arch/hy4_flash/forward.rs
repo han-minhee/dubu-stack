@@ -682,11 +682,21 @@ pub(super) fn gpu_forward_hy4_flash_core(
         }
         let l_start = dev.launch_count();
         let l_t0 = Instant::now();
+        let mark = |t0: Instant| -> f64 {
+            if sync_prof {
+                let _ = dev.sync();
+                t0.elapsed().as_secs_f64() * 1e3
+            } else {
+                0.0
+            }
+        };
+        let mut other_ms = 0.0f64;
 
         if let Some(e_idx) = engram_layer_map[l]
             && let Some(eng) = &lw.engram
         {
             let t_eng = Instant::now();
+            let t_eng_mark = Instant::now();
             let (ref ids, ref valid, ref mut handle_opt) = engram_plan[e_idx];
             let rows_f32 = if let Some(hnd) = handle_opt.take() {
                 hnd.wait()?
@@ -732,10 +742,12 @@ pub(super) fn gpu_forward_hy4_flash_core(
                 let _ = dev.sync();
                 p.engram_ms += t_eng.elapsed().as_secs_f64() * 1e3;
             }
+            other_ms += mark(t_eng_mark);
         }
 
         // Attention subblock with Identity-Comb HC.
         let t_hc1 = Instant::now();
+        let t_mla_mark = Instant::now();
         gpu_hy4_hc_pre(
             dev,
             &scratch.x,
@@ -792,9 +804,11 @@ pub(super) fn gpu_forward_hy4_flash_core(
             let _ = dev.sync();
             p.hc_ms += t_hc2.elapsed().as_secs_f64() * 1e3;
         }
+        let attn_norm_qkv_ms = mark(t_mla_mark);
 
         // FFN / Latent MoE subblock with Identity-Comb HC.
         let t_hc3 = Instant::now();
+        let t_ffn_norm_mark = Instant::now();
         gpu_hy4_hc_pre(
             dev,
             &scratch.x,
@@ -822,6 +836,8 @@ pub(super) fn gpu_forward_hy4_flash_core(
             let _ = dev.sync();
             p.hc_ms += t_hc3.elapsed().as_secs_f64() * 1e3;
         }
+        let ffn_norm_ms = mark(t_ffn_norm_mark);
+        let t_ffn_mark = Instant::now();
 
         gpu_forward_hy4_ffn(
             dev,
@@ -850,6 +866,7 @@ pub(super) fn gpu_forward_hy4_flash_core(
             let _ = dev.sync();
             p.hc_ms += t_hc4.elapsed().as_secs_f64() * 1e3;
         }
+        let ffn_or_moe_ms = mark(t_ffn_mark);
 
         if let Some(sc) = scoped.as_deref_mut() {
             if sync_prof {
@@ -864,6 +881,10 @@ pub(super) fn gpu_forward_hy4_flash_core(
                         "hy4-mla".into()
                     },
                     total_ms: l_t0.elapsed().as_secs_f64() * 1e3,
+                    attn_norm_qkv_ms,
+                    ffn_norm_ms,
+                    ffn_or_moe_ms,
+                    other_ms,
                     kernel_launches: dev.launch_count().saturating_sub(l_start),
                     active_bytes: lw.active_gpu_bytes(cfg.n_experts_used),
                     ..Default::default()

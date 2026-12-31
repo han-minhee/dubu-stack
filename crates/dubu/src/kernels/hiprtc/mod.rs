@@ -119,9 +119,27 @@ fn xdna_aux_stream(api: &HipApi) -> Option<&'static XdnaAuxStream> {
         api.hip_event_record?;
         api.hip_stream_wait_event?;
         let mut stream: HipStream = std::ptr::null_mut();
-        if unsafe { (api.hip_stream_create_with_flags)(&mut stream, HIP_STREAM_NON_BLOCKING) }
-            != HIP_SUCCESS
-            || stream.is_null()
+        let mut created = false;
+        if let Some(create_prio) = api.hip_stream_create_with_priority {
+            let mut priority: std::ffi::c_int = -1;
+            if let Some(range_fn) = api.hip_device_get_stream_priority_range {
+                let mut least: std::ffi::c_int = 0;
+                let mut greatest: std::ffi::c_int = 0;
+                if unsafe { range_fn(&raw mut least, &raw mut greatest) } == HIP_SUCCESS {
+                    priority = greatest;
+                }
+            }
+            let rc = unsafe { create_prio(&raw mut stream, HIP_STREAM_NON_BLOCKING, priority) };
+            if rc == HIP_SUCCESS && !stream.is_null() {
+                created = true;
+            } else {
+                stream = std::ptr::null_mut();
+            }
+        }
+        if !created
+            && (unsafe { (api.hip_stream_create_with_flags)(&mut stream, HIP_STREAM_NON_BLOCKING) }
+                != HIP_SUCCESS
+                || stream.is_null())
         {
             return None;
         }

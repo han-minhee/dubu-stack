@@ -790,6 +790,9 @@ pub(crate) fn get_cached_quant_payload(
     {
         return Some(hit);
     }
+    if session.should_use_nonblocking_weight_cache() {
+        return None;
+    }
     let built = match weight {
         WeightMatrix::Q4_0SoA {
             qs,
