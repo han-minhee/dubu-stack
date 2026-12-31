@@ -81,10 +81,9 @@ use cubecl::hip::compute::HipServer;
 use cubecl::server::{Handle, ServerError};
 use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_uint, c_void};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use cache::load_or_compile_hsaco;
 #[cfg(test)]

@@ -33,9 +33,7 @@ pub(crate) fn unregister_rdma_mr(
     recv_hptr: usize,
     recv_len: usize,
 ) {
-    let Ok(mut entries) = rdma_mr_cache().lock() else {
-        return;
-    };
+    let mut entries = rdma_mr_cache().lock().unwrap_or_else(|e| e.into_inner());
     let mut i = 0;
     while i < entries.len() {
         let e = &entries[i];
@@ -140,21 +138,21 @@ fn get_or_register_rdma_mrs_inner(
             tracing::info!(
                 "hiprtc zero-copy UMA RDMA MRs registered (send={send_len}B, recv={recv_len}B)"
             );
+            entries.push(RegisteredMrEntry {
+                owner,
+                explicit_unreg,
+                unreg_fn: api.hip_host_unregister,
+                send_hptr: sk,
+                send_len,
+                recv_hptr: rk,
+                recv_len,
+                send_dptr: Some(s),
+                recv_dptr: Some(r),
+            });
             Some((s, r))
         }
         _ => None,
     };
-    entries.push(RegisteredMrEntry {
-        owner,
-        explicit_unreg,
-        unreg_fn: api.hip_host_unregister,
-        send_hptr: sk,
-        send_len,
-        recv_hptr: rk,
-        recv_len,
-        send_dptr: out.map(|(s, _)| s),
-        recv_dptr: out.map(|(_, r)| r),
-    });
     out
 }
 
