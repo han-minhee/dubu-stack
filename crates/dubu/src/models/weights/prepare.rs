@@ -76,28 +76,43 @@ pub(crate) fn read_f32_vector(gguf: &GgufFile, name: &str) -> Result<Vec<f32>> {
     let info = gguf.tensor_info(name)?;
     let raw = gguf.tensor_bytes(name)?;
     let n = info.n_elements();
-    let mut out = vec![0.0f32; n];
-    match info.ggml_type {
-        GgmlType::F32 => {
-            for (i, c) in raw[..n * 4].as_chunks::<4>().0.iter().enumerate() {
-                out[i] = f32::from_le_bytes(*c);
-            }
-        }
-        GgmlType::F16 => {
-            for (i, c) in raw[..n * 2].as_chunks::<2>().0.iter().enumerate() {
-                out[i] = f16::from_le_bytes(*c).to_f32();
-            }
-        }
-        GgmlType::BF16 => {
-            for (i, c) in raw[..n * 2].as_chunks::<2>().0.iter().enumerate() {
-                out[i] = bf16::from_le_bytes(*c).to_f32();
-            }
-        }
+    let elem_bytes = match info.ggml_type {
+        GgmlType::F32 => 4,
+        GgmlType::F16 | GgmlType::BF16 => 2,
         other => {
             return Err(ModelError::Unsupported(format!(
                 "1D vector {name} has unsupported type {other:?}"
             )));
         }
+    };
+    let expected = n
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| ModelError::Unsupported(format!("1D vector {name} byte length overflow")))?;
+    if raw.len() < expected {
+        return Err(ModelError::Unsupported(format!(
+            "1D vector {name} truncated: expected {expected} B, got {} B",
+            raw.len()
+        )));
+    }
+    let raw = &raw[..expected];
+    let mut out = vec![0.0f32; n];
+    match info.ggml_type {
+        GgmlType::F32 => {
+            for (dst, c) in out.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
+                *dst = f32::from_le_bytes(*c);
+            }
+        }
+        GgmlType::F16 => {
+            for (dst, c) in out.iter_mut().zip(raw.as_chunks::<2>().0.iter()) {
+                *dst = f16::from_le_bytes(*c).to_f32();
+            }
+        }
+        GgmlType::BF16 => {
+            for (dst, c) in out.iter_mut().zip(raw.as_chunks::<2>().0.iter()) {
+                *dst = bf16::from_le_bytes(*c).to_f32();
+            }
+        }
+        _ => unreachable!("checked type above"),
     }
     Ok(out)
 }
@@ -172,7 +187,10 @@ pub(crate) fn qkv_q8_0_repack_byte_sizes_tp(
     if k_info.ggml_type != GgmlType::Q8_0 || k_cols != q_cols {
         return (0, 0);
     }
-    let mut total_rows = (q_rows + k_rows) / tp;
+    if !q_rows.is_multiple_of(tp) || !k_rows.is_multiple_of(tp) {
+        return (0, 0);
+    }
+    let mut total_rows = q_rows / tp + k_rows / tp;
     if let Some(vn) = v_name.filter(|n| gguf.tensors.contains_key(*n)) {
         let Ok(v_info) = gguf.tensor_info(vn) else {
             return (0, 0);
@@ -180,7 +198,7 @@ pub(crate) fn qkv_q8_0_repack_byte_sizes_tp(
         let Ok((v_rows, v_cols)) = v_info.matrix_shape() else {
             return (0, 0);
         };
-        if v_info.ggml_type != GgmlType::Q8_0 || v_cols != q_cols {
+        if v_info.ggml_type != GgmlType::Q8_0 || v_cols != q_cols || !v_rows.is_multiple_of(tp) {
             return (0, 0);
         }
         total_rows += v_rows / tp;
@@ -380,6 +398,24 @@ pub(super) fn prepare_raw_slice_into(
     sc_buf: Vec<u8>,
 ) -> Result<PreparedTensor> {
     let dtype = ggml_type.to_dtype()?;
+    let raw = if matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+        let elem_bytes = if dtype == DType::F32 { 4 } else { 2 };
+        let elems = rows.checked_mul(cols).ok_or_else(|| {
+            ModelError::Unsupported(format!("matrix {name} element count overflow"))
+        })?;
+        let expected = elems.checked_mul(elem_bytes).ok_or_else(|| {
+            ModelError::Unsupported(format!("matrix {name} byte length overflow"))
+        })?;
+        if raw.len() < expected {
+            return Err(ModelError::Unsupported(format!(
+                "matrix {name} raw bytes truncated: expected {expected} B, got {} B",
+                raw.len()
+            )));
+        }
+        &raw[..expected]
+    } else {
+        raw
+    };
 
     match dtype {
         DType::F32 => {
@@ -429,6 +465,22 @@ pub(super) fn prepare_raw_slice_into(
             ))
         }
         DType::BF16 => {
+            if !cols.is_multiple_of(2) {
+                // Keep the trailing odd element by widening odd-column matrices to F32.
+                let words: Vec<u32> = raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| bf16::from_le_bytes(*c).to_f32().to_bits())
+                    .collect();
+                return Ok(PreparedTensor::from_words_a(
+                    name,
+                    DType::F32,
+                    rows,
+                    cols,
+                    words,
+                ));
+            }
             // Convert BF16 weights to packed F16 on load for fast portable GPU execution.
             let mut words = Vec::with_capacity((rows * cols) / 2);
             for pair in raw.as_chunks::<4>().0 {

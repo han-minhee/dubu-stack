@@ -116,6 +116,10 @@ fn dual_path_storage_rejects_unaligned_and_inline_bypass() {
     assert_eq!(lba.alloc_extent(1000), Some(0));
     assert_eq!(lba.alloc_extent(5000), Some(4096));
     assert_eq!(lba.allocated_bytes(), 12288);
+
+    let mut overflow = SequentialLbaAllocator::new(u64::MAX, 4096);
+    assert_eq!(overflow.alloc_extent(u64::MAX), None);
+    assert_eq!(overflow.allocated_bytes(), 0);
 }
 
 struct DummySubgraph {

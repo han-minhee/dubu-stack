@@ -113,14 +113,15 @@ fn make_dense_matrix_budgeted<'a>(
                 .collect(),
         }));
     }
-    let mut bufs: Vec<GpuBuffer> = planes
+    let bufs: Vec<GpuBuffer> = planes
         .into_iter()
         .map(|p| match p {
             std::borrow::Cow::Owned(v) => dev.create_u32_from_vec_u8(v),
             std::borrow::Cow::Borrowed(s) => dev.create_u32_from_bytes(s),
         })
         .collect();
-    let mut next = || bufs.remove(0);
+    let mut bufs = bufs.into_iter();
+    let mut next = || bufs.next().expect("plane count matches matrix layout");
     match layout {
         HostMatrixLayout::F32 => WeightMatrix::F32 {
             buf: next(),

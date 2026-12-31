@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::core::{DirectBlockFile, KV_BLOCK_ALIGN_BYTES, align_up};
+use crate::core::{DirectBlockFile, KV_BLOCK_ALIGN_BYTES};
 use crate::objects::InstanceRef;
 use serde::{Deserialize, Serialize};
 
@@ -110,12 +110,19 @@ impl SequentialLbaAllocator {
     }
 
     pub fn alloc_extent(&mut self, byte_len: u64) -> Option<u64> {
-        let aligned_len = align_up(byte_len as usize, self.align_bytes as usize) as u64;
-        if self.cursor.saturating_add(aligned_len) > self.capacity_bytes {
+        let align = self.align_bytes.max(1);
+        let rem = byte_len % align;
+        let aligned_len = if rem == 0 {
+            byte_len
+        } else {
+            byte_len.checked_add(align - rem)?
+        };
+        let end = self.cursor.checked_add(aligned_len)?;
+        if end > self.capacity_bytes {
             return None;
         }
         let offset = self.cursor;
-        self.cursor = self.cursor.saturating_add(aligned_len);
+        self.cursor = end;
         Some(offset)
     }
 

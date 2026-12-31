@@ -1,5 +1,7 @@
 use super::*;
 use crate::core::{CrossLayerRouterPredictor, ShardFile, StorageTier};
+use crate::gguf::GgmlType;
+use half::bf16;
 
 #[test]
 fn cold_expert_ssd_runtime_discovery_prefetch_and_b_star_gate() {
@@ -80,4 +82,36 @@ fn cold_expert_ssd_runtime_discovery_prefetch_and_b_star_gate() {
     drop(rt);
     drop(sf);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prepare_raw_slice_keeps_odd_column_bf16_elements() {
+    let values = [1.0f32, -2.5, 3.75];
+    let mut raw = Vec::with_capacity(values.len() * 2 + 2);
+    for v in values {
+        raw.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    // Trailing extra bytes must not produce elements beyond rows * cols.
+    raw.extend_from_slice(&bf16::from_f32(99.0).to_le_bytes());
+    let prepared = prepare_raw_slice("odd", GgmlType::BF16, 1, 3, &raw, true).unwrap();
+    assert_eq!(prepared.dtype, DType::F32);
+    assert_eq!(prepared.words_a.len(), 3);
+    let got: Vec<f32> = prepared
+        .words_a
+        .iter()
+        .map(|&w| f32::from_bits(w))
+        .collect();
+    assert_eq!(got, values);
+}
+
+#[test]
+fn prepare_raw_slice_rejects_truncated_f32_payload() {
+    let err = match prepare_raw_slice("truncated", GgmlType::F32, 2, 2, &[0u8; 12], true) {
+        Ok(_) => panic!("truncated payload must be rejected"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        crate::models::config::ModelError::Unsupported(_)
+    ));
 }

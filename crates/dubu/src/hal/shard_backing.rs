@@ -36,20 +36,22 @@ fn fnv1a_64(s: &str) -> u64 {
 fn parse_layer_and_expert(name: &str) -> (u16, Option<u32>) {
     let mut layer = 0u16;
     let mut expert = None;
-    let parts: Vec<&str> = name.split(['.', '_']).collect();
-    let mut i = 0usize;
-    while i + 1 < parts.len() {
-        if (parts[i] == "blk" || parts[i] == "layers" || parts[i] == "layer")
-            && let Ok(l) = parts[i + 1].parse::<u16>()
-        {
-            layer = l;
+    let mut previous = None;
+    for part in name.split(['.', '_']) {
+        match previous {
+            Some("blk" | "layers" | "layer") => {
+                if let Ok(l) = part.parse::<u16>() {
+                    layer = l;
+                }
+            }
+            Some("expert" | "exp") => {
+                if let Ok(e) = part.parse::<u32>() {
+                    expert = Some(e);
+                }
+            }
+            _ => {}
         }
-        if (parts[i] == "expert" || parts[i] == "exp")
-            && let Ok(e) = parts[i + 1].parse::<u32>()
-        {
-            expert = Some(e);
-        }
-        i += 1;
+        previous = Some(part);
     }
     (layer, expert)
 }
@@ -278,4 +280,23 @@ fn collect_planes(
         regions.push(reg);
     }
     Ok((total, align, regions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_layer_and_expert_handles_dot_and_underscore_names() {
+        assert_eq!(
+            parse_layer_and_expert("blk.12.ffn_gate.7.weight"),
+            (12, None)
+        );
+        assert_eq!(parse_layer_and_expert("blk.1.expert.7"), (1, Some(7)));
+        assert_eq!(
+            parse_layer_and_expert("layers_3_exp_42_weight"),
+            (3, Some(42))
+        );
+        assert_eq!(parse_layer_and_expert("token_embd.weight"), (0, None));
+    }
 }

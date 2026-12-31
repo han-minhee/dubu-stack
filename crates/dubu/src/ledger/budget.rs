@@ -286,17 +286,32 @@ impl BudgetLedger {
                         .get(&domain)
                         .ok_or(BudgetRejectReason::InvalidDomain(domain))?;
                     let bg_id = dom.backing;
-                    let already_bg = self
-                        .backings
-                        .get(&bg_id)
-                        .and_then(|b| b.physical_allocs.get(&phys_id))
-                        .map(|&(b, _)| b)
-                        .or_else(|| pending_phys_bytes.get(&phys_id).map(|&(_, b)| b));
-
-                    let bg_add = if already_bg.is_some() { 0 } else { bytes };
+                    let existing_phys = self
+                        .phys_to_backing
+                        .get(&phys_id)
+                        .and_then(|&existing_bg| {
+                            self.backings.get(&existing_bg).and_then(|b| {
+                                b.physical_allocs
+                                    .get(&phys_id)
+                                    .map(|&(bytes, _)| (existing_bg, bytes))
+                            })
+                        })
+                        .or_else(|| pending_phys_bytes.get(&phys_id).copied());
+                    let (bg_add, canonical_bytes) = match existing_phys {
+                        Some((existing_bg, existing_bytes)) => {
+                            if existing_bg != bg_id {
+                                return Err(BudgetRejectReason::MismatchedAliasBacking {
+                                    phys_id,
+                                    domain,
+                                });
+                            }
+                            (0, existing_bytes)
+                        }
+                        None => (bytes, bytes),
+                    };
                     let dom_already = dom.domain_allocs.contains_key(&phys_id)
                         || pending_domain_aliases.contains_key(&(domain, phys_id));
-                    let dom_add = if dom_already { 0 } else { bytes };
+                    let dom_add = if dom_already { 0 } else { canonical_bytes };
 
                     if bg_add > 0 {
                         let bg = &self.backings[&bg_id];
@@ -317,33 +332,37 @@ impl BudgetLedger {
                             });
                         }
                         *delta = next_delta;
-                        pending_phys_bytes.insert(phys_id, (bg_id, bytes));
                     }
+                    pending_phys_bytes
+                        .entry(phys_id)
+                        .or_insert((bg_id, canonical_bytes));
 
-                    if dom_add > 0 {
-                        if let Some(cap) = dom.domain_cap_bytes {
-                            let delta = pending_domain_delta.entry(domain).or_default();
-                            let next_delta = delta
-                                .checked_add(dom_add)
-                                .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
-                            let needed = dom
-                                .total_used_bytes()
-                                .checked_add(next_delta)
-                                .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
-                            if needed > cap {
-                                return Err(BudgetRejectReason::DomainCapExhausted {
-                                    domain,
-                                    needed: dom_add,
-                                    available: cap
-                                        .saturating_sub(dom.total_used_bytes())
-                                        .saturating_sub(*delta),
-                                    suggested: suggest_backpressure(kind),
-                                });
-                            }
-                            *delta = next_delta;
+                    if dom_add > 0
+                        && let Some(cap) = dom.domain_cap_bytes
+                    {
+                        let delta = pending_domain_delta.entry(domain).or_default();
+                        let next_delta = delta
+                            .checked_add(dom_add)
+                            .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
+                        let needed = dom
+                            .total_used_bytes()
+                            .checked_add(next_delta)
+                            .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
+                        if needed > cap {
+                            return Err(BudgetRejectReason::DomainCapExhausted {
+                                domain,
+                                needed: dom_add,
+                                available: cap
+                                    .saturating_sub(dom.total_used_bytes())
+                                    .saturating_sub(*delta),
+                                suggested: suggest_backpressure(kind),
+                            });
                         }
-                        pending_domain_aliases.insert((domain, phys_id), bytes);
+                        *delta = next_delta;
                     }
+                    pending_domain_aliases
+                        .entry((domain, phys_id))
+                        .or_insert(canonical_bytes);
                 }
                 ReservationOp::AttachAlias { phys_id, domain } => {
                     let dom = self
@@ -403,7 +422,11 @@ impl BudgetLedger {
                     let next_bg = bg_delta
                         .checked_add(bytes)
                         .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
-                    if bg.total_used_bytes().saturating_add(next_bg) > bg.usable_cap_bytes {
+                    let projected_bg = bg
+                        .total_used_bytes()
+                        .checked_add(next_bg)
+                        .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
+                    if projected_bg > bg.usable_cap_bytes {
                         return Err(BudgetRejectReason::BackingExhausted {
                             backing: bg_id,
                             needed: bytes,
@@ -417,7 +440,11 @@ impl BudgetLedger {
                         let next_d = d_delta
                             .checked_add(bytes)
                             .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
-                        if dom.total_used_bytes().saturating_add(next_d) > cap {
+                        let projected_dom = dom
+                            .total_used_bytes()
+                            .checked_add(next_d)
+                            .ok_or(BudgetRejectReason::ArithmeticOverflow)?;
+                        if projected_dom > cap {
                             return Err(BudgetRejectReason::DomainCapExhausted {
                                 domain,
                                 needed: bytes,
@@ -443,10 +470,17 @@ impl BudgetLedger {
                     ..
                 } => {
                     let bg_id = self.domains[&domain].backing;
+                    let canonical_bytes = self.backings[&bg_id]
+                        .physical_allocs
+                        .get(&phys_id)
+                        .map_or(bytes, |&(existing, _)| existing);
                     let dom = self.domains.get_mut(&domain).expect("validated domain");
-                    let added_to_dom = dom.domain_allocs.insert(phys_id, bytes).is_none();
+                    let added_to_dom = dom.domain_allocs.insert(phys_id, canonical_bytes).is_none();
                     let bg = self.backings.get_mut(&bg_id).expect("validated backing");
-                    let entry = bg.physical_allocs.entry(phys_id).or_insert((bytes, 0));
+                    let entry = bg
+                        .physical_allocs
+                        .entry(phys_id)
+                        .or_insert((canonical_bytes, 0));
                     if added_to_dom {
                         entry.1 = entry.1.saturating_add(1);
                     }
@@ -620,18 +654,16 @@ impl BudgetLedger {
                     bg.usable_cap_bytes
                 ));
             }
-            let sum_dom_scratch: u64 = self
+            let sum_dom_scratch = self
                 .domains
                 .values()
                 .filter(|d| d.backing == bg_id)
-                .map(|d| d.scratch_bytes)
-                .sum();
-            let sum_dom_staging: u64 = self
+                .fold(0u64, |acc, d| acc.saturating_add(d.scratch_bytes));
+            let sum_dom_staging = self
                 .domains
                 .values()
                 .filter(|d| d.backing == bg_id)
-                .map(|d| d.staging_bytes)
-                .sum();
+                .fold(0u64, |acc, d| acc.saturating_add(d.staging_bytes));
             if sum_dom_scratch != bg.scratch_bytes {
                 return Err(format!(
                     "backing {bg_id:?} scratch mismatch: domains={sum_dom_scratch} != backing={}",
@@ -650,16 +682,18 @@ impl BudgetLedger {
                         "backing {bg_id:?} retains zero-refcount alloc {phys_id:?}"
                     ));
                 }
-                let dom_refs: u32 = self
-                    .domains
-                    .values()
-                    .filter(|d| d.backing == bg_id)
-                    .filter_map(|d| d.domain_allocs.get(&phys_id))
-                    .map(|&dom_bytes| {
-                        assert_eq!(dom_bytes, bytes);
-                        1u32
-                    })
-                    .sum();
+                let mut dom_refs = 0u32;
+                for dom in self.domains.values().filter(|d| d.backing == bg_id) {
+                    if let Some(&dom_bytes) = dom.domain_allocs.get(&phys_id) {
+                        if dom_bytes != bytes {
+                            return Err(format!(
+                                "backing {bg_id:?} alloc {phys_id:?} byte mismatch: domain={} != backing={bytes}",
+                                dom_bytes
+                            ));
+                        }
+                        dom_refs = dom_refs.saturating_add(1);
+                    }
+                }
                 if dom_refs != refcnt {
                     return Err(format!(
                         "backing {bg_id:?} alloc {phys_id:?} refcount mismatch: counted={dom_refs} != stored={refcnt}"

@@ -165,6 +165,121 @@ fn cgroup_page_cache_controller_applies_1s_sampling_and_hysteresis() {
 }
 
 #[test]
+fn duplicate_physical_alloc_preserves_canonical_bytes_and_rejects_cross_backing() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let host_ram = AllocDomainId(0);
+    let igpu_gtt = AllocDomainId(1);
+    let nvme_kv = AllocDomainId(3);
+    let uma_bg = BackingGroupId(0);
+    let phys = PhysicalAllocId(99);
+
+    let receipt = ledger
+        .try_reserve(
+            &ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id: phys,
+                domain: host_ram,
+                bytes: 4096,
+                kind: AllocationKind::Weight,
+            }),
+        )
+        .unwrap();
+    let alias_receipt = ledger
+        .try_reserve(
+            &ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id: phys,
+                domain: igpu_gtt,
+                bytes: 8192,
+                kind: AllocationKind::Weight,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes,
+        4096
+    );
+    assert_eq!(
+        ledger.domain_snapshot(igpu_gtt).unwrap().total_used_bytes,
+        4096
+    );
+    ledger.verify_invariants().unwrap();
+
+    let err = ledger
+        .try_reserve(
+            &ReservationTxn::new().push(ReservationOp::AllocatePhysical {
+                phys_id: phys,
+                domain: nvme_kv,
+                bytes: 4096,
+                kind: AllocationKind::Weight,
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BudgetRejectReason::MismatchedAliasBacking { .. }
+    ));
+
+    ledger.release(alias_receipt);
+    assert_eq!(
+        ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes,
+        4096
+    );
+    ledger.release(receipt);
+    assert_eq!(ledger.backing_snapshot(uma_bg).unwrap().total_used_bytes, 0);
+    ledger.verify_invariants().unwrap();
+}
+
+#[test]
+fn zero_byte_same_txn_cross_backing_alias_is_rejected() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let host_ram = AllocDomainId(0);
+    let nvme_kv = AllocDomainId(3);
+    let phys = PhysicalAllocId(99);
+    let err = ledger
+        .try_reserve(
+            &ReservationTxn::new()
+                .push(ReservationOp::AllocatePhysical {
+                    phys_id: phys,
+                    domain: host_ram,
+                    bytes: 0,
+                    kind: AllocationKind::Weight,
+                })
+                .push(ReservationOp::AllocatePhysical {
+                    phys_id: phys,
+                    domain: nvme_kv,
+                    bytes: 0,
+                    kind: AllocationKind::Weight,
+                }),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BudgetRejectReason::MismatchedAliasBacking { .. }
+    ));
+}
+
+#[test]
+fn scratch_projection_overflow_is_reported_as_arithmetic_overflow() {
+    let graph = strix_halo_128gb(ProvenanceTag::VendorSpec);
+    let mut ledger = BudgetLedger::new(&graph, false).unwrap();
+    let host_ram = AllocDomainId(0);
+    ledger
+        .try_reserve(&ReservationTxn::new().push(ReservationOp::ReserveScratch {
+            domain: host_ram,
+            bytes: 1,
+        }))
+        .unwrap();
+    let err = ledger
+        .try_reserve(&ReservationTxn::new().push(ReservationOp::ReserveScratch {
+            domain: host_ram,
+            bytes: u64::MAX,
+        }))
+        .unwrap_err();
+    assert!(matches!(err, BudgetRejectReason::ArithmeticOverflow));
+}
+
+#[test]
 fn host_admission_checks_thermal_and_domain_cap() {
     let snap = HostMemorySnapshot {
         backing_usable_bytes: 116 * GIB,
