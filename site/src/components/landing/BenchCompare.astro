@@ -9,9 +9,9 @@ const servingStats = [
 ];
 
 const fleetStats = [
-  { value: 1.67, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
-  { value: 1102, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill' },
-  { value: 7.23, decimals: 2, prefix: '', suffix: '×', label: 'MAGI-2 W8A8 DiT' },
+  { value: 1.68, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
+  { value: 1104, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill' },
+  { value: 14.42, decimals: 2, prefix: '', suffix: '×', label: 'MAGI-2 W8A8 DiT' },
   { value: 50, decimals: 0, prefix: '−', suffix: '%', label: 'MiniMax-H3 VRAM' },
 ];
 
@@ -41,24 +41,24 @@ const servingGroups = [
 const sameGgufBars = [
   {
     label: 'NemoChonk 95B decode (tok/s)',
-    delta: '1.67×',
+    delta: '1.68×',
     items: [
-      { name: 'dubu 42gb', val: '39.9', pct: 100, accent: true },
-      { name: 'MXFP4', val: '23.9', pct: 59.9 },
+      { name: 'dubu 42gb', val: '40.1', pct: 100, accent: true },
+      { name: 'MXFP4', val: '23.9', pct: 59.6 },
     ],
   },
   {
-    label: 'Muse Glimmer 30B (GiB)',
-    delta: '−26.8%',
+    label: 'Muse Glimmer 30B decode (tok/s)',
+    delta: '1.48×',
     items: [
-      { name: 'dubu 20gb', val: '17.9', pct: 73.4, accent: true },
-      { name: 'Q6_K_XL', val: '24.4', pct: 100 },
+      { name: 'dubu 20gb', val: '11.3', pct: 100, accent: true },
+      { name: 'Q6_K_XL', val: '7.6', pct: 67.3 },
     ],
   },
 ];
 
 const platformStackRows = [
-  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,102 pp · 58.2 t/s' },
+  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,104 pp · 55.7 t/s' },
   { host: '2× Strix Halo', peer: 'DeepSeek V4.1', result: '19.1 t/s · USB4-RDMA' },
   { host: 'Apple M4', peer: 'Muse Glimmer', result: '5.95 t/s · 8.97 spec' },
   { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '5.60 t/s · +86% pp' },
@@ -78,18 +78,18 @@ const mediaStackBars = [
     label: 'MiniMax-H3 W8A8 (TF/s)',
     delta: '−50% VRAM',
     items: [
-      { name: 'W8A8', val: '19.79', pct: 100, accent: true },
-      { name: 'BF16', val: '19.20', pct: 97.0 },
+      { name: 'W8A8', val: '19.92', pct: 100, accent: true },
+      { name: 'BF16', val: '19.22', pct: 96.5 },
     ],
   },
 ];
 
 const dubuRows = [
-  { name: 'Qwen4 35B A3B · 20gb', col1: '58.2 tok/s', col2: '1,102 pp512', col3: '−47.9% RAM' },
-  { name: 'NemoChonk 95B · 42gb', col1: '1.67× decode', col2: '591 pp512', col3: '−28.7% RAM' },
+  { name: 'Qwen4 35B A3B · 20gb', col1: '55.7 tok/s', col2: '1,104 pp512', col3: '−47.9% RAM' },
+  { name: 'NemoChonk 95B · 42gb', col1: '1.68× decode', col2: '607 pp512', col3: '−28.7% RAM' },
   { name: 'DeepSeek V4.1 · 200gb', col1: '19.1 tok/s', col2: 'TP2 RDMA', col3: '−19.7% size' },
-  { name: 'HY4.1 Flash · 84gb', col1: '12.1 tok/s', col2: 'SSD Engram', col3: '81.4 GiB' },
-  { name: 'Muse Glimmer · 20gb', col1: 'Beats Q6_K_XL', col2: '326 pp512', col3: '−26.8% RAM' },
+  { name: 'HY4.1 Flash · 84gb', col1: '14.4 tok/s', col2: '134 pp512', col3: '83.3 GiB' },
+  { name: 'Muse Glimmer · 20gb', col1: '1.48× decode', col2: '350 pp512', col3: '−32.2% RAM' },
 ];
 ---
 
