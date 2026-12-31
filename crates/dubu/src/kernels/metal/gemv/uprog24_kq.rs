@@ -48,7 +48,7 @@ pub(crate) fn gemv_uprog24_rowpair_u4_f4_metal_kernel(
 
                 let mut d0 = 0.0f32;
                 let mut d1 = 0.0f32;
-                let mut sum_x = 0.0f32;
+                let mut sum_x_v = Vector::<f32, Const<4>>::new(0.0f32);
 
                 #[unroll]
                 for half in 0..2usize {
@@ -62,14 +62,14 @@ pub(crate) fn gemv_uprog24_rowpair_u4_f4_metal_kernel(
                     #[unroll]
                     for k4 in 0..4usize {
                         let xv = x_rot[xb + k4];
-                        sum_x += hsum_vec4(xv);
+                        sum_x_v = sum_x_v + xv;
                         let sh8 = (k4 * 8usize) as u32;
                         d0 = uprog24_dot4_scalar(h0 >> sh8, l0 >> sh8, xv, d0);
                         d1 = uprog24_dot4_scalar(h1 >> sh8, l1 >> sh8, xv, d1);
                     }
                 }
 
-                let bias = 7.5f32 * sum_x;
+                let bias = 7.5f32 * hsum_vec4(sum_x_v);
                 a0 = fma(s0, d0 - bias, a0);
                 a1 = fma(s1, d1 - bias, a1);
             }
@@ -412,8 +412,8 @@ pub(crate) fn gemv_q4k_soa_rowpair_vec4_metal_kernel(
             let qv_a = qs[rq0 + v_idx];
             let qv_b = qs[rq1 + v_idx];
 
-            let mut x_lo_sum = 0.0f32;
-            let mut x_hi_sum = 0.0f32;
+            let mut x_lo_sum_v = Vector::<f32, Const<4>>::new(0.0f32);
+            let mut x_hi_sum_v = Vector::<f32, Const<4>>::new(0.0f32);
             let mut qd0_lo = 0.0f32;
             let mut qd0_hi = 0.0f32;
             let mut qd1_lo = 0.0f32;
@@ -423,6 +423,8 @@ pub(crate) fn gemv_q4k_soa_rowpair_vec4_metal_kernel(
             for wi in 0..4usize {
                 let xlo = x[xv_base + wi];
                 let xhi = x[xv_base + 8usize + wi];
+                x_lo_sum_v = x_lo_sum_v + xlo;
+                x_hi_sum_v = x_hi_sum_v + xhi;
                 let qa = qv_a.extract(wi);
                 let qb = qv_b.extract(wi);
 
@@ -431,8 +433,6 @@ pub(crate) fn gemv_q4k_soa_rowpair_vec4_metal_kernel(
                     let sh = (bi * 8usize) as u32;
                     let xl = xlo.extract(bi);
                     let xh = xhi.extract(bi);
-                    x_lo_sum += xl;
-                    x_hi_sum += xh;
 
                     let ba = (qa >> sh) & 0xFFu32;
                     qd0_lo = fma(u4_to_f32_magic(ba & 0x0Fu32), xl, qd0_lo);
@@ -444,6 +444,8 @@ pub(crate) fn gemv_q4k_soa_rowpair_vec4_metal_kernel(
                 }
             }
 
+            let x_lo_sum = hsum_vec4(x_lo_sum_v);
+            let x_hi_sum = hsum_vec4(x_hi_sum_v);
             acc0 += (d1_a * qd0_lo - m1_a * x_lo_sum) + (d2_a * qd0_hi - m2_a * x_hi_sum);
             acc1 += (d1_b * qd1_lo - m1_b * x_lo_sum) + (d2_b * qd1_hi - m2_b * x_hi_sum);
             v_idx += stride;
