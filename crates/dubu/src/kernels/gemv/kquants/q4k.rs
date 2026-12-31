@@ -154,8 +154,8 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
             let qv_2 = qs[rq2 + v_idx];
             let qv_3 = qs[rq3 + v_idx];
 
-            let mut x_lo_sum = 0.0f32;
-            let mut x_hi_sum = 0.0f32;
+            let mut x_lo_sum_v = Vector::<f32, Const<4>>::new(0.0f32);
+            let mut x_hi_sum_v = Vector::<f32, Const<4>>::new(0.0f32);
             let mut qd0_lo = 0.0f32;
             let mut qd0_hi = 0.0f32;
             let mut qd1_lo = 0.0f32;
@@ -169,6 +169,8 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
             for wi in 0..4usize {
                 let xlo = x[xv_base + wi];
                 let xhi = x[xv_base + wi + 8usize];
+                x_lo_sum_v = x_lo_sum_v + xlo;
+                x_hi_sum_v = x_hi_sum_v + xhi;
                 let q0 = qv_0.extract(wi);
                 let q1 = qv_1.extract(wi);
                 let q2 = qv_2.extract(wi);
@@ -179,8 +181,6 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
                     let sh = (bi * 8usize) as u32;
                     let xl = xlo.extract(bi);
                     let xh = xhi.extract(bi);
-                    x_lo_sum += xl;
-                    x_hi_sum += xh;
 
                     let b0 = (q0 >> sh) & 0xFFu32;
                     qd0_lo = fma(u4_to_f32_magic(b0 & 0x0Fu32), xl, qd0_lo);
@@ -199,6 +199,10 @@ pub(crate) fn gemv_q4k_soa_row4_b1_vec4_kernel(
                     qd3_hi = fma(u4_to_f32_magic(b3 >> 4u32), xh, qd3_hi);
                 }
             }
+            let x_lo_sum = (x_lo_sum_v.extract(0usize) + x_lo_sum_v.extract(1usize))
+                + (x_lo_sum_v.extract(2usize) + x_lo_sum_v.extract(3usize));
+            let x_hi_sum = (x_hi_sum_v.extract(0usize) + x_hi_sum_v.extract(1usize))
+                + (x_hi_sum_v.extract(2usize) + x_hi_sum_v.extract(3usize));
 
             // Defer scale loads until after the inner dot loop to cut live u32 registers by 8.
             let sm_off_local = if compact {
@@ -1098,8 +1102,7 @@ pub fn gemv_q4k_soa(
     batch: usize,
     ksplit: u32,
 ) {
-    assert!((1..=MAX_GEMV_BATCH).contains(&batch));
-    if (2..=8).contains(&batch)
+    if (2..=crate::kernels::cuda::CUDA_DP4A_MAX_BATCH).contains(&batch)
         && crate::kernels::cuda::try_gemv_q4k_soa_batch_dp4a_cuda(
             dev,
             qs,
@@ -1113,9 +1116,25 @@ pub fn gemv_q4k_soa(
     {
         return;
     }
+    assert!((1..=MAX_GEMV_BATCH).contains(&batch));
     let blocks_per_row = cols / 256;
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let eff_ksplit = ksplit.max(1).min(blocks_per_row as u32).max(1);
+    if batch == 1
+        && eff_ksplit == 1
+        && crate::kernels::metal::try_gemv_q4k_metal_rowpair(
+            dev,
+            qs,
+            scales_mins,
+            x,
+            out,
+            rows,
+            cols,
+            compact,
+        )
+    {
+        return;
+    }
     let (cube_dim, cubes_x, cubes_y) = gemv_grid(dev, rows);
 
     let is_adreno_w64 = dev.profile.family == crate::core::TargetFamily::QualcommAdreno

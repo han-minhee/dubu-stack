@@ -70,18 +70,17 @@ const Q4K_COMPACT_LAYOUT_SUPPORTED: bool = true;
 /// Resolve whether repacking should emit the compact 148 B/block Q4_K scale layout.
 ///
 /// - unset (`None`): on for Qualcomm Adreno devices that support the layout, off otherwise;
-/// - explicit `DUBU_Q4K_COMPACT=1` (or `true`/`on`/`yes`): on only where the layout is
-///   supported (non-Adreno devices still use the legacy 160 B layout);
+/// - explicit `DUBU_Q4K_COMPACT=1` (or `true`/`on`/`yes`): on wherever the layout is
+///   supported;
 /// - explicit `DUBU_Q4K_COMPACT=0` (or any other set value): always off.
 fn resolve_q4k_compact_layout(
     is_adreno: bool,
     layout_supported: bool,
     env_override: Option<bool>,
 ) -> bool {
-    let eligible = is_adreno && layout_supported;
     match env_override {
-        Some(force) => force && eligible,
-        None => eligible,
+        Some(force) => force && layout_supported,
+        None => is_adreno && layout_supported,
     }
 }
 
@@ -283,8 +282,9 @@ mod tests {
         assert!(!resolve_q4k_compact_layout(true, true, Some(false)));
         // Explicit 1 forces on where eligible.
         assert!(resolve_q4k_compact_layout(true, true, Some(true)));
-        // Explicit 1 cannot bypass the Adreno/layout guards.
-        assert!(!resolve_q4k_compact_layout(false, true, Some(true)));
+        // Explicit 1 enables on non-Adreno devices whenever the layout is supported.
+        assert!(resolve_q4k_compact_layout(false, true, Some(true)));
+        // Explicit 1 cannot bypass an unsupported layout.
         assert!(!resolve_q4k_compact_layout(true, false, Some(true)));
         assert!(!resolve_q4k_compact_layout(false, false, Some(true)));
     }

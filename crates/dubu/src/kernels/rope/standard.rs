@@ -187,7 +187,8 @@ pub(super) fn fused_rope_kv_write_ex_kernel(
     #[comptime] neox: bool,
     #[comptime] inverse: bool,
     #[comptime] has_custom_freqs: bool,
-    #[comptime] has_qk_norm: bool,
+    #[comptime] has_q_norm: bool,
+    #[comptime] has_k_norm: bool,
     #[comptime] v_rms_norm: bool,
     #[comptime] tie_k_v: bool,
     #[comptime] write_kv: bool,
@@ -238,39 +239,57 @@ pub(super) fn fused_rope_kv_write_ex_kernel(
     }
     sync_cube();
 
-    if has_qk_norm {
+    if has_q_norm {
         let mut local_q = 0.0f32;
-        let mut local_k = 0.0f32;
         let mut j = tid;
         while j < hd {
             let qv = sh_q[j];
-            let kv = sh_k[j];
             local_q += qv * qv;
-            local_k += kv * kv;
             j += cdim;
         }
         let plane_q = plane_sum(local_q);
-        let plane_k = plane_sum(local_k);
         let mut red_q = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
-        let mut red_k = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
         if UNIT_POS_PLANE == 0u32 {
             red_q[PLANE_POS as usize] = plane_q;
-            red_k[PLANE_POS as usize] = plane_k;
         }
         sync_cube();
 
         let n_planes = cdim / (PLANE_DIM as usize);
         let mut ss_q = 0.0f32;
-        let mut ss_k = 0.0f32;
         for p in 0..n_planes {
             ss_q += red_q[p];
-            ss_k += red_k[p];
         }
         let inv_q = 1.0f32 / f32::sqrt(ss_q / f32::cast_from(head_dim) + rms_eps);
-        let inv_k = 1.0f32 / f32::sqrt(ss_k / f32::cast_from(head_dim) + rms_eps);
         let mut j2 = tid;
         while j2 < hd {
             sh_q[j2] = sh_q[j2] * inv_q * q_norm_w[j2];
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+    if has_k_norm {
+        let mut local_k = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let kv = sh_k[j];
+            local_k += kv * kv;
+            j += cdim;
+        }
+        let plane_k = plane_sum(local_k);
+        let mut red_k = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_k[PLANE_POS as usize] = plane_k;
+        }
+        sync_cube();
+
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_k = 0.0f32;
+        for p in 0..n_planes {
+            ss_k += red_k[p];
+        }
+        let inv_k = 1.0f32 / f32::sqrt(ss_k / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
             sh_k[j2] = sh_k[j2] * inv_k * k_norm_w[j2];
             j2 += cdim;
         }
@@ -526,7 +545,8 @@ pub(super) fn fused_rope_kv_write_packed_qkv_kernel(
     #[comptime] neox: bool,
     #[comptime] inverse: bool,
     #[comptime] has_custom_freqs: bool,
-    #[comptime] has_qk_norm: bool,
+    #[comptime] has_q_norm: bool,
+    #[comptime] has_k_norm: bool,
     #[comptime] v_rms_norm: bool,
     #[comptime] tie_k_v: bool,
     #[comptime] write_kv: bool,
@@ -576,39 +596,57 @@ pub(super) fn fused_rope_kv_write_packed_qkv_kernel(
     }
     sync_cube();
 
-    if has_qk_norm {
+    if has_q_norm {
         let mut local_q = 0.0f32;
-        let mut local_k = 0.0f32;
         let mut j = tid;
         while j < hd {
             let qv = sh_q[j];
-            let kv = sh_k[j];
             local_q += qv * qv;
-            local_k += kv * kv;
             j += cdim;
         }
         let plane_q = plane_sum(local_q);
-        let plane_k = plane_sum(local_k);
         let mut red_q = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
-        let mut red_k = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
         if UNIT_POS_PLANE == 0u32 {
             red_q[PLANE_POS as usize] = plane_q;
-            red_k[PLANE_POS as usize] = plane_k;
         }
         sync_cube();
 
         let n_planes = cdim / (PLANE_DIM as usize);
         let mut ss_q = 0.0f32;
-        let mut ss_k = 0.0f32;
         for p in 0..n_planes {
             ss_q += red_q[p];
-            ss_k += red_k[p];
         }
         let inv_q = 1.0f32 / f32::sqrt(ss_q / f32::cast_from(head_dim) + rms_eps);
-        let inv_k = 1.0f32 / f32::sqrt(ss_k / f32::cast_from(head_dim) + rms_eps);
         let mut j2 = tid;
         while j2 < hd {
             sh_q[j2] = sh_q[j2] * inv_q * q_norm_w[j2];
+            j2 += cdim;
+        }
+        sync_cube();
+    }
+    if has_k_norm {
+        let mut local_k = 0.0f32;
+        let mut j = tid;
+        while j < hd {
+            let kv = sh_k[j];
+            local_k += kv * kv;
+            j += cdim;
+        }
+        let plane_k = plane_sum(local_k);
+        let mut red_k = Shared::<[f32]>::new_slice(MAX_PLANES_PER_CUBE);
+        if UNIT_POS_PLANE == 0u32 {
+            red_k[PLANE_POS as usize] = plane_k;
+        }
+        sync_cube();
+
+        let n_planes = cdim / (PLANE_DIM as usize);
+        let mut ss_k = 0.0f32;
+        for p in 0..n_planes {
+            ss_k += red_k[p];
+        }
+        let inv_k = 1.0f32 / f32::sqrt(ss_k / f32::cast_from(head_dim) + rms_eps);
+        let mut j2 = tid;
+        while j2 < hd {
             sh_k[j2] = sh_k[j2] * inv_k * k_norm_w[j2];
             j2 += cdim;
         }
