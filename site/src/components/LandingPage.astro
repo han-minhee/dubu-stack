@@ -401,28 +401,6 @@ const hardwareRows = [
         updateHeroParallax();
       }
 
-      // Center-band focus observer for Quantization proof rows
-      var focusRows = Array.from(document.querySelectorAll('[data-focus-row]'));
-      if (focusRows.length) {
-        if (reduceMotion || !('IntersectionObserver' in window)) {
-          focusRows.forEach(function (r) { r.classList.add('is-in-focus'); });
-        } else {
-          var focusIo = new IntersectionObserver(
-            function (entries) {
-              entries.forEach(function (entry) {
-                if (entry.isIntersecting) {
-                  focusRows.forEach(function (r) {
-                    r.classList.toggle('is-in-focus', r === entry.target);
-                  });
-                }
-              });
-            },
-            { rootMargin: '-32% 0px -32% 0px', threshold: 0.1 }
-          );
-          focusRows.forEach(function (r) { focusIo.observe(r); });
-        }
-      }
-
       // Supported-models cloud filter
       var cloud = document.querySelector('[data-model-cloud]');
       if (cloud) {
