@@ -129,6 +129,7 @@ impl CommBackend for Usb4Comm {
                         continue;
                     }
                     let p = self.inner.peer(peer_rank)?;
+                    p.ensure_send_healthy()?;
                     let wr_send = self.inner.alloc_wr();
                     p.qp.post_rdma_write_imm(
                         wr_send,
@@ -288,6 +289,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.inner.peer(peer_rank)?;
+            p.ensure_send_healthy()?;
             let wr_send = self.inner.alloc_wr();
             p.qp.post_rdma_write_imm(
                 wr_send,
@@ -373,6 +375,7 @@ impl CommBackend for Usb4Comm {
                 continue;
             }
             let p = self.inner.peer(peer_rank)?;
+            p.ensure_send_healthy()?;
             let wr_send = self.inner.alloc_wr();
             p.qp.post_rdma_write_imm(
                 wr_send,
@@ -435,6 +438,7 @@ impl CommBackend for Usb4Comm {
             .map_err(|_| DistError::Protocol("usb4 op mutex poisoned".into()))?;
         let t0 = Instant::now();
         let p = self.inner.peer(dst_rank)?;
+        p.ensure_send_healthy()?;
         let cap = self.inner.send_mr.len();
         let mut off = 0usize;
         while off < data.len() {
@@ -509,6 +513,7 @@ impl CommBackend for Usb4Comm {
         let t0 = Instant::now();
         let peer_rank = 1 - self.rank;
         let p = self.inner.peer(peer_rank)?;
+        p.ensure_send_healthy()?;
         let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
         let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         let mut off = 0usize;
@@ -559,6 +564,7 @@ impl CommBackend for Usb4Comm {
         }
         let peer_rank = 1 - self.rank;
         let p = self.inner.peer(peer_rank)?;
+        p.ensure_send_healthy()?;
         let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
         let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         if send.len() > max_chunk {
@@ -618,6 +624,7 @@ impl CommBackend for Usb4Comm {
         }
         let peer_rank = 1 - self.rank;
         let p = self.inner.peer(peer_rank)?;
+        p.ensure_send_healthy()?;
         let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
         let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         if nbytes > max_chunk {
@@ -684,6 +691,7 @@ impl CommBackend for Usb4Comm {
         }
         let peer_rank = 1 - self.rank;
         let p = self.inner.peer(peer_rank)?;
+        p.ensure_send_healthy()?;
         let half_cap = self.inner.recv_mr.len().min(p.remote_mr_len) / 2;
         let max_chunk = self.inner.send_mr.len().min(half_cap).max(1);
         if nbytes > max_chunk {
@@ -770,6 +778,7 @@ impl CommBackend for Usb4Comm {
                     continue;
                 }
                 let p = self.inner.peer(peer_rank)?;
+                p.ensure_send_healthy()?;
                 let wr_send = self.inner.alloc_wr();
                 p.qp.post_rdma_write_imm(
                     wr_send,

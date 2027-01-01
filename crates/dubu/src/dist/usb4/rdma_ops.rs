@@ -358,6 +358,7 @@ impl Usb4Inner {
         let remote_off = self.next_pingpong_offset(half_cap);
         let t0 = Instant::now();
         let wr_send = self.alloc_wr();
+        p.ensure_send_healthy()?;
         // Direct MR slice posting: `send_mr` is already populated (GPU or host) and the peer
         // writes straight into our registered `recv_mr` slot without any host bounce copy.
         p.qp.post_rdma_write_imm(
@@ -421,6 +422,7 @@ impl Usb4Inner {
         }
         let t0 = Instant::now();
         let p = self.peer(dst_rank)?;
+        p.ensure_send_healthy()?;
         let wr = self.alloc_wr();
         p.qp.post_send(wr, &self.send_mr, 0..nbytes, tag)
             .map_err(map_rdma_err)?;
@@ -564,6 +566,7 @@ impl Usb4Inner {
         spin_budget: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
         if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+            p.mark_send_poisoned();
             return Err(err);
         }
         let mut s_done: Option<WorkCompletion> = p.pop_overflow_send();
@@ -648,7 +651,13 @@ impl Usb4Inner {
         what: &str,
         sentinel: Option<&TimeoutMailboxAbi>,
     ) -> Result<WorkCompletion> {
+        let poison_if_send = |p: &PeerRdma| {
+            if expect_send {
+                p.mark_send_poisoned();
+            }
+        };
         if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+            poison_if_send(p);
             return Err(err);
         }
         if let Some(wc) = if expect_send {
@@ -656,7 +665,7 @@ impl Usb4Inner {
         } else {
             p.pop_overflow_recv()
         } {
-            return check_wc(wc, what);
+            return check_wc(wc, what).inspect_err(|_| poison_if_send(p));
         }
         let start = Instant::now();
         let spin_budget = resolve_spin_budget();
@@ -664,7 +673,10 @@ impl Usb4Inner {
         let mut spins = 0u32;
         let mut batch = [empty_wc(); 4];
         loop {
-            let n = p.cq.poll(&mut batch).map_err(map_rdma_err)?;
+            let n =
+                p.cq.poll(&mut batch)
+                    .map_err(map_rdma_err)
+                    .inspect_err(|_| poison_if_send(p))?;
             let mut matched: Option<WorkCompletion> = None;
             for wc in batch.iter().copied().take(n) {
                 if matched.is_none() && is_send_opcode(wc.opcode) == expect_send {
@@ -675,14 +687,16 @@ impl Usb4Inner {
             }
             if let Some(wc) = matched {
                 if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+                    poison_if_send(p);
                     return Err(err);
                 }
-                return check_wc(wc, what);
+                return check_wc(wc, what).inspect_err(|_| poison_if_send(p));
             }
             spins = spins.wrapping_add(1);
             if (spins & 15) == 0
                 && let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error)
             {
+                poison_if_send(p);
                 return Err(err);
             }
             if (spins & 31) == 0 {
@@ -690,6 +704,7 @@ impl Usb4Inner {
                 if let Some(limit) = timeout
                     && elapsed >= limit
                 {
+                    poison_if_send(p);
                     return Err(DistError::Timeout(format!("{what} timed out")));
                 }
                 let action = if elapsed >= spin_budget {

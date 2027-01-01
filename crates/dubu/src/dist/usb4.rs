@@ -1125,16 +1125,28 @@ impl Drop for Usb4Inner {
         //    `kernels::hiprtc::unregister_rdma_mr(send_hptr, ..., recv_hptr, ...)` while
         //    `send_mr`/`recv_mr` mappings are still live (no use-after-free of registered
         //    hipHostRegister ranges).
-        // 2. Only after this `Drop::drop` body returns are fields dropped in declaration
-        //    order: `send_mr`, `recv_mr`, `ar_ring`, then `peers`/queue pairs. Inside
-        //    `ar_ring`, the coherent ring guard is declared before its backing MR so the
-        //    coherent ring drops strictly before the MR/mapping it backs. Each `OwnedMr`
-        //    retains its own `Arc<Mutex<ContextInner>>`, and `_ctx`/`_pd` handles are
-        //    dropped without unmapping MR memory early.
-        // 3. `ar_ring` (when configured) may be backed by an external DMA-BUF/FD or a
-        //    mapped coherent host ring; the external caller owns DMA-BUF contents and
-        //    zero-initialization is not assumed.
+        // 2. If any peer is poisoned (a posted RDMA send failed or timed out without
+        //    confirmed completion), drop QPs first and quarantine `ar_ring` via
+        //    `mem::forget` so an in-flight RDMA op cannot access freed coherent memory.
+        // 3. Otherwise fields drop in declaration order: `send_mr`, `recv_mr`, `ar_ring`,
+        //    then `peers`/queue pairs. Inside `CoherentHostRingSlot`, `local_mr` drops
+        //    before `coherent_ring`. Each `OwnedMr` retains its own
+        //    `Arc<Mutex<ContextInner>>`, and `_ctx`/`_pd` drop without unmapping MR memory early.
         cleanup_mr_registrations(self.mr_key.take(), |_| {});
+        let any_poisoned = self
+            .peers
+            .iter()
+            .flatten()
+            .any(|p| p.send_poisoned.load(Ordering::Acquire));
+        if any_poisoned {
+            tracing::error!(
+                "usb4 teardown detected poisoned peer endpoint with potentially in-flight RDMA send; dropping QPs first and quarantining coherent AR ring allocation"
+            );
+            self.peers.clear();
+            if let Some(ring) = self.ar_ring.take() {
+                std::mem::forget(ring);
+            }
+        }
     }
 }
 
