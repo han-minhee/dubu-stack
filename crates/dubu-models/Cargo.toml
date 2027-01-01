@@ -1,6 +1,6 @@
 [package]
 name = "dubu-models"
-description = "Transformer and native diffusion architectures, loaders, LoRA hooks, and ModelFamilyRegistry"
+description = "Transformer and native diffusion architectures, loaders, LoRA hooks, and FamilyRegistry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

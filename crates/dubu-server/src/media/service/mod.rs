@@ -1,10 +1,10 @@
 use crate::media::audio::{OpenAiAudioClient, voices_catalog};
-use crate::media::backend::{MediaBackend, MediaBackendMode, MediaBackendRegistry, MediaModality};
+use crate::media::backend::{BackendMode, BackendRegistry, MediaBackend, Modality};
 use crate::media::comfyui::ComfyClient;
 use crate::media::errors::MediaError;
 use crate::media::jobs::JobStore;
 use crate::media::models::ModelLock;
-use crate::media::native::{NativeMediaBackend, compiled_native_models};
+use crate::media::native::compiled_models;
 use crate::media::speed::{
     ComfyRuntimePreset, DEFAULT_SPEED_QUANTS_PATH, FastStepSchedule, GraphSpeedOptions,
     SpeedQuantOverlay, TeaCacheConfig, TextEncoderPinCache, WorkerPoolRouter,
@@ -32,7 +32,7 @@ pub type AdmissionHook = Arc<dyn Fn(&str) -> Result<(), (String, Option<u64>)> +
 
 #[derive(Debug, Clone)]
 pub struct MediaConfig {
-    pub backend_mode: MediaBackendMode,
+    pub backend_mode: BackendMode,
     pub comfy_url: String,
     pub extra_comfy_urls: Vec<String>,
     pub max_active_jobs: usize,
@@ -64,7 +64,7 @@ impl MediaConfig {
         let runtime_preset = ComfyRuntimePreset::detect_local();
         let pin_text_encoders = runtime_preset.launch_spec().pin_text_encoders;
         Self {
-            backend_mode: MediaBackendMode::Auto,
+            backend_mode: BackendMode::Auto,
             comfy_url: comfy_url.into(),
             extra_comfy_urls: Vec::new(),
             max_active_jobs: 64,
@@ -94,7 +94,7 @@ impl MediaConfig {
         workflows_dir: impl Into<PathBuf>,
     ) -> Self {
         let mut cfg = Self::new("", state_dir, lock_path, workflows_dir);
-        cfg.backend_mode = MediaBackendMode::Native;
+        cfg.backend_mode = BackendMode::Native;
         cfg
     }
 }
@@ -111,7 +111,7 @@ pub struct MediaService {
     pub comfy: Option<ComfyClient>,
     workers: Vec<ComfyClient>,
     pub worker_pool: Arc<WorkerPoolRouter>,
-    pub backends: Arc<MediaBackendRegistry>,
+    pub backends: Arc<BackendRegistry>,
     pub encoder_cache: Arc<TextEncoderPinCache>,
     pub audio_client: OpenAiAudioClient,
     pub job_store: Arc<JobStore>,
@@ -206,7 +206,7 @@ impl MediaService {
         let mut clients = Vec::new();
         let url_iter = std::iter::once(&config.comfy_url).chain(&config.extra_comfy_urls);
         for raw in url_iter {
-            if raw.trim().is_empty() && config.backend_mode == MediaBackendMode::Native {
+            if raw.trim().is_empty() && config.backend_mode == BackendMode::Native {
                 continue;
             }
             let url = reqwest::Url::parse(raw)?;
@@ -231,7 +231,7 @@ impl MediaService {
             )?);
         }
         anyhow::ensure!(
-            !clients.is_empty() || config.backend_mode == MediaBackendMode::Native,
+            !clients.is_empty() || config.backend_mode == BackendMode::Native,
             "at least one ComfyUI URL is required unless media.backend='native'"
         );
         // Only fall back for the unmodified pair of default paths. Never mix
@@ -278,8 +278,7 @@ impl MediaService {
             .unwrap_or_default();
         let workers = clients.clone();
         let worker_pool = Arc::new(WorkerPoolRouter::new(workers.clone()));
-        let backends = Arc::new(MediaBackendRegistry::new());
-        backends.register(Arc::new(NativeMediaBackend::new()));
+        let backends = Arc::new(BackendRegistry::new());
         let encoder_cache = Arc::new(TextEncoderPinCache::new(256));
         let mut clients = clients.into_iter();
         let comfy = clients.next();
@@ -345,22 +344,25 @@ impl MediaService {
 
     pub(super) fn resolve_backend(
         &self,
-        modality: MediaModality,
+        modality: Modality,
         model: &str,
     ) -> Result<Option<Arc<dyn MediaBackend>>, MediaError> {
         match self.config.backend_mode {
-            MediaBackendMode::ComfyUi => Ok(None),
-            MediaBackendMode::Auto => Ok(self.backends.resolve(modality, model)),
-            MediaBackendMode::Native => self
-                .backends
-                .resolve(modality, model)
-                .map(Some)
-                .ok_or_else(|| {
-                    MediaError::unavailable(
-                        "native_backend_unavailable",
-                        format!("No ready native media backend for {modality:?} model {model:?}"),
-                    )
-                }),
+            BackendMode::ComfyUi => Ok(None),
+            BackendMode::Auto => Ok(self.backends.resolve(modality, model)),
+            BackendMode::Native => {
+                self.backends
+                    .resolve(modality, model)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        MediaError::unavailable(
+                            "native_backend_unavailable",
+                            format!(
+                                "No ready native media backend for {modality:?} model {model:?}"
+                            ),
+                        )
+                    })
+            }
         }
     }
 
@@ -468,9 +470,9 @@ impl MediaService {
         let idle = !probes.is_empty() && probes.iter().all(|p| matches!(p, Ok(true)));
         let any_backend_ready = self.backends.any_ready();
         let overall_ok = match self.config.backend_mode {
-            MediaBackendMode::Native => any_backend_ready,
-            MediaBackendMode::ComfyUi => comfy_ok,
-            MediaBackendMode::Auto => comfy_ok || any_backend_ready,
+            BackendMode::Native => any_backend_ready,
+            BackendMode::ComfyUi => comfy_ok,
+            BackendMode::Auto => comfy_ok || any_backend_ready,
         };
         let models: BTreeMap<String, bool> = self
             .models_status()
@@ -486,7 +488,7 @@ impl MediaService {
             "status": if overall_ok { "ok" } else { "degraded" },
             "backend_mode": self.config.backend_mode.as_str(),
             "backends": self.backends.list(),
-            "native_compiled_models": compiled_native_models(),
+            "native_compiled_models": compiled_models(),
             "comfy_reachable": comfy_ok,
             "comfy_idle": idle,
             "configured_comfy_workers":probes.len(),

@@ -688,7 +688,7 @@ impl MediaService {
         self.check_admission(model_for_admission)?;
 
         let _slot = self.acquire_sync_slot()?;
-        if let Some(backend) = self.resolve_backend(MediaModality::Image, model_for_admission)? {
+        if let Some(backend) = self.resolve_backend(Modality::Image, model_for_admission)? {
             let obj = body
                 .as_object()
                 .ok_or_else(|| MediaError::bad_request("invalid_json", "invalid_json"))?;
@@ -894,7 +894,7 @@ impl MediaService {
         let _slot = self.acquire_sync_slot()?;
         let backend = self
             .backends
-            .resolve(MediaModality::ThreeD, model)
+            .resolve(Modality::ThreeD, model)
             .ok_or_else(|| {
                 MediaError::unavailable(
                     "three_d_backend_unavailable",
@@ -924,7 +924,7 @@ impl MediaService {
         self.ensure_model_enabled(&req.model)?;
         self.check_admission(&req.model)?;
 
-        if let Some(backend) = self.resolve_backend(MediaModality::Tts, &req.model)? {
+        if let Some(backend) = self.resolve_backend(Modality::Tts, &req.model)? {
             let artifact = backend.synthesize_speech(&req).await?;
             let digest = sha256_bytes(&artifact.bytes);
             return Ok((artifact.bytes, artifact.mime, digest, req.model));
@@ -986,43 +986,42 @@ impl MediaService {
         self.ensure_model_enabled(&req.model)?;
         self.check_admission(&req.model)?;
 
-        let transcript =
-            if let Some(backend) = self.resolve_backend(MediaModality::Stt, &req.model)? {
-                backend.transcribe_audio(&req).await?
-            } else if let Some(stt_url) = &self.config.stt_url {
-                self.audio_client.transcribe(stt_url, &req).await?
+        let transcript = if let Some(backend) = self.resolve_backend(Modality::Stt, &req.model)? {
+            backend.transcribe_audio(&req).await?
+        } else if let Some(stt_url) = &self.config.stt_url {
+            self.audio_client.transcribe(stt_url, &req).await?
+        } else {
+            let comfy = self.require_comfy()?;
+            let _slot = self.acquire_sync_slot()?;
+            let _guard = self.render_lock.lock().await;
+            if !comfy.queue_idle().await? {
+                return Err(MediaError::unavailable("audio_worker_busy", ""));
+            }
+            let uploaded = comfy
+                .upload_audio(&req.filename, req.audio_bytes.clone())
+                .await?;
+            let prompt_id = Uuid::new_v4().to_string();
+            let graph = build_stt_workflow(
+                &self.config.workflows_dir,
+                &req.model,
+                &uploaded,
+                &req.language,
+                &req.task,
+                &req.transcript_mode,
+                req.word_timestamps,
+                &req.prompt,
+            )
+            .map_err(|e| MediaError::bad_request("invalid_stt_request", e.to_string()))?;
+            let rendered = comfy.render_media(&prompt_id, &graph, || false).await?;
+            if let Some(val) = rendered.text_output {
+                TranscriptResult::from_comfy_value(&val)
             } else {
-                let comfy = self.require_comfy()?;
-                let _slot = self.acquire_sync_slot()?;
-                let _guard = self.render_lock.lock().await;
-                if !comfy.queue_idle().await? {
-                    return Err(MediaError::unavailable("audio_worker_busy", ""));
-                }
-                let uploaded = comfy
-                    .upload_audio(&req.filename, req.audio_bytes.clone())
-                    .await?;
-                let prompt_id = Uuid::new_v4().to_string();
-                let graph = build_stt_workflow(
-                    &self.config.workflows_dir,
-                    &req.model,
-                    &uploaded,
-                    &req.language,
-                    &req.task,
-                    &req.transcript_mode,
-                    req.word_timestamps,
-                    &req.prompt,
-                )
-                .map_err(|e| MediaError::bad_request("invalid_stt_request", e.to_string()))?;
-                let rendered = comfy.render_media(&prompt_id, &graph, || false).await?;
-                if let Some(val) = rendered.text_output {
-                    TranscriptResult::from_comfy_value(&val)
-                } else {
-                    let parsed: Value = serde_json::from_slice(&rendered.bytes).unwrap_or_else(
-                        |_| json!({ "text": String::from_utf8_lossy(&rendered.bytes).to_string() }),
-                    );
-                    TranscriptResult::from_comfy_value(&parsed)
-                }
-            };
+                let parsed: Value = serde_json::from_slice(&rendered.bytes).unwrap_or_else(
+                    |_| json!({ "text": String::from_utf8_lossy(&rendered.bytes).to_string() }),
+                );
+                TranscriptResult::from_comfy_value(&parsed)
+            }
+        };
 
         let (formatted, content_type) = format_stt_response(&transcript, req.response_format);
         Ok((formatted.into_bytes(), content_type))
@@ -1036,7 +1035,7 @@ impl MediaService {
         self.ensure_model_enabled(&req.model)?;
         self.check_admission(&req.model)?;
 
-        if let Some(backend) = self.resolve_backend(MediaModality::Music, &req.model)? {
+        if let Some(backend) = self.resolve_backend(Modality::Music, &req.model)? {
             let artifact = backend.synthesize_music(&req).await?;
             let digest = sha256_bytes(&artifact.bytes);
             return Ok((artifact.bytes, artifact.mime, digest, req.model));

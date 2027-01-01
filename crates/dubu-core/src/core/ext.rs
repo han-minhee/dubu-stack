@@ -1,8 +1,4 @@
-//! Extensible optimization, kernel specialization, accelerator, and quant-codec registries.
-//!
-//! New model architectures, hardware targets, and model/system-specific optimizations register
-//! declarative specs here so core scheduling and execution recipes stay open for extension
-//! without editing unrelated layers.
+//! Extensible optimization, kernel, accelerator, and quant-codec registries.
 
 #![forbid(unsafe_code)]
 
@@ -10,19 +6,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::profile::{ExecutionRecipeOverride, TargetFamily};
 
-/// Scope selector matching a target hardware family, optional silicon arch ID, and optional model family.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OptimizationTarget {
-    /// Hardware family filter (`None` matches every family).
+pub struct OptTarget {
+    /// `None` matches every family.
     pub target_family: Option<TargetFamily>,
-    /// Exact silicon/driver architecture identifier (e.g. `"gfx1151"`, `"sm_120"`, `"apple-m4"`).
+    /// Silicon/driver arch ID (e.g. `"gfx1151"`, `"sm_120"`, `"apple-m4"`).
     pub arch_id: Option<String>,
-    /// Canonical model family identifier (e.g. `"qwen4"`, `"gemma4"`, `"deepseek-v4.1"`).
+    /// Canonical model family ID (e.g. `"qwen4"`, `"gemma4"`, `"deepseek-v4.1"`).
     pub model_family: Option<String>,
 }
 
-impl OptimizationTarget {
-    /// Returns `true` when this selector matches the supplied `(family, arch_id, model_family)`.
+impl OptTarget {
     pub fn matches(
         &self,
         family: TargetFamily,
@@ -48,35 +42,28 @@ impl OptimizationTarget {
     }
 }
 
-/// Declarative, composable optimization override layer registered in [`OptimizationRegistry`].
+/// Composable optimization override registered in [`OptRegistry`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OptimizationPassSpec {
-    /// Stable unique identifier (e.g. `"amd.strix_halo.qwen4_deltanet"`).
+pub struct OptPass {
     pub id: String,
-    /// Human-readable description of the optimization.
     pub description: String,
-    /// Match selector determining when this override applies.
-    pub target: OptimizationTarget,
-    /// Ascending application priority (higher values override lower values).
+    pub target: OptTarget,
+    /// Ascending priority; higher values override lower ones.
     pub priority: i32,
-    /// Recipe overrides contributed by this pass.
     pub overrides: ExecutionRecipeOverride,
 }
 
-/// Priority-ordered registry of hardware- and model-specific optimization passes.
 #[derive(Debug, Clone, Default)]
-pub struct OptimizationRegistry {
-    passes: Vec<OptimizationPassSpec>,
+pub struct OptRegistry {
+    passes: Vec<OptPass>,
 }
 
-impl OptimizationRegistry {
-    /// Create an empty registry.
+impl OptRegistry {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register or replace an optimization pass by `id`.
-    pub fn register(&mut self, spec: OptimizationPassSpec) {
+    pub fn register(&mut self, spec: OptPass) {
         if let Some(existing) = self.passes.iter_mut().find(|p| p.id == spec.id) {
             *existing = spec;
         } else {
@@ -84,20 +71,18 @@ impl OptimizationRegistry {
         }
     }
 
-    /// Return all registered passes.
-    pub fn all(&self) -> &[OptimizationPassSpec] {
+    pub fn all(&self) -> &[OptPass] {
         &self.passes
     }
 
-    /// Return all matching passes sorted in ascending `priority` order.
-    /// Ties are broken deterministically by `id`.
+    /// Matching passes in ascending priority order (ties broken by `id`).
     pub fn matching(
         &self,
         family: TargetFamily,
         arch_id: Option<&str>,
         model_family: Option<&str>,
-    ) -> Vec<&OptimizationPassSpec> {
-        let mut out: Vec<&OptimizationPassSpec> = self
+    ) -> Vec<&OptPass> {
+        let mut out: Vec<&OptPass> = self
             .passes
             .iter()
             .filter(|p| p.target.matches(family, arch_id, model_family))
@@ -106,7 +91,6 @@ impl OptimizationRegistry {
         out
     }
 
-    /// Resolve a merged [`ExecutionRecipeOverride`] from all matching passes in priority order.
     pub fn resolve_overrides(
         &self,
         family: TargetFamily,
@@ -137,9 +121,8 @@ fn merge_recipe_override(dst: &mut ExecutionRecipeOverride, src: &ExecutionRecip
     }
 }
 
-/// Dispatch key for selecting specialized kernel implementations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct KernelSpecializationKey {
+pub struct KernelKey {
     pub backend: String,
     pub target_family: TargetFamily,
     pub model_family: Option<String>,
@@ -147,9 +130,8 @@ pub struct KernelSpecializationKey {
     pub dtype: String,
 }
 
-/// Metadata descriptor for built-in or plugin-loaded compute accelerators (`DUBU_ACCEL_ABI_V1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AcceleratorDescriptor {
+pub struct AcceleratorInfo {
     pub id: String,
     pub vendor: String,
     pub kind: String,
@@ -159,9 +141,8 @@ pub struct AcceleratorDescriptor {
     pub peak_tflops_fp16: f32,
 }
 
-/// Declarative metadata for a built-in or future quantization codec.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuantCodecSpec {
+pub struct QuantCodec {
     pub name: String,
     pub bits_per_weight: f32,
     pub block_size: usize,
@@ -176,11 +157,11 @@ mod tests {
 
     #[test]
     fn optimization_registry_merges_in_priority_order() {
-        let mut reg = OptimizationRegistry::new();
-        reg.register(OptimizationPassSpec {
+        let mut reg = OptRegistry::new();
+        reg.register(OptPass {
             id: "amd.uma.base".into(),
             description: "AMD UMA baseline".into(),
-            target: OptimizationTarget {
+            target: OptTarget {
                 target_family: Some(TargetFamily::AmdRdnaUma),
                 arch_id: None,
                 model_family: None,
@@ -191,10 +172,10 @@ mod tests {
                 ..Default::default()
             },
         });
-        reg.register(OptimizationPassSpec {
+        reg.register(OptPass {
             id: "amd.gfx1151.qwen4".into(),
             description: "Strix Halo Qwen4 override".into(),
-            target: OptimizationTarget {
+            target: OptTarget {
                 target_family: Some(TargetFamily::AmdRdnaUma),
                 arch_id: Some("gfx1151".into()),
                 model_family: Some("qwen4".into()),
@@ -205,10 +186,10 @@ mod tests {
                 ..Default::default()
             },
         });
-        reg.register(OptimizationPassSpec {
+        reg.register(OptPass {
             id: "nvidia.base".into(),
             description: "NVIDIA only".into(),
-            target: OptimizationTarget {
+            target: OptTarget {
                 target_family: Some(TargetFamily::NvidiaGpu),
                 arch_id: None,
                 model_family: None,
@@ -236,7 +217,7 @@ mod tests {
 
     #[test]
     fn quant_codec_spec_round_trips_json() {
-        let spec = QuantCodecSpec {
+        let spec = QuantCodec {
             name: "dq4".into(),
             bits_per_weight: 4.5,
             block_size: 32,
@@ -245,7 +226,7 @@ mod tests {
             supports_cpu_simd: true,
         };
         let json = serde_json::to_string(&spec).unwrap();
-        let back: QuantCodecSpec = serde_json::from_str(&json).unwrap();
+        let back: QuantCodec = serde_json::from_str(&json).unwrap();
         assert_eq!(spec, back);
     }
 }

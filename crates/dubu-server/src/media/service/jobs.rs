@@ -274,9 +274,9 @@ impl MediaService {
         }
 
         let modality = if job.media_type == "video" {
-            MediaModality::Video
+            Modality::Video
         } else {
-            MediaModality::Image
+            Modality::Image
         };
         let backend_opt = match self.resolve_backend(modality, &job.model) {
             Ok(b) => b,
@@ -305,7 +305,7 @@ impl MediaService {
                     ..TransitionPatch::default()
                 },
             );
-            let res = if modality == MediaModality::Video {
+            let res = if modality == Modality::Video {
                 backend.generate_video(&job.model, &job.payload).await
             } else {
                 backend.generate_image(&job.model, &job.payload).await

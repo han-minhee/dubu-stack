@@ -1,4 +1,4 @@
-//! Transformer and native diffusion architectures, loaders, LoRA hooks, and ModelFamilyRegistry.
+//! Transformer and native diffusion architectures, loaders, LoRA hooks, and FamilyRegistry.
 
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 

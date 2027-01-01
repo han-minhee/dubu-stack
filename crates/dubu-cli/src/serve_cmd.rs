@@ -68,7 +68,7 @@ fn local_media(stack: &DubuConfig) -> Result<Arc<MediaService>> {
         stack.media.lock_path.clone(),
         stack.media.workflows_dir.clone(),
     );
-    mcfg.backend_mode = dubu_server::media::MediaBackendMode::parse(&stack.media.backend)?;
+    mcfg.backend_mode = dubu_server::media::BackendMode::parse(&stack.media.backend)?;
     mcfg.extra_comfy_urls
         .clone_from(&stack.media.extra_comfy_urls);
     mcfg.max_active_jobs = stack.media.max_active_jobs;

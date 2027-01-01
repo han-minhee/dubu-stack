@@ -1,13 +1,13 @@
 //! Extensible model-family capability registry for LLM and native media architectures.
 //!
 //! New architectures plug in by implementing their module under `arch/<family>/` or
-//! `diffusion/<engine>/` and registering a [`ModelFamilySpec`] entry here.
+//! `diffusion/<engine>/` and registering a [`ModelFamily`] entry here.
 
 use serde::{Deserialize, Serialize};
 
 /// Orthogonal runtime capabilities supported by a model family.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelCapabilityFlags {
+pub struct ModelCaps {
     pub npu_bridge: bool,
     pub prefix_cache: bool,
     pub mtp_spec: bool,
@@ -18,7 +18,7 @@ pub struct ModelCapabilityFlags {
     pub audio: bool,
 }
 
-impl ModelCapabilityFlags {
+impl ModelCaps {
     /// Standard capability baseline for LLM architectures.
     pub const fn llm_default() -> Self {
         Self {
@@ -50,20 +50,20 @@ impl ModelCapabilityFlags {
 
 /// Declarative registration entry for an LLM or native media model family.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelFamilySpec {
+pub struct ModelFamily {
     pub canonical_id: String,
     pub aliases: Vec<String>,
     pub display_name: String,
-    pub capabilities: ModelCapabilityFlags,
+    pub capabilities: ModelCaps,
 }
 
 /// Registry mapping canonical IDs and aliases to model capabilities.
 #[derive(Debug, Clone, Default)]
-pub struct ModelFamilyRegistry {
-    families: Vec<ModelFamilySpec>,
+pub struct FamilyRegistry {
+    families: Vec<ModelFamily>,
 }
 
-impl ModelFamilyRegistry {
+impl FamilyRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()
@@ -72,13 +72,13 @@ impl ModelFamilyRegistry {
     /// Create a registry pre-populated with all compiled-in `dubu-stack` model families.
     pub fn builtin() -> Self {
         let mut reg = Self::new();
-        let llm = ModelCapabilityFlags::llm_default();
+        let llm = ModelCaps::llm_default();
         #[cfg(any(feature = "model-qwen4", feature = "model-deepseek41"))]
-        let llm_mtp = ModelCapabilityFlags {
+        let llm_mtp = ModelCaps {
             mtp_spec: true,
             ..llm
         };
-        let builtins_llm: &[(&str, &[&str], &str, ModelCapabilityFlags)] = &[
+        let builtins_llm: &[(&str, &[&str], &str, ModelCaps)] = &[
             ("llama", &["llama3", "llama3.1", "llama3.2"], "Llama", llm),
             ("qwen2", &["qwen2.5"], "Qwen 2", llm),
             ("qwen3", &[], "Qwen 3", llm),
@@ -119,18 +119,18 @@ impl ModelFamilyRegistry {
                 "llada3_live",
                 &["llada3-live", "llada_live", "llada3_live_text"],
                 "LLaDA 3.0 Live",
-                ModelCapabilityFlags { audio: true, ..llm },
+                ModelCaps { audio: true, ..llm },
             ),
             #[cfg(feature = "model-drama3")]
             (
                 "fish_omni",
                 &["drama3", "drama-3", "fish_omni_text"],
                 "Fish Omni / Drama 3",
-                ModelCapabilityFlags { audio: true, ..llm },
+                ModelCaps { audio: true, ..llm },
             ),
         ];
         for &(id, aliases, name, caps) in builtins_llm {
-            reg.register(ModelFamilySpec {
+            reg.register(ModelFamily {
                 canonical_id: id.to_owned(),
                 aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
                 display_name: name.to_owned(),
@@ -139,7 +139,7 @@ impl ModelFamilyRegistry {
         }
         #[cfg(feature = "diffusion-core")]
         {
-            let diff = ModelCapabilityFlags::diffusion_default();
+            let diff = ModelCaps::diffusion_default();
             let builtins_diff: &[(&str, &[&str], &str)] = &[
                 #[cfg(feature = "model-flux3")]
                 (
@@ -161,7 +161,7 @@ impl ModelFamilyRegistry {
                 ),
             ];
             for &(id, aliases, name) in builtins_diff {
-                reg.register(ModelFamilySpec {
+                reg.register(ModelFamily {
                     canonical_id: id.to_owned(),
                     aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
                     display_name: name.to_owned(),
@@ -171,9 +171,9 @@ impl ModelFamilyRegistry {
         }
         #[cfg(feature = "audio-core")]
         {
-            let audio = ModelCapabilityFlags {
+            let audio = ModelCaps {
                 audio: true,
-                ..ModelCapabilityFlags::default()
+                ..ModelCaps::default()
             };
             let builtins_audio: &[(&str, &[&str], &str)] = &[
                 #[cfg(feature = "model-tinyasr")]
@@ -186,7 +186,7 @@ impl ModelFamilyRegistry {
                 ),
             ];
             for &(id, aliases, name) in builtins_audio {
-                reg.register(ModelFamilySpec {
+                reg.register(ModelFamily {
                     canonical_id: id.to_owned(),
                     aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
                     display_name: name.to_owned(),
@@ -198,7 +198,7 @@ impl ModelFamilyRegistry {
     }
 
     /// Register or replace a model family specification.
-    pub fn register(&mut self, spec: ModelFamilySpec) {
+    pub fn register(&mut self, spec: ModelFamily) {
         if let Some(existing) = self
             .families
             .iter_mut()
@@ -211,7 +211,7 @@ impl ModelFamilyRegistry {
     }
 
     /// Look up a model family by canonical ID or alias (case-insensitive).
-    pub fn find_by_alias(&self, name: &str) -> Option<&ModelFamilySpec> {
+    pub fn find_by_alias(&self, name: &str) -> Option<&ModelFamily> {
         let needle = name.trim().to_ascii_lowercase();
         self.families.iter().find(|f| {
             f.canonical_id.to_ascii_lowercase() == needle
@@ -220,7 +220,7 @@ impl ModelFamilyRegistry {
     }
 
     /// Return all registered model families.
-    pub fn all(&self) -> &[ModelFamilySpec] {
+    pub fn all(&self) -> &[ModelFamily] {
         &self.families
     }
 }
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn builtin_registry_resolves_aliases_and_allows_extensions() {
-        let mut reg = ModelFamilyRegistry::builtin();
+        let mut reg = FamilyRegistry::builtin();
         assert!(reg.find_by_alias("llama3").is_some());
         assert!(reg.find_by_alias("qwen3").is_some());
 
@@ -279,13 +279,13 @@ mod tests {
                 .audio
         );
 
-        reg.register(ModelFamilySpec {
+        reg.register(ModelFamily {
             canonical_id: "future_arch_v1".into(),
             aliases: vec!["future-1".into()],
             display_name: "Future Arch V1".into(),
-            capabilities: ModelCapabilityFlags {
+            capabilities: ModelCaps {
                 audio: true,
-                ..ModelCapabilityFlags::llm_default()
+                ..ModelCaps::llm_default()
             },
         });
         let custom = reg.find_by_alias("FUTURE-1").expect("custom alias");
