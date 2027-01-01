@@ -1,4 +1,289 @@
 use super::*;
+
+/// Heuristic IOGPU pacing mode for Apple Silicon batched prefill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IogpuPacingMode {
+    /// Apple Silicon Metal uses depth-2 sliding-window pacing; other backends use stride-4.
+    Auto,
+    /// Pipeline up to two in-flight command buffers and bound each window by time budget.
+    Depth2,
+    /// Legacy fixed serial blocking sync every `fallback_stride` layers.
+    Stride4,
+}
+
+impl IogpuPacingMode {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().replace('-', "").as_str() {
+            "depth2" => Self::Depth2,
+            "stride4" | "legacy" => Self::Stride4,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Depth2 => "depth2",
+            Self::Stride4 => "stride4",
+        }
+    }
+}
+
+/// Apple Silicon IOGPU pacing configuration (time-budgeted sliding window + depth-2 pipeline).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IogpuPacingConfig {
+    pub mode: IogpuPacingMode,
+    /// Sliding-window time budget in milliseconds, clamped to `150..=250 ms`.
+    pub target_window_ms: u32,
+    /// Maximum command buffers in flight for depth-2 pacing (clamped to `1..=2`).
+    pub max_in_flight: u8,
+    /// Fallback fixed serial sync stride (`4` by default).
+    pub fallback_stride: usize,
+}
+
+impl Default for IogpuPacingConfig {
+    fn default() -> Self {
+        Self {
+            mode: IogpuPacingMode::Auto,
+            target_window_ms: Self::DEFAULT_WINDOW_MS,
+            max_in_flight: Self::DEFAULT_MAX_IN_FLIGHT,
+            fallback_stride: Self::DEFAULT_FALLBACK_STRIDE,
+        }
+    }
+}
+
+impl IogpuPacingConfig {
+    pub const MIN_WINDOW_MS: u32 = 150;
+    pub const MAX_WINDOW_MS: u32 = 250;
+    pub const DEFAULT_WINDOW_MS: u32 = 200;
+    pub const DEFAULT_MAX_IN_FLIGHT: u8 = 2;
+    pub const DEFAULT_FALLBACK_STRIDE: usize = 4;
+
+    pub fn clamped(mut self) -> Self {
+        self.target_window_ms = self
+            .target_window_ms
+            .clamp(Self::MIN_WINDOW_MS, Self::MAX_WINDOW_MS);
+        self.max_in_flight = self.max_in_flight.clamp(1, Self::DEFAULT_MAX_IN_FLIGHT);
+        self.fallback_stride = self.fallback_stride.max(1);
+        self
+    }
+
+    /// Parse `DUBU_IOGPU_PACING_MODE=auto|depth2|stride4` and `DUBU_IOGPU_WINDOW_MS`.
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mode = lookup("DUBU_IOGPU_PACING_MODE")
+            .map(|raw| IogpuPacingMode::parse(&raw))
+            .unwrap_or(IogpuPacingMode::Auto);
+        let window_ms = lookup("DUBU_IOGPU_WINDOW_MS")
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(Self::DEFAULT_WINDOW_MS);
+        Self {
+            mode,
+            target_window_ms: window_ms,
+            ..Self::default()
+        }
+        .clamped()
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    #[inline]
+    pub fn target_window(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.target_window_ms))
+    }
+
+    /// Resolve `Auto` using the active backend class; explicit overrides win.
+    pub fn resolve_mode(&self, is_apple_metal: bool) -> IogpuPacingMode {
+        match self.mode {
+            IogpuPacingMode::Auto => {
+                if is_apple_metal {
+                    IogpuPacingMode::Depth2
+                } else {
+                    IogpuPacingMode::Stride4
+                }
+            }
+            explicit => explicit,
+        }
+    }
+}
+
+/// Synchronization action advised for the layer about to be submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IogpuSyncAction {
+    /// Submit without waiting; a command-buffer slot and the time window both remain.
+    Continue,
+    /// Depth reached 2: wait only on the oldest in-flight command buffer, then submit.
+    WaitOldestSlot,
+    /// Projected window time exceeds the target budget: flush/drain all in-flight work and
+    /// start a fresh sliding window with this layer.
+    FlushAndDrain,
+}
+
+impl IogpuSyncAction {
+    #[inline]
+    pub const fn requires_wait(self) -> bool {
+        !matches!(self, Self::Continue)
+    }
+}
+
+/// Heuristic time-budgeted sliding-window IOGPU pacer.
+///
+/// Tracks in-flight command-buffer depth and accumulated window time without sleeping; the
+/// caller maps the returned [`IogpuSyncAction`] onto its stream/event synchronization.
+/// Currently a tested building block awaiting model forward-loop wiring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IogpuPacer {
+    config: IogpuPacingConfig,
+    resolved_mode: IogpuPacingMode,
+    in_flight: u8,
+    layers_since_sync: usize,
+    window_elapsed_us: u64,
+    slot_durations_us: [u64; 8],
+    slot_head: usize,
+}
+
+impl IogpuPacer {
+    pub fn new(config: IogpuPacingConfig, is_apple_metal: bool) -> Self {
+        let config = config.clamped();
+        let resolved_mode = config.resolve_mode(is_apple_metal);
+        Self {
+            config,
+            resolved_mode,
+            in_flight: 0,
+            layers_since_sync: 0,
+            window_elapsed_us: 0,
+            slot_durations_us: [0; 8],
+            slot_head: 0,
+        }
+    }
+
+    pub fn from_env(is_apple_metal: bool) -> Self {
+        Self::new(IogpuPacingConfig::from_env(), is_apple_metal)
+    }
+
+    #[inline]
+    pub fn config(&self) -> IogpuPacingConfig {
+        self.config
+    }
+
+    #[inline]
+    pub fn mode(&self) -> IogpuPacingMode {
+        self.resolved_mode
+    }
+
+    #[inline]
+    pub fn max_in_flight(&self) -> u8 {
+        self.config.max_in_flight
+    }
+
+    #[inline]
+    pub fn in_flight(&self) -> u8 {
+        self.in_flight
+    }
+
+    #[inline]
+    pub fn window_elapsed(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.window_elapsed_us)
+    }
+
+    #[inline]
+    pub fn layers_since_sync(&self) -> usize {
+        self.layers_since_sync
+    }
+
+    pub fn reset(&mut self) {
+        self.in_flight = 0;
+        self.layers_since_sync = 0;
+        self.window_elapsed_us = 0;
+        self.slot_durations_us = [0; 8];
+        self.slot_head = 0;
+    }
+
+    /// Decide the sync action for submitting one layer expected to take `layer_duration`.
+    ///
+    /// Updates pacer state as if the layer was submitted after taking the returned action.
+    pub fn submit_layer(&mut self, layer_duration: std::time::Duration) -> IogpuSyncAction {
+        let layer_us = layer_duration.as_micros().min(u64::MAX as u128) as u64;
+        let budget_us = u64::from(self.config.target_window_ms) * 1_000;
+        match self.resolved_mode {
+            IogpuPacingMode::Stride4 => {
+                self.layers_since_sync += 1;
+                self.in_flight = self.in_flight.saturating_add(1);
+                self.window_elapsed_us = self.window_elapsed_us.saturating_add(layer_us);
+                if self.layers_since_sync >= self.config.fallback_stride {
+                    self.reset();
+                    IogpuSyncAction::FlushAndDrain
+                } else {
+                    IogpuSyncAction::Continue
+                }
+            }
+            IogpuPacingMode::Depth2 | IogpuPacingMode::Auto => {
+                let depth = self.config.max_in_flight.clamp(1, 8) as usize;
+                let projected = self.window_elapsed_us.saturating_add(layer_us);
+                if projected > budget_us {
+                    // Drain the expired window and start a new one with this layer.
+                    self.slot_durations_us = [0; 8];
+                    self.slot_durations_us[0] = layer_us;
+                    self.slot_head = 0;
+                    self.in_flight = 1;
+                    self.window_elapsed_us = layer_us;
+                    self.layers_since_sync = 1;
+                    IogpuSyncAction::FlushAndDrain
+                } else if (self.in_flight as usize) >= depth {
+                    // Retire the oldest in-flight slot and subtract its duration before enqueueing.
+                    let retired = self.slot_durations_us[self.slot_head];
+                    self.slot_durations_us[self.slot_head] = layer_us;
+                    self.slot_head = (self.slot_head + 1) % depth;
+                    self.in_flight = depth as u8;
+                    self.window_elapsed_us = self
+                        .window_elapsed_us
+                        .saturating_sub(retired)
+                        .saturating_add(layer_us);
+                    self.layers_since_sync += 1;
+                    IogpuSyncAction::WaitOldestSlot
+                } else {
+                    let tail = (self.slot_head + self.in_flight as usize) % depth;
+                    self.slot_durations_us[tail] = layer_us;
+                    self.in_flight += 1;
+                    self.window_elapsed_us = projected;
+                    self.layers_since_sync += 1;
+                    IogpuSyncAction::Continue
+                }
+            }
+        }
+    }
+}
+
+impl Device {
+    #[inline]
+    fn is_apple_metal_iogpu(&self) -> bool {
+        self.profile.family == crate::core::TargetFamily::AppleSilicon
+            && matches!(
+                self.profile.backend_name.as_str(),
+                "metal-native" | "wgpu-metal"
+            )
+    }
+
+    /// Active IOGPU pacing configuration (env overrides + clamped 150..=250 ms window).
+    pub fn iogpu_pacing_config(&self) -> IogpuPacingConfig {
+        IogpuPacingConfig::from_env()
+    }
+
+    /// True on Apple Silicon Metal backends unless `DUBU_IOGPU_PACING_MODE=stride4`.
+    pub fn prefers_depth2_iogpu_pacing(&self) -> bool {
+        let config = self.iogpu_pacing_config();
+        self.is_apple_metal_iogpu() && config.resolve_mode(true) == IogpuPacingMode::Depth2
+    }
+
+    /// Construct a pacer resolved for this device's backend class.
+    pub fn iogpu_pacer(&self) -> IogpuPacer {
+        IogpuPacer::new(self.iogpu_pacing_config(), self.is_apple_metal_iogpu())
+    }
+}
 impl Device {
     /// Automatically derive compute/graph/residency policies for the active CubeCL hardware
     /// and system UMA capacity from hardware-agnostic size-based artifacts.
@@ -260,5 +545,152 @@ impl Device {
     pub fn reset_launch_count(&self) {
         self.launch_count
             .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn iogpu_window_clamps_to_150_250_ms_and_env_parses() {
+        let defaults = IogpuPacingConfig::default();
+        assert_eq!(defaults.target_window_ms, 200);
+        assert_eq!(defaults.max_in_flight, 2);
+        assert_eq!(defaults.fallback_stride, 4);
+
+        let low = IogpuPacingConfig {
+            target_window_ms: 50,
+            ..defaults
+        }
+        .clamped();
+        assert_eq!(low.target_window_ms, 150);
+        let high = IogpuPacingConfig {
+            target_window_ms: 999,
+            ..defaults
+        }
+        .clamped();
+        assert_eq!(high.target_window_ms, 250);
+        assert_eq!(low.target_window(), Duration::from_millis(150));
+
+        let env_cfg = IogpuPacingConfig::from_lookup(|key| match key {
+            "DUBU_IOGPU_PACING_MODE" => Some("stride4".to_owned()),
+            "DUBU_IOGPU_WINDOW_MS" => Some("400".to_owned()),
+            _ => None,
+        });
+        assert_eq!(env_cfg.mode, IogpuPacingMode::Stride4);
+        assert_eq!(env_cfg.target_window_ms, 250);
+
+        let env_auto = IogpuPacingConfig::from_lookup(|key| match key {
+            "DUBU_IOGPU_PACING_MODE" => Some("depth2".to_owned()),
+            "DUBU_IOGPU_WINDOW_MS" => Some("120".to_owned()),
+            _ => None,
+        });
+        assert_eq!(env_auto.mode, IogpuPacingMode::Depth2);
+        assert_eq!(env_auto.target_window_ms, 150);
+    }
+
+    #[test]
+    fn depth2_pipelines_two_slots_without_stride4_serial_sync() {
+        let cfg = IogpuPacingConfig::default();
+        let mut pacer = IogpuPacer::new(cfg, true);
+        assert_eq!(pacer.mode(), IogpuPacingMode::Depth2);
+        assert_eq!(pacer.max_in_flight(), 2);
+
+        // Fast layers (10 ms) fill both slots without blocking on every 4th layer.
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(10)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(pacer.in_flight(), 1);
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(10)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(pacer.in_flight(), 2);
+        for _ in 0..6 {
+            assert_eq!(
+                pacer.submit_layer(Duration::from_millis(10)),
+                IogpuSyncAction::WaitOldestSlot
+            );
+            assert_eq!(pacer.in_flight(), 2);
+        }
+        assert!(pacer.window_elapsed() <= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn sliding_window_budget_expiry_flushes_and_starts_fresh_window() {
+        let cfg = IogpuPacingConfig {
+            target_window_ms: 200,
+            ..IogpuPacingConfig::default()
+        };
+        let mut pacer = IogpuPacer::new(cfg, true);
+        // 60 ms layers retire oldest slot at depth=2 (keeping 120 ms in flight); a 100 ms layer
+        // then projects 220 ms > 200 ms budget, forcing FlushAndDrain.
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(60)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(60)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(60)),
+            IogpuSyncAction::WaitOldestSlot
+        );
+        assert_eq!(pacer.window_elapsed(), Duration::from_millis(120));
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(100)),
+            IogpuSyncAction::FlushAndDrain
+        );
+        assert_eq!(pacer.in_flight(), 1);
+        assert_eq!(pacer.window_elapsed(), Duration::from_millis(100));
+        assert_eq!(
+            pacer.submit_layer(Duration::from_millis(60)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(pacer.in_flight(), 2);
+        assert_eq!(pacer.window_elapsed(), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn stride4_fallback_syncs_serially_every_four_layers() {
+        let cfg = IogpuPacingConfig {
+            mode: IogpuPacingMode::Stride4,
+            ..IogpuPacingConfig::default()
+        };
+        let mut pacer = IogpuPacer::new(cfg, true);
+        assert_eq!(pacer.mode(), IogpuPacingMode::Stride4);
+        for layer in 1..=8 {
+            let action = pacer.submit_layer(Duration::from_millis(5));
+            if layer % 4 == 0 {
+                assert_eq!(action, IogpuSyncAction::FlushAndDrain);
+                assert_eq!(pacer.in_flight(), 0);
+                assert_eq!(pacer.window_elapsed(), Duration::ZERO);
+            } else {
+                assert_eq!(action, IogpuSyncAction::Continue);
+                assert_eq!(pacer.in_flight(), (layer % 4) as u8);
+                assert_eq!(
+                    pacer.window_elapsed(),
+                    Duration::from_millis((layer % 4) as u64 * 5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_apple_auto_resolves_stride4_while_explicit_overrides_win() {
+        let mut cfg = IogpuPacingConfig::default();
+        assert_eq!(cfg.resolve_mode(true), IogpuPacingMode::Depth2);
+        assert_eq!(cfg.resolve_mode(false), IogpuPacingMode::Stride4);
+        cfg.mode = IogpuPacingMode::Stride4;
+        assert_eq!(cfg.resolve_mode(true), IogpuPacingMode::Stride4);
+        cfg.mode = IogpuPacingMode::Depth2;
+        assert_eq!(cfg.resolve_mode(true), IogpuPacingMode::Depth2);
+        assert_eq!(IogpuPacingMode::parse("auto"), IogpuPacingMode::Auto);
+        assert_eq!(IogpuPacingMode::parse("depth-2"), IogpuPacingMode::Depth2);
+        assert_eq!(IogpuPacingMode::parse("stride4"), IogpuPacingMode::Stride4);
     }
 }
