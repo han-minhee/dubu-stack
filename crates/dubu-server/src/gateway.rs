@@ -1,14 +1,39 @@
 //! Standalone cache-aware coordinator for independent inference replicas and ComfyUI workers.
 
-#[allow(dead_code)]
-#[path = "../../dubu/src/dist/pd_disagg.rs"]
-mod pd_disagg;
 mod pool;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use self::pool::extract_prefix_block_hashes;
 use self::pool::{Node, Pool, node_metrics_json};
+
+/// Disaggregated replica role. Mirrors `dubu::dist::pd_disagg::PdRole`, which is
+/// private in `dubu` builds without `_tooling`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdRole {
+    Prefill,
+    Decode,
+    Hybrid,
+}
+
+impl PdRole {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prefill" | "p" => Some(Self::Prefill),
+            "decode" | "d" => Some(Self::Decode),
+            "hybrid" | "h" | "both" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+
+    fn can_prefill(self) -> bool {
+        matches!(self, Self::Prefill | Self::Hybrid)
+    }
+
+    fn can_decode(self) -> bool {
+        matches!(self, Self::Decode | Self::Hybrid)
+    }
+}
 
 use crate::{
     auth,
@@ -71,11 +96,11 @@ impl PdStage {
 /// Opt-in 1P:1D role-routing hook. Disabled unless configured by an explicit
 /// router hook or `DUBU_GATEWAY_PD_ROLES` (`origin=prefill,origin=decode`).
 struct PdDisaggHook {
-    roles: Mutex<BTreeMap<String, pd_disagg::PdRole>>,
+    roles: Mutex<BTreeMap<String, PdRole>>,
 }
 
 impl PdDisaggHook {
-    fn new(roles: BTreeMap<String, pd_disagg::PdRole>) -> Self {
+    fn new(roles: BTreeMap<String, PdRole>) -> Self {
         Self {
             roles: Mutex::new(roles),
         }
@@ -99,7 +124,7 @@ impl PdDisaggHook {
                 tracing::warn!("ignoring invalid {PD_ROLES_ENV} origin {origin_raw:?}");
                 continue;
             };
-            let Some(role) = pd_disagg::PdRole::parse(role_raw) else {
+            let Some(role) = PdRole::parse(role_raw) else {
                 tracing::warn!("ignoring invalid {PD_ROLES_ENV} role {role_raw:?}");
                 continue;
             };
@@ -116,14 +141,15 @@ impl PdDisaggHook {
     }
 
     #[cfg(test)]
-    fn set_role(&self, origin: &str, role: pd_disagg::PdRole) {
+    fn set_role(&self, origin: &str, role: PdRole) {
         self.roles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(origin.to_owned(), role);
     }
 
-    /// Elastic role-flip helper: swap two replicas' assigned roles.
+    /// Elastic role-flip test helper: swap two replicas' assigned roles.
+    #[cfg(test)]
     fn swap_roles(&self, origin_a: &str, origin_b: &str) -> bool {
         let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
         let (Some(role_a), Some(role_b)) =
@@ -309,7 +335,7 @@ async fn infer(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 "pd_stage_unavailable",
-                &format!(
+                format!(
                     "no {} replica available for disaggregated routing",
                     stage.as_str()
                 ),
@@ -748,6 +774,7 @@ fn router(pool: Pool, max_body: usize) -> Router {
     router_arc(Arc::new(pool), max_body)
 }
 
+#[cfg(test)]
 fn router_arc(state: Arc<Pool>, max_body: usize) -> Router {
     router_arc_with_pd(state, max_body, None)
 }
@@ -833,8 +860,8 @@ mod pd_hook_tests {
         .unwrap();
         let pool = Arc::new(Pool::load(&path, None, None, Duration::from_secs(5)).unwrap());
         let mut roles = BTreeMap::new();
-        roles.insert(prefill.clone(), pd_disagg::PdRole::Prefill);
-        roles.insert(decode.clone(), pd_disagg::PdRole::Decode);
+        roles.insert(prefill.clone(), PdRole::Prefill);
+        roles.insert(decode.clone(), PdRole::Decode);
         let hook = Arc::new(PdDisaggHook::new(roles));
         let base = listen(router_arc_with_pd(
             Arc::clone(&pool),
@@ -876,8 +903,8 @@ mod pd_hook_tests {
         assert_eq!(flipped_dec["node"], "prefill-worker");
 
         // Hybrid role serves either stage; set_role is retained for gateway control hooks.
-        hook.set_role(&prefill, pd_disagg::PdRole::Hybrid);
-        hook.set_role(&decode, pd_disagg::PdRole::Decode);
+        hook.set_role(&prefill, PdRole::Hybrid);
+        hook.set_role(&decode, PdRole::Decode);
         let hybrid_pre: Value = send(Some("prefill")).await.unwrap().json().await.unwrap();
         assert_eq!(hybrid_pre["node"], "prefill-worker");
     }

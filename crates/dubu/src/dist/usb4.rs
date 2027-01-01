@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -134,6 +135,41 @@ pub(crate) fn validate_ar_ring_len(len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Validate an external DMA-BUF/FD backing before registration. `usb4-rdma-core`
+/// maps the entire backing FD, so the actual file size must cover the requested
+/// slice without exceeding the coherent AR MR cap.
+fn validate_backing_fd_size(fd: &OwnedFd, requested_len: usize) -> std::result::Result<(), String> {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live descriptor and `stat` points to valid writable memory.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fstat` returned 0 and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(format!(
+            "backing fd is not a regular file (mode={:#o})",
+            stat.st_mode
+        ));
+    }
+    if stat.st_size < 0 {
+        return Err(format!("backing fd has negative size {}", stat.st_size));
+    }
+    let size = stat.st_size as u64;
+    if size > MAX_COHERENT_AR_RING_BYTES as u64 {
+        return Err(format!(
+            "backing fd size {size} B exceeds coherent AR MR cap {MAX_COHERENT_AR_RING_BYTES} B (2 MiB); usb4-rdma-core maps the entire FD, not only the requested {requested_len} B"
+        ));
+    }
+    if size < requested_len as u64 {
+        return Err(format!(
+            "backing fd size {size} B is smaller than requested {requested_len} B"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn create_memfd_for_mr(len: usize, name: &str) -> std::result::Result<OwnedFd, String> {
     let c_name = std::ffi::CString::new(name).map_err(|_| "invalid memfd name".to_owned())?;
@@ -216,9 +252,12 @@ fn resolve_ar_dmabuf_fd_from_env() -> std::result::Result<Option<OwnedFd>, Strin
 /// Allocate a coherent `<= 2 MiB` AR staging MR with an explicit fallback chain:
 /// `reg_mr_dmabuf(external OwnedFd)` -> `reg_mr_fd(memfd)` -> `pd.alloc_mr`.
 ///
-/// Every fallback logs an explicit reason at info/debug level and is recorded in
-/// `ArMrAllocation::fallback_reason`; no fallback is silent. Sizes `0` or above the
-/// 2 MiB coherent cap are rejected before touching the backend.
+/// External DMA-BUF/FD backings are validated with `fstat` to be regular files no
+/// larger than the 2 MiB cap and at least the requested length, since the backend
+/// maps the whole FD. External callers own the backing contents; zero-initialization
+/// is not assumed or provided. Every fallback logs an explicit reason at info/debug
+/// level and is recorded in `ArMrAllocation::fallback_reason`; no fallback is silent.
+/// Sizes `0` or above the 2 MiB coherent cap are rejected before touching the backend.
 pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
     backend: &B,
     len: usize,
@@ -229,24 +268,32 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
     let mut fallbacks: Vec<String> = Vec::new();
 
     if let Some(fd) = dmabuf_fd {
-        match backend.register_dmabuf(fd, len, access) {
-            Ok(mr) => {
-                tracing::info!(
-                    "usb4 coherent AR staging MR allocated via reg_mr_dmabuf (len={len} B, cap={MAX_COHERENT_AR_RING_BYTES} B)"
-                );
-                return Ok(ArMrAllocation {
-                    mr,
-                    mode: ArRingMode::ExternalDmaBuf,
-                    len,
-                    fallback_reason: None,
-                });
-            }
-            Err(err) => {
-                let reason = format!("reg_mr_dmabuf failed: {err}");
-                tracing::info!(
-                    "usb4 coherent AR staging MR {reason} (len={len} B); falling back to reg_mr_fd"
-                );
-                fallbacks.push(reason);
+        if let Err(err) = validate_backing_fd_size(&fd, len) {
+            let reason = format!("external DMA-BUF rejected: {err}");
+            tracing::info!(
+                "usb4 coherent AR staging MR {reason} (len={len} B); falling back to reg_mr_fd"
+            );
+            fallbacks.push(reason);
+        } else {
+            match backend.register_dmabuf(fd, len, access) {
+                Ok(mr) => {
+                    tracing::info!(
+                        "usb4 coherent AR staging MR allocated via reg_mr_dmabuf (len={len} B, cap={MAX_COHERENT_AR_RING_BYTES} B)"
+                    );
+                    return Ok(ArMrAllocation {
+                        mr,
+                        mode: ArRingMode::ExternalDmaBuf,
+                        len,
+                        fallback_reason: None,
+                    });
+                }
+                Err(err) => {
+                    let reason = format!("reg_mr_dmabuf failed: {err}");
+                    tracing::info!(
+                        "usb4 coherent AR staging MR {reason} (len={len} B); falling back to reg_mr_fd"
+                    );
+                    fallbacks.push(reason);
+                }
             }
         }
     } else {
@@ -256,27 +303,37 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
     }
 
     match backend.create_backing_fd(len) {
-        Ok(fd) => match backend.register_fd(fd, len, access) {
-            Ok(mr) => {
-                let reason = fallbacks.join("; ");
-                tracing::info!(
-                    "usb4 coherent AR staging MR allocated via reg_mr_fd (len={len} B, fallback={reason})"
-                );
-                return Ok(ArMrAllocation {
-                    mr,
-                    mode: ArRingMode::ExternalFd,
-                    len,
-                    fallback_reason: Some(reason),
-                });
-            }
-            Err(err) => {
-                let reason = format!("reg_mr_fd failed: {err}");
+        Ok(fd) => {
+            if let Err(err) = validate_backing_fd_size(&fd, len) {
+                let reason = format!("backing memfd rejected: {err}");
                 tracing::info!(
                     "usb4 coherent AR staging MR {reason} (len={len} B); falling back to pd.alloc_mr"
                 );
                 fallbacks.push(reason);
+            } else {
+                match backend.register_fd(fd, len, access) {
+                    Ok(mr) => {
+                        let reason = fallbacks.join("; ");
+                        tracing::info!(
+                            "usb4 coherent AR staging MR allocated via reg_mr_fd (len={len} B, fallback={reason})"
+                        );
+                        return Ok(ArMrAllocation {
+                            mr,
+                            mode: ArRingMode::ExternalFd,
+                            len,
+                            fallback_reason: Some(reason),
+                        });
+                    }
+                    Err(err) => {
+                        let reason = format!("reg_mr_fd failed: {err}");
+                        tracing::info!(
+                            "usb4 coherent AR staging MR {reason} (len={len} B); falling back to pd.alloc_mr"
+                        );
+                        fallbacks.push(reason);
+                    }
+                }
             }
-        },
+        }
         Err(err) => {
             let reason = format!("memfd creation failed: {err}");
             tracing::info!(
@@ -588,8 +645,8 @@ impl Drop for Usb4Inner {
         //    order: `send_mr`, `recv_mr`, `ar_ring`, then `peers`/queue pairs. Each
         //    `OwnedMr` retains its own `Arc<Mutex<ContextInner>>`, and `_ctx`/`_pd` handles
         //    are dropped without unmapping MR memory early.
-        // 3. `ar_ring` (when configured) was zero-initialized at allocation by the backend
-        //    and is never exposed as uninitialized host memory.
+        // 3. `ar_ring` (when configured) may be backed by an external DMA-BUF/FD; the
+        //    external caller owns its backing contents and zero-initialization is not assumed.
         cleanup_mr_registrations(self.mr_key.take(), |_| {});
     }
 }
@@ -1108,6 +1165,35 @@ mod tests {
                 .unwrap();
         assert_eq!(cap.len, MAX_COHERENT_AR_RING_BYTES);
         assert_eq!(cap.mr.0, "fd");
+    }
+
+    #[test]
+    fn alloc_ar_mr_rejects_oversized_or_short_backing_fds() {
+        // Oversized backing FD (> 2 MiB) must be rejected before dmabuf registration
+        // even when the requested slice is well under the cap.
+        let backend = MockRegistrar::new(true, true, true);
+        let oversized =
+            create_memfd_for_mr(MAX_COHERENT_AR_RING_BYTES + 4096, "test-oversized-dmabuf")
+                .unwrap();
+        let alloc =
+            alloc_ar_mr_with_fallback(&backend, 4096, test_access(), Some(oversized)).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::ExternalFd);
+        let reason = alloc.fallback_reason.expect("fallback reason recorded");
+        assert!(reason.contains("exceeds coherent AR MR cap"));
+        assert!(
+            !backend.calls.borrow().iter().any(|&call| call == "dmabuf"),
+            "oversized backing FD must not reach reg_mr_dmabuf"
+        );
+        assert_eq!(*backend.calls.borrow(), vec!["memfd", "fd"]);
+
+        // Backing FD smaller than the requested slice must also be rejected.
+        let backend = MockRegistrar::new(true, true, true);
+        let short = create_memfd_for_mr(1024, "test-short-dmabuf").unwrap();
+        let alloc = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), Some(short)).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::ExternalFd);
+        let reason = alloc.fallback_reason.expect("fallback reason recorded");
+        assert!(reason.contains("smaller than requested"));
+        assert!(!backend.calls.borrow().iter().any(|&call| call == "dmabuf"));
     }
 
     #[test]
