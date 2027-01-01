@@ -96,7 +96,7 @@ Profiles and `.dubu` names use size only: `20gb`, `28gb`, `42gb`, `56gb`, `84gb`
 - `DUBU_NPU__PREWARM_BUDGET_MS` -> `npu.prewarm_budget_ms` (default `0` non-blocking; `> 0` caps synchronous load-time NPU FP16 weight prewarm across all architectures).
 
 ### `[server]`
-- `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; default `16`, scaled `8/16/32/64/64` by RAM tier). Decoupled from `engine.max_batch`; excess bursts wait in a bounded queue (`DUBU_SERVER_QUEUE_WAIT_MS`, up to `30 s`) before returning `503` with `Retry-After: 1`. *(Note: `dubu serve` currently clamps `prefill_chunk_size = engine.max_batch.clamp(1, 512)`, so setting a very small `engine.max_batch` shrinks prefill chunks and multiplies MoE weight reads — e.g. `qwen4-35b-a3b-20gb` at `85W`: `max_batch=16` `19.2 out_tok/s / 2,422 ms` TTFT vs `64` `31.9 / 1,098 ms` vs `512` `42.8 / 572 ms`.)*
+- `DUBU_SERVER__MAX_CONCURRENT_REQUESTS` -> `server.max_concurrent_requests` (`>= 1`; default `16`, scaled `8/16/32/64/64` by RAM tier). Decoupled from `engine.max_batch`; excess bursts wait in a bounded queue (`DUBU_SERVER_QUEUE_WAIT_MS`, up to `30 s`) before returning `503` with `Retry-After: 1`. *(Note: `dubu serve` currently clamps `prefill_chunk_size = engine.max_batch.clamp(1, 512)` and logs a startup warning when `engine.max_batch < 64`, recommending `server.max_concurrent_requests` for HTTP concurrency — e.g. `qwen4-35b-a3b-20gb` at `85W`: `max_batch=16` `19.2 out_tok/s / 2,422 ms` TTFT vs `64` `31.9 / 1,098 ms` vs `512` `42.8 / 572 ms`.)*
 - `DUBU_SERVER__MAX_LOADED_MODELS` -> `server.max_loaded_models` (`>= 1`, LRU eviction).
 - `DUBU_SERVER__REQUEST_TIMEOUT_SECS` -> `server.request_timeout_secs` (`>= 1`).
 

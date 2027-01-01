@@ -45,7 +45,7 @@ const tabs = [
 const llmStats: StatItem[] = [
   { value: 1.68, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
   { value: 1445, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill (85W)' },
-  { value: 67.4, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B B=64' },
+  { value: 58.8, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B C=4 shared' },
   { value: 14.2, decimals: 1, prefix: '', suffix: ' t/s', label: 'Mistral-5 TP2 (85W)' },
 ];
 
@@ -182,7 +182,7 @@ const hardwareStats: StatItem[] = [
 ];
 
 const gpuRows: RatioRow[] = [
-  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,445 pp · 66.5 t/s' },
+  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,445 pp · 58.8 t/s C=4' },
   { host: '2× Strix Halo', peer: 'Mistral-5 200gb', result: '14.2 t/s · 68°C opt' },
   { host: 'Apple M4 (24G)', peer: 'Muse Q4_K_XL', result: '50.5 pp · 6.59 t/s' },
   { host: 'NVIDIA L4 (24G)', peer: 'Qwen2.5-7B C=4', result: '104.1 t/s · 7.47× Attn' },
