@@ -29,7 +29,8 @@ use crate::models::diffusion::gpu_ops::{
 };
 use crate::models::diffusion::minimax_h3_ops::{LinearLayer, rms_norm};
 use crate::models::diffusion::teacache::{
-    TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState, TeaCacheHostState, TeaCacheStats,
+    TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,
+    TeaCacheHostState, TeaCacheStats, resolve_taylorseer_cache,
 };
 
 /// Architectural configuration for `krea-2-turbo`.
@@ -680,6 +681,51 @@ impl Krea2TurboDitModel {
             eps,
         )?;
         self.weights.last_linear.forward(&img_final, img_len)
+    }
+
+    /// Execute a multi-step CPU Rectified Flow denoising pass with opt-in TaylorSeer
+    /// forecast-gated residual reuse. Auto-disables cleanly on 1-4 step distilled runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_with_taylorseer(
+        &self,
+        initial_patches: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        schedule: RectifiedFlowSchedule,
+        taylor_cfg: TaylorSeerConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
+        let sigmas = schedule.sigmas();
+        let total_steps = sigmas.len().saturating_sub(1);
+        let (enabled, resolved_taylor, cache_cfg) =
+            resolve_taylorseer_cache(taylor_cfg, total_steps);
+        let mut cache_state = TeaCacheHostState::new_with_taylorseer(cache_cfg, resolved_taylor);
+        let mut sample = initial_patches.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            if enabled {
+                cache_state.set_step_coordinate(Some(-(pair[0] as f64)));
+            }
+            let vel = self.forward_step_cached(
+                &sample,
+                grid_h,
+                grid_w,
+                txt_tokens,
+                txt_len,
+                pair[0],
+                step_idx,
+                total_steps,
+                enabled.then_some(&mut cache_state),
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        let taylor_stats = if enabled {
+            cache_state.taylor_stats()
+        } else {
+            TaylorSeerStats::auto_disabled(total_steps)
+        };
+        Ok((sample, cache_state.stats(), taylor_stats))
     }
 }
 
@@ -1785,6 +1831,51 @@ impl GpuKrea2TurboDitModel {
         }
         Ok((sample, cache_state.stats()))
     }
+
+    /// Execute a multi-step GPU Rectified Flow Euler denoising pass with opt-in TaylorSeer
+    /// forecast-gated residual reuse. Auto-disables cleanly on 1-4 step distilled runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_gpu_with_taylorseer(
+        &self,
+        initial_patches: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        schedule: RectifiedFlowSchedule,
+        taylor_cfg: TaylorSeerConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
+        let sigmas = schedule.sigmas();
+        let total_steps = sigmas.len().saturating_sub(1);
+        let (enabled, resolved_taylor, cache_cfg) =
+            resolve_taylorseer_cache(taylor_cfg, total_steps);
+        let mut cache_state = TeaCacheGpuState::new_with_taylorseer(cache_cfg, resolved_taylor);
+        let mut sample = initial_patches.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            if enabled {
+                cache_state.set_step_coordinate(Some(-(pair[0] as f64)));
+            }
+            let vel = self.forward_step_gpu_cached(
+                &sample,
+                grid_h,
+                grid_w,
+                txt_tokens,
+                txt_len,
+                pair[0],
+                step_idx,
+                total_steps,
+                enabled.then_some(&mut cache_state),
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        let taylor_stats = if enabled {
+            cache_state.taylor_stats()
+        } else {
+            TaylorSeerStats::auto_disabled(total_steps)
+        };
+        Ok((sample, cache_state.stats(), taylor_stats))
+    }
 }
 
 #[cfg(test)]
@@ -1915,6 +2006,54 @@ mod tests {
             .unwrap();
         f.write_all(&header_bytes).unwrap();
         f.write_all(&payload).unwrap();
+    }
+
+    #[test]
+    fn krea2_turbo_taylorseer_forecasts_nonuniform_and_auto_disables_4step() {
+        let cfg = Krea2TurboConfig::tiny_for_test();
+        let weights = build_weights(&cfg);
+        let model = Krea2TurboDitModel::new(cfg.clone(), weights);
+        let img = det_vec(4 * 4 * cfg.patch_channels, 0.61, 0.3);
+        let txt = det_vec(5 * cfg.txt_dim, 0.73, 0.25);
+
+        // 8-step shifted schedule produces non-uniform timesteps; TaylorSeer stays enabled.
+        let sched = RectifiedFlowSchedule::new(8, 3.0).unwrap();
+        let taylor_cfg = TaylorSeerConfig {
+            order: 2,
+            warmup_steps: 0,
+            forecast_interval: 2,
+            total_steps: 8,
+            min_steps_to_enable: 5,
+        };
+        let (out, _tc_stats, ts_stats) = model
+            .denoise_with_taylorseer(&img, 4, 4, &txt, 5, sched, taylor_cfg)
+            .unwrap();
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(ts_stats.enabled);
+        assert!(!ts_stats.auto_disabled);
+        assert_eq!(ts_stats.total_steps, 8);
+
+        // 4-step distilled trajectory auto-disables TaylorSeer (zero skips, exact uncached).
+        let sched4 = RectifiedFlowSchedule::new(4, 1.0).unwrap();
+        let (out4, tc4, ts4) = model
+            .denoise_with_taylorseer(&img, 4, 4, &txt, 5, sched4, TaylorSeerConfig::new(2, 15))
+            .unwrap();
+        assert!(!ts4.enabled);
+        assert!(ts4.auto_disabled);
+        assert_eq!(ts4.total_steps, 4);
+        assert_eq!(ts4.full_evaluations, 4);
+        assert_eq!(ts4.forecast_checks, 0);
+        assert_eq!(ts4.forecast_guided_skips, 0);
+        assert_eq!(tc4.cache_hits, 0);
+        let mut ref_sample = img.clone();
+        for pair in sched4.sigmas().windows(2) {
+            let vel = model
+                .forward_step_cached(&ref_sample, 4, 4, &txt, 5, pair[0], 0, 1, None)
+                .unwrap();
+            RectifiedFlowSchedule::euler_step(&mut ref_sample, &vel, pair[1] - pair[0]).unwrap();
+        }
+        let max_diff = max_abs_diff(&out4, &ref_sample);
+        assert!(max_diff < 1e-5, "4-step auto-disable drift={max_diff}");
     }
 
     #[test]

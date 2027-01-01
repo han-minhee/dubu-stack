@@ -34,7 +34,8 @@ use crate::models::diffusion::minimax_h3_ops::{
     LinearLayer, rms_norm, single_stream_attention, swiglu_mlp,
 };
 use crate::models::diffusion::teacache::{
-    TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState, TeaCacheHostState, TeaCacheStats,
+    TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,
+    TeaCacheHostState, TeaCacheStats, resolve_taylorseer_cache,
 };
 
 /// Architectural configuration for `flux-3-image-klein` (`f3-image-small`).
@@ -674,6 +675,52 @@ impl Flux3KleinDitModel {
             eps,
         );
         self.weights.final_linear.forward(&img_final, img_len)
+    }
+
+    /// Execute a multi-step CPU Rectified Flow denoising pass with opt-in TaylorSeer
+    /// forecast-gated residual reuse. Auto-disables cleanly on 1-4 step distilled runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_with_taylorseer(
+        &self,
+        initial_img_tokens: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        schedule: RectifiedFlowSchedule,
+        taylor_cfg: TaylorSeerConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
+        let sigmas = schedule.sigmas();
+        let total_steps = sigmas.len().saturating_sub(1);
+        let (enabled, resolved_taylor, cache_cfg) =
+            resolve_taylorseer_cache(taylor_cfg, total_steps);
+        let mut cache_state = TeaCacheHostState::new_with_taylorseer(cache_cfg, resolved_taylor);
+        let mut sample = initial_img_tokens.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            if enabled {
+                cache_state.set_step_coordinate(Some(-(pair[0] as f64)));
+            }
+            let vel = self.forward_step_cached(
+                &sample,
+                grid_h,
+                grid_w,
+                txt_tokens,
+                txt_len,
+                pair[0],
+                Some(pair[1]),
+                step_idx,
+                total_steps,
+                enabled.then_some(&mut cache_state),
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        let taylor_stats = if enabled {
+            cache_state.taylor_stats()
+        } else {
+            TaylorSeerStats::auto_disabled(total_steps)
+        };
+        Ok((sample, cache_state.stats(), taylor_stats))
     }
 }
 
@@ -1922,6 +1969,52 @@ impl GpuFlux3KleinDitModel {
             RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
         }
         Ok((sample, cache_state.stats()))
+    }
+
+    /// Execute a multi-step GPU Rectified Flow Euler denoising pass with opt-in TaylorSeer
+    /// forecast-gated residual reuse. Auto-disables cleanly on 1-4 step distilled runs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_gpu_with_taylorseer(
+        &self,
+        initial_img_tokens: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+        txt_tokens: &[f32],
+        txt_len: usize,
+        schedule: RectifiedFlowSchedule,
+        taylor_cfg: TaylorSeerConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
+        let sigmas = schedule.sigmas();
+        let total_steps = sigmas.len().saturating_sub(1);
+        let (enabled, resolved_taylor, cache_cfg) =
+            resolve_taylorseer_cache(taylor_cfg, total_steps);
+        let mut cache_state = TeaCacheGpuState::new_with_taylorseer(cache_cfg, resolved_taylor);
+        let mut sample = initial_img_tokens.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            if enabled {
+                cache_state.set_step_coordinate(Some(-(pair[0] as f64)));
+            }
+            let vel = self.forward_step_gpu_cached(
+                &sample,
+                grid_h,
+                grid_w,
+                txt_tokens,
+                txt_len,
+                pair[0],
+                Some(pair[1]),
+                step_idx,
+                total_steps,
+                enabled.then_some(&mut cache_state),
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        let taylor_stats = if enabled {
+            cache_state.taylor_stats()
+        } else {
+            TaylorSeerStats::auto_disabled(total_steps)
+        };
+        Ok((sample, cache_state.stats(), taylor_stats))
     }
 }
 
