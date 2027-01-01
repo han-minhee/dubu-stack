@@ -46,12 +46,12 @@ const llmStats: StatItem[] = [
   { value: 1.68, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
   { value: 1445, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill (85W)' },
   { value: 58.8, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B C=4 shared' },
-  { value: 14.2, decimals: 1, prefix: '', suffix: ' t/s', label: 'Mistral-5 TP2 (85W)' },
+  { value: 14.2, decimals: 1, prefix: '', suffix: ' t/s', label: 'NemoChonk 422B TP2' },
 ];
 
 const llmBars: MeterRow[] = [
   {
-    label: 'NemoChonk 95B decode (tok/s)',
+    label: 'NemoChonk 95B decode (85W, tok/s)',
     delta: '1.68×',
     items: [
       { name: 'dubu 42gb', val: '40.1', pct: 100, accent: true },
@@ -67,7 +67,7 @@ const llmBars: MeterRow[] = [
     ],
   },
   {
-    label: 'Muse Glimmer 30B prefill (tok/s)',
+    label: 'Muse Glimmer 30B prefill (85W, tok/s)',
     delta: '1.33×',
     items: [
       { name: 'dubu 20gb', val: '350', pct: 100, accent: true },
@@ -89,7 +89,7 @@ const llmRows: CompactRow[] = [
   { name: 'NemoChonk 95B · 42gb (120W)', col1: '46.6 tok/s', col2: '918 pp512', col3: '39.8 GiB' },
   { name: 'Muse Glimmer 30B · 20gb (120W)', col1: '12.0 tok/s', col2: '548 pp512', col3: '17.1 GiB' },
   { name: 'HY4.1 Flash · 84gb', col1: '14.4 tok/s', col2: '134 pp512', col3: '83.3 GiB' },
-  { name: 'Mistral-5 Flash · 200gb (85W)', col1: '14.2 tok/s', col2: '2× RDMA', col3: '68°C opt' },
+  { name: 'NemoChonk 422B · 200gb (85W)', col1: '14.2 tok/s', col2: '2× RDMA', col3: '85.7% MMLU' },
   { name: 'DeepSeek V4.1 · 200gb (85W)', col1: '12.3 tok/s', col2: '2× RDMA', col3: '66°C opt' },
 ];
 
@@ -106,19 +106,19 @@ const servingGroups: { host: string; model: string; bars: MeterRow[] }[] = [
     model: 'vs vLLM & SGLang',
     bars: [
       { label: 'C=1 decode (tok/s)', delta: '+62%', items: [{ name: 'dubu', val: '27.9', pct: 100, accent: true }, { name: 'vLLM', val: '17.2', pct: 61.6 }] },
-      { label: 'C=4 shared (tok/s)', delta: '+30%', items: [{ name: 'dubu', val: '85.6', pct: 100, accent: true }, { name: 'SGLang', val: '65.9', pct: 77.0 }] },
+      { label: 'C=4 shared (tok/s)', delta: '+58%', items: [{ name: 'dubu', val: '104.1', pct: 100, accent: true }, { name: 'SGLang', val: '65.9', pct: 63.3 }] },
       { label: 'VRAM (GiB)', delta: '3.0× less', items: [{ name: 'dubu', val: '7.4', pct: 33.5, accent: true }, { name: 'SGLang', val: '22.1', pct: 100 }] },
       { label: 'Cold start (s)', delta: '7.5× faster', items: [{ name: 'dubu', val: '25', pct: 13.3, accent: true }, { name: 'SGLang', val: '188', pct: 100 }] },
     ],
   },
   {
     host: 'AMD Strix Halo',
-    model: 'vs llama-server · B=64',
+    model: 'vs llama-server · Pass C',
     bars: [
       { label: 'C=4 shared (tok/s)', delta: '1.92×', items: [{ name: 'dubu', val: '19.4', pct: 100, accent: true }, { name: 'llama.cpp', val: '10.1', pct: 52.1 }] },
       { label: 'C=4 TTFT (s)', delta: '3.07× faster', items: [{ name: 'dubu', val: '2.84', pct: 32.6, accent: true }, { name: 'llama.cpp', val: '8.71', pct: 100 }] },
       { label: 'Host RSS (GiB)', delta: '19× less', items: [{ name: 'dubu', val: '0.64', pct: 5.2, accent: true }, { name: 'llama.cpp', val: '12.33', pct: 100 }] },
-      { label: 'Qwen4 C=64 server (tok/s)', delta: '1.96×', items: [{ name: 'C=64', val: '51.9', pct: 100, accent: true }, { name: 'C=1', val: '26.5', pct: 51.1 }] },
+      { label: 'Qwen4 C=4 shared (85W)', delta: '2.22×', items: [{ name: 'C=4 hit', val: '58.8', pct: 100, accent: true }, { name: 'C=1 cold', val: '26.5', pct: 45.1 }] },
     ],
   },
 ];
@@ -171,19 +171,19 @@ const mediaRows: CompactRow[] = [
   { name: 'Wan2.2 TI2V 5B', col1: '1.97× video', col2: 'W8A8 + cache', col3: '−49% VRAM' },
   { name: 'MiniMax-H3 Image', col1: '58.7 s', col2: '6-step 1024²', col3: '18.0 GiB' },
   { name: 'Krea 2 Turbo', col1: '5.66 s/step', col2: '21.0 TF/s', col3: '11.3 GiB' },
-  { name: 'FLUX.3 Klein', col1: '2.33 s/step', col2: '18.5 TF/s', col3: '4.4 GiB' },
+  { name: 'FLUX.3 Klein', col1: '2.33 s/step', col2: 'TeaCache 2.14×', col3: '4.4 GiB' },
 ];
 
 const hardwareStats: StatItem[] = [
   { value: 4, decimals: 0, prefix: '', suffix: '/4', label: 'On-die NPU vendors' },
   { value: 19.66, decimals: 2, prefix: '', suffix: ' TF/s', label: 'AMD XDNA 2 NPU' },
-  { value: 1.61, decimals: 2, prefix: '', suffix: ' GB/s', label: 'USB4-RDMA link' },
+  { value: 4.94, decimals: 2, prefix: '', suffix: ' GB/s', label: 'USB4-RDMA bidir' },
   { value: 149.8, decimals: 1, prefix: '', suffix: ' GB/s', label: 'Apple M4 NEON MoE' },
 ];
 
 const gpuRows: RatioRow[] = [
   { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,445 pp · 58.8 t/s C=4' },
-  { host: '2× Strix Halo', peer: 'Mistral-5 200gb', result: '14.2 t/s · 68°C opt' },
+  { host: '2× Strix Halo', peer: 'NemoChonk 422B', result: '14.2 t/s · 19.3 µs P2P' },
   { host: 'Apple M4 (24G)', peer: 'Muse Q4_K_XL', result: '50.5 pp · 6.59 t/s' },
   { host: 'NVIDIA L4 (24G)', peer: 'Qwen2.5-7B C=4', result: '104.1 t/s · 7.47× Attn' },
   { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '6.29 t/s · +15.7%' },

@@ -12,6 +12,7 @@ OpenAI-compatible server for unified-memory hosts and clusters. Batch caps, chun
 | **NemoChonk-Nano-95B-A7B-Preview** | `nemochonk-nano-95b-a7b-preview` | `42gb`, `56gb`, `84gb` | — | `q8` | Chat |
 | **NemoChonk-Flash-422B-A24B-Preview** | `nemochonk-flash-422b-a24b-preview` | `180gb`, `200gb-2node`, `400gb-4node`, `480gb` | — | `q8` | Chat |
 | **DeepSeek V4.1 Flash** | `deepseek-4-1-flash` | `200gb-2node`, `400gb-4node`, `480gb` | `ssd.offload=auto` | `q8` | Chat |
+| **Hy4.1-flash** | `hy4-1-flash` | `84gb` | `ssd.offload=auto` | `q8` | Chat |
 | **Ling-3.3-flash** | `ling-3-3-flash` | `200gb-2node` | — | `q8` | Chat |
 
 Native `.dubu` weights for NemoChonk Flash (`180gb`, `200gb-2node`) live in `dubu-stack/NemoChonk-Flash-422B-A24B-Preview-DUBU`; GGUF options exist at `400gb-4node` and `480gb`.
@@ -55,10 +56,12 @@ Strix Halo (`AMD Radeon 8060S`, ROCm HIP, `kv=q8`, `0` errors / `0` preemptions)
 
 | Model | Workload | `C = 1` out tok/s | Peak out tok/s (`C`) | TTFT P50 (`C = 1` / peak `C`) | Cache Hit | Peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `qwen4-35b-a3b-20gb` (`--ctx 65536`) | Cold (`C = 1..64`, 360w) | `26.5` | **`51.9`** (`C = 64`, `1.96×`) | `798 ms` / `38.4 s` | `0.0%` | `17.56 GiB` |
+| `qwen4-35b-a3b-20gb` (`--ctx 65536`) | Cold (`C = 1..64`, 360w) | `26.5` (`42.8` `mb=512` @ `85W`) | **`51.9`** (`C = 64`, `1.96×`) | `798 ms` (`572 ms` `mb=512`) / `38.4 s` | `0.0%` | `17.56 GiB` |
+| `qwen4-35b-a3b-20gb` (Pass C, `85W`, `mb=512`) | 80% shared (`C = 1` / `C = 4`) | **`47.0`** | **`58.8`** (`C = 4`, **`+67.0%`**) | **`384.8 ms`** / **`1,370 ms`** | **`66.2–66.4%`** | — |
 | `qwen4-35b-a3b-20gb` (`--ctx 65536`) | 85% shared (`C = 1..8`, ~3k tok) | **`15.3`** (`2.10×`) | **`17.6`** (`C = 8`, `2.12×`) | **`1,431 ms`** / **`10.5 s`** | **`74.0%`** | `15.96 GiB` |
 | `gemma-4-31b-20gb` (`--ctx 32768`) | Cold (`C = 1..16`, 360w) | `5.4` | **`8.6`** (`C = 16`, `1.59×`) | `2,901 ms` / `41.9 s` | `0.0%` | `1.88 GiB` |
 | `gemma-4-31b-20gb` (`--ctx 32768`) | 80% shared (`C = 1..16`, 360w) | **`7.1`** | **`17.2`** (`C = 16`, `2.00×`) | **`1,391 ms`** / **`17.8 s`** | **`75.4%`** | `1.88 GiB` |
+| `gemma-4-31b-q4km` (`85W`) | 80% shared (`C = 64`) | — | **`35.7`** (`3.28×`) | — | — | — |
 
 Same `gemma-4-31B-it-Q4_K_M.gguf` (`--ctx 32768`, `kv=q8`, `360w`, `max_tokens=32`, Strix Halo HIP vs `llama-server -np 16 -c 32768 -fa on -ctk q8_0 -ctv q8_0 -cb --cache-prompt`):
 
@@ -76,15 +79,15 @@ NVIDIA L4 (`23034 MiB`, `sm_89`, CUDA `12.9`, `Qwen2.5-7B-Instruct`, `380w`, `ma
 | Mode | `C` | `dubu` (`Q4_K_M`) tok/s (TTFT / ITL ms, Hit) | `vLLM 0.36.0` (`BF16`) tok/s | `SGLang 1.0.1` (`BF16`) tok/s |
 | --- | ---: | --- | --- | --- |
 | Cold | `1` | **`27.9`** (`389` / **`32.9`**, `0.0%`) | `17.2` (`156` / `56.5`) | `17.1` (`160` / `56.5`) |
-| Cold | `4` | **`65.4`** (`ITL 39.2`, `0.0%`) | `60.5` | `60.2` |
+| Cold | `4` | **`65.4`** (`62.5` Run 2; `ITL 39.2`, `0.0%`) | `60.5` | `60.2` |
 | Cold | `8` | `78.2` (**`ITL 54.6–56.5`**) | `ITL 58.7–59.2` | `ITL 58.7–59.2` |
-| Cold | `16` / `32` / `64` | `89.5` / `99.8` / `108.1` | `172.1` / `240.9` / `305.4` | `173.3` / `247.5` / `322.1` |
+| Cold | `16` / `32` / `64` | `89.5` (`80.6` Run 2) / `99.8` / `108.1` | `172.1` / `240.9` / `305.4` | `173.3` / `247.5` / `322.1` |
 | 80% shared | `1` | **`28.5`** (**`74.5%`**) | `17.5` (`89` / `56.6`) | `17.6` (`83` / `56.5`) |
-| 80% shared | `4` | **`85.6`** (`ITL 40.2`, **`74.4–74.5%`**) | `64.6` (`ITL 58.1`) | `65.9` (`ITL 58.1`) |
+| 80% shared | `4` | **`104.1`** (Run 2, **`+58%`** vs SGLang; `85.6` Run 1) | `64.6` (`ITL 58.1`) | `65.9` (`ITL 58.1`) |
 | 80% shared | `8` | `114.1` (**lower ITL**) | — | — |
-| 80% shared | `16` / `32` / `64` | `143.8` / `151.6` / `155.4` (**`74.4–74.5%`**) | `220.9` / `357.0` / `533.5` | `234.1` / `390.6` / `609.8` |
+| 80% shared | `16` / `32` / `64` | `143.8` (`103.8` Run 2) / `151.6` / `155.4` (**`74.4–74.5%`**) | `220.9` / `357.0` / `533.5` | `234.1` / `390.6` / `609.8` |
 
-`dubu` leads at interactive `C=1` (`+62%`), `C=4` (`+8%` cold / `+30–33%` shared), `C=8` ITL, cold start (`6.2×–7.5×`), and VRAM (`2.7×–3.0×` less). High-batch CUDA throughput (`C=16..64`) trails `vLLM`/`SGLang`'s BF16 FlashInfer stack.
+`dubu` leads at interactive `C=1` (`+62%`), `C=4` (`+8%` cold / **`+58%` shared Run 2**, `B=4` split-KV **`7.43×–7.47×` Attn**), `C=8` ITL, cold start (`6.2×–7.5×`), VRAM (`2.7×–3.0×` less), and hits **`90.0%` HumanEval** (`27/30`). High-batch CUDA throughput (`C=16..64`) trails `vLLM`/`SGLang`'s BF16 FlashInfer stack.
 
 ## Chat reasoning
 

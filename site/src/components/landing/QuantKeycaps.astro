@@ -18,7 +18,7 @@ const paretoCases: { name: string; peer: string; cells: ParetoCell[] }[] = [
     name: 'Muse Glimmer 1.5 30B',
     peer: '20gb vs Q6_K_XL GGUF',
     cells: [
-      { label: 'Quality', headline: 'Beats Q6_K_XL', detail: '2.8855 vs 2.8870' },
+      { label: 'Quality', headline: 'Beats Q6_K_XL', detail: 'PPL 2.8855 · KLD 0.016' },
       { label: 'RAM', headline: '−32.2%', detail: '17.1 vs 25.2 GiB' },
       { label: 'Decode', headline: '1.48×', detail: '11.3 vs 7.6 tok/s' },
     ],
@@ -36,9 +36,18 @@ const paretoCases: { name: string; peer: string; cells: ParetoCell[] }[] = [
     name: 'Muse Glimmer 1.5 30B (24 GiB Mac)',
     peer: '20gb vs Q6_K_XL GGUF',
     cells: [
-      { label: 'Quality', headline: 'Beats Q6_K_XL', detail: '2.8855 vs 2.8870' },
+      { label: 'Quality', headline: 'Beats Q6_K_XL', detail: 'PPL 2.8866 · 91.2% T3' },
       { label: 'RAM', headline: '17.1 GiB fits', detail: 'Q6_K_XL 24.4 GiB OOM' },
       { label: 'Decode', headline: '5.89 tok/s', detail: '47.4 pp512 · M4 Metal' },
+    ],
+  },
+  {
+    name: 'Gemma 4 31B (24 GiB Mac)',
+    peer: '20gb vs Q4_K_M GGUF',
+    cells: [
+      { label: 'Fit', headline: 'Fits pp512', detail: 'llama.cpp Q4_K_M OOM' },
+      { label: 'RAM', headline: '16.1 GiB res', detail: 'vs 17.5 GiB Q4_K_M' },
+      { label: 'Decode', headline: '5.48 tok/s', detail: '1.95× vs dubu Q4_K_M' },
     ],
   },
 ];

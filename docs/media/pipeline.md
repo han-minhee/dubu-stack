@@ -13,11 +13,12 @@ Use the [gateway config](../serving.md#one-gateway-for-multiple-inference-nodes)
 
 ## Models & verification
 
-[`catalog/media/models.json`](../../catalog/media/models.json) pins 19 image, video, TTS, and STT models and LoRAs by byte length and SHA-256:
+[`catalog/media/models.json`](../../catalog/media/models.json) pins 21 image, video, TTS, and STT models and LoRAs by byte length and SHA-256:
 
 - **Image:** `krea-2-turbo-bf16` (default), `minimax-h3-image` (up to 16 `<Picture N>` refs), `flux-3-image-klein`, `qwen-image-2.1-turbo`, `moss-image-sft`, plus `*-uncensored` variants.
 - **Video:** `ltx-2.5-distilled` (default), `minimax-h3-video` (FL2VA `first_frame_b64`/`last_frame_b64`, `768x768`/`1024x1024`), `magi-2`, `magi-2-preview`, `wan2.2-ti2v-5b`, plus `*-uncensored` variants.
-- **Native GPU diffusion:** Zero-PyTorch CubeCL engines for `FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3` ([notes](minimax-h3-native.md)), and `MAGI-2` / `MAGI-2-TurboVAED`.
+- **Native GPU diffusion:** Zero-PyTorch CubeCL engines for `FLUX.3-Klein` (`TeaCache` `1.88×–2.14×` on W8A8), `Krea 2 Turbo`, `MiniMax-H3` ([notes](minimax-h3-native.md)), and `MAGI-2` / `MAGI-2-TurboVAED`.
+- **3D asset pipeline (`dubu-3d`):** Pure-Rust multi-view TSDF/Marching Cubes reconstruction and 6-chart UV baking powered by `minimax-h3-image` + `minimax-h3-video` FL2VA turntables (`0.71 s` @ `64³ / 512²` for `14,400` tris; `2.32 s` @ `128³ / 1024²` for `59,396` tris; watertight `0` boundary edges, `.glb`/`.obj`).
 - **TTS / STT:** `zonos3-mini` (default), `libra-tts`, `cohere-transcribe-2.0` (default), `cohere-transcribe-2.0-nano`.
 
 ```sh
