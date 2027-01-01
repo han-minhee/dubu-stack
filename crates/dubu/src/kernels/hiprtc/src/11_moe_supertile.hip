@@ -2214,7 +2214,7 @@ moe_supertile_streamk_stage1_flat16x64_wmma_i8(
                                 i32x8_t iu1 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
                                 for (int ks = 0; ks < 2; ++ks) {
-                                    const int kk = koff + ks * 16;
+                                    const int kk = koff + ks * 16 + wmma_k_offset(hi);
                                     const WmmaI8Ops::frag_t wg = WmmaI8Ops::load_frag(&sG[br][kk]);
                                     const WmmaI8Ops::frag_t wu = WmmaI8Ops::load_frag(&sU[br][kk]);
                                     const WmmaI8Ops::frag_t x0 = WmmaI8Ops::load_frag(&sX[l16][kk]);
@@ -2439,7 +2439,7 @@ moe_supertile_streamk_stage2_lds64x128_wmma_i8(
                 const int kbase = b_sub * 32;
 #pragma unroll
                 for (int ks = 0; ks < 2; ++ks) {
-                    const int koff = kbase + ks * 16;
+                    const int koff = kbase + ks * 16 + wmma_k_offset(hi);
                     const WmmaI8Ops::frag_t wv = WmmaI8Ops::load_frag(&sW[br][koff]);
                     const WmmaI8Ops::frag_t x0 = WmmaI8Ops::load_frag(&sX[l16][koff]);
                     const WmmaI8Ops::frag_t x1 =
