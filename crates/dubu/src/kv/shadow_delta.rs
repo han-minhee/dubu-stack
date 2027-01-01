@@ -24,8 +24,8 @@ pub const MAX_OUTLIER_FRACTION: f32 = 0.003;
 /// Stored byte size of one sparse outlier entry: `token_idx: u32` + `chan_idx: u16` +
 /// `value_bits: u16`.
 pub const OUTLIER_ENTRY_BYTES: usize = 8;
-/// Per-landmark metadata bytes (`chunk_index`, `start_token`, `token_count` as `u32` each).
-pub const LANDMARK_META_BYTES: usize = 12;
+/// Per-landmark metadata bytes (`chunk_index`, `start_token`, `token_count` as `usize` each).
+pub const LANDMARK_META_BYTES: usize = 3 * std::mem::size_of::<usize>();
 /// Bytes per ShadowKV coordinate scale (`f16`).
 pub const SHADOW_SCALE_BYTES: usize = 2;
 /// Bytes per DeltaKV residual group scale (`f32`).
@@ -603,7 +603,8 @@ impl ShadowKvCache {
             )));
         }
 
-        // Streaming upper-triangle covariance covariance accumulation in fixed chunks.
+        // Two-pass chunked covariance SVD:
+        // Pass 1: chunked upper-triangle covariance accumulation and landmark computation.
         let mut cov = vec![0.0f32; dim * dim];
         let mut landmarks = Vec::with_capacity(seq_len.div_ceil(self.config.chunk_size));
         for (chunk_index, chunk_start) in (0..seq_len).step_by(self.config.chunk_size).enumerate() {
@@ -641,22 +642,42 @@ impl ShadowKvCache {
         }
 
         let basis = ShadowKvBasis::fit_from_covariance(&cov, dim, self.config.rank);
-        let mut coords_q = Vec::with_capacity(expected);
-        let mut scale_f16 = Vec::with_capacity(seq_len);
         let rank = self.config.rank;
+        let coord_cap = seq_len.checked_mul(rank).ok_or_else(|| {
+            ShadowKvError::InvalidInput("coordinate buffer size overflow".to_owned())
+        })?;
+        // Pass 2: project each key into the r-dimensional basis and store exactly seq_len * rank bytes.
+        let mut coords_q = Vec::with_capacity(coord_cap);
+        let mut scale_f16 = Vec::with_capacity(seq_len);
         for t in 0..seq_len {
             let key = &keys[t * dim..(t + 1) * dim];
             let coords = basis.project(key);
-            let max_abs = coords.iter().fold(0.0f32, |m, &c| m.max(c.abs()));
-            let scale = if max_abs == 0.0 {
-                0.0
+            let max_abs =
+                coords.iter().fold(
+                    0.0f32,
+                    |m, &c| {
+                        if c.is_finite() { m.max(c.abs()) } else { m }
+                    },
+                );
+            let scale_val = if max_abs == 0.0 || !max_abs.is_finite() {
+                f16::ZERO
             } else {
-                f16::from_f32(max_abs / 127.0).to_f32()
+                let s = f16::from_f32(max_abs / 127.0);
+                if s.is_finite() && s.to_f32() > 0.0 {
+                    s
+                } else {
+                    f16::ZERO
+                }
             };
-            scale_f16.push(f16::from_f32(scale));
+            let scale = scale_val.to_f32();
+            scale_f16.push(scale_val);
             if scale > 0.0 {
                 for &c in &coords {
-                    let q = (c / scale).round().clamp(-127.0, 127.0) as i8;
+                    let q = if c.is_finite() {
+                        (c / scale).round().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0i8
+                    };
                     coords_q.push(q);
                 }
             } else {
@@ -698,8 +719,16 @@ impl ShadowKvCache {
                 "seq_len={seq_len} exceeds u32 token index"
             )));
         }
-        if self.seq_len == 0 && seq_len > 0 {
-            self.seq_len = seq_len;
+        if self.basis.is_none() && seq_len > 0 {
+            return Err(ShadowKvError::InvalidInput(
+                "compress keys before retaining V outliers".to_owned(),
+            ));
+        }
+        if seq_len != self.seq_len {
+            return Err(ShadowKvError::InvalidInput(format!(
+                "V seq_len={seq_len} does not match compressed K seq_len={}",
+                self.seq_len
+            )));
         }
         let total = expected;
         let count = ((total as f64) * f64::from(self.config.outlier_fraction)).round() as usize;
@@ -755,6 +784,9 @@ impl ShadowKvCache {
         }
         let rank = self.config.rank;
         let scale = self.scale_f16[token_idx].to_f32();
+        if !scale.is_finite() || scale == 0.0 {
+            return Ok(vec![0.0; self.config.head_dim]);
+        }
         let q_row = &self.coords_q[token_idx * rank..(token_idx + 1) * rank];
         let coords: Vec<f32> = q_row.iter().map(|&q| f32::from(q) * scale).collect();
         Ok(basis.reconstruct(&coords))
@@ -804,13 +836,17 @@ impl ShadowKvCache {
     /// chunk indices in descending score order.
     pub fn select_top_chunks(&mut self, query: &[f32], top_m: usize) -> Vec<usize> {
         self.stats.landmark_lookups += 1;
-        if top_m == 0 || self.landmarks.is_empty() {
+        if top_m == 0 || self.landmarks.is_empty() || query.len() != self.config.head_dim {
             return Vec::new();
         }
         let mut scored: Vec<(usize, f64)> = self
             .landmarks
             .iter()
-            .map(|lm| (lm.chunk_index, cosine_similarity_norm(query, &lm.vector)))
+            .map(|lm| {
+                let s = cosine_similarity_norm(query, &lm.vector);
+                let s = if s.is_finite() { s } else { f64::NEG_INFINITY };
+                (lm.chunk_index, s)
+            })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let take = top_m.min(scored.len());
@@ -837,6 +873,12 @@ impl ShadowKvCache {
     /// Landmark hit rate: matched selected chunks / total evaluated selected chunks.
     pub fn hit_rate(&self) -> f64 {
         self.stats.landmark_hit_rate()
+    }
+
+    /// Exact allocated bytes for the coordinate buffer (`coords_q.capacity()`), verifying
+    /// there is no hidden `seq_len * head_dim` over-allocation.
+    pub fn coords_q_capacity(&self) -> usize {
+        self.coords_q.capacity()
     }
 
     /// Exact compressed bytes: basis + coordinates + scales + outlier entries + landmarks.
@@ -1147,10 +1189,14 @@ fn quantize_residual_row(
             max_abs / 7.0
         };
         scales.push(scale);
-        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let inv = if scale > 0.0 && scale.is_finite() {
+            1.0 / scale
+        } else {
+            0.0
+        };
         for (offset, &value) in residual[start..end].iter().enumerate() {
             let i = start + offset;
-            let q = if inv == 0.0 {
+            let q = if inv == 0.0 || !inv.is_finite() || !value.is_finite() {
                 0i8
             } else {
                 (value * inv).round().clamp(-8.0, 7.0) as i8
@@ -1588,6 +1634,11 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.basis_bytes, 128 * 16 * 2);
         assert_eq!(stats.coord_bytes, seq_len * 16);
+        assert_eq!(
+            cache.coords_q_capacity(),
+            stats.coord_bytes,
+            "coords_q must allocate seq_len * rank bytes, never seq_len * head_dim"
+        );
         assert_eq!(stats.scale_bytes, seq_len * 2);
         assert_eq!(stats.outlier_bytes, 655 * OUTLIER_ENTRY_BYTES);
         assert_eq!(stats.landmark_bytes, 32 * (128 * 4 + LANDMARK_META_BYTES));
@@ -1603,6 +1654,11 @@ mod tests {
         assert!((stats.compression_ratio() - ratio).abs() < 1e-12);
         assert_eq!(stats.outlier_count, 655);
         assert!((stats.outlier_fraction_retained - 655.0 / (2048.0 * 128.0)).abs() < 1e-12);
+        assert!(cache.select_top_chunks(&[0.0f32; 4], 2).is_empty());
+        assert!(cache.retain_outliers(&vec![0.0f32; 128], 1).is_err());
+        let mut empty_k =
+            ShadowKvCache::new(ShadowKvConfig::new(128, 16, 64, 0.0025).unwrap()).unwrap();
+        assert!(empty_k.retain_outliers(&vec![0.0f32; 128], 1).is_err());
         println!(
             "ShadowKV: ratio={ratio:.2}x, key_cosine={cosine:.5}, outliers={} ({:.4}%), \
              compressed_bytes={}, raw_bytes={}",

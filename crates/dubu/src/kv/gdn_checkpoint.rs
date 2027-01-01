@@ -155,6 +155,34 @@ pub struct QuantizedGdnState {
 }
 
 impl QuantizedGdnState {
+    /// Validate exact payload/scale lengths and finite scales before hashing or dequantizing.
+    pub fn validate(&self) -> Result<(), GdnCheckpointError> {
+        let rows = self.n_heads.checked_mul(self.val_dim).ok_or_else(|| {
+            GdnCheckpointError::InvalidStateShape("row count overflow".to_owned())
+        })?;
+        let elems = rows.checked_mul(self.key_dim).ok_or_else(|| {
+            GdnCheckpointError::InvalidStateShape("element count overflow".to_owned())
+        })?;
+        if self.payload.len() != elems {
+            return Err(GdnCheckpointError::InvalidStateShape(format!(
+                "payload len {} != n_heads*val_dim*key_dim ({elems})",
+                self.payload.len()
+            )));
+        }
+        if self.scales.len() != rows {
+            return Err(GdnCheckpointError::InvalidStateShape(format!(
+                "scales len {} != n_heads*val_dim ({rows})",
+                self.scales.len()
+            )));
+        }
+        if !self.scales.iter().all(|s| s.is_finite()) {
+            return Err(GdnCheckpointError::InvalidStateShape(
+                "non-finite row scale in quantized GDN state".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Total number of scalar state elements.
     pub fn element_count(&self) -> usize {
         self.payload.len()
@@ -481,6 +509,7 @@ impl GdnCheckpointRing {
         token_pos: u64,
         state: Arc<QuantizedGdnState>,
     ) -> Result<Option<u64>, GdnCheckpointError> {
+        state.validate()?;
         self.check_monotonic_seen(token_pos)?;
         self.last_seen_token_pos = Some(token_pos);
         let due = match self.entries.back() {
@@ -508,6 +537,7 @@ impl GdnCheckpointRing {
         token_pos: u64,
         state: Arc<QuantizedGdnState>,
     ) -> Result<u64, GdnCheckpointError> {
+        state.validate()?;
         self.check_monotonic_seen(token_pos)?;
         if let Some(last) = self.entries.back()
             && token_pos <= last.token_pos
@@ -545,16 +575,21 @@ impl GdnCheckpointRing {
         let entry = self
             .get(epoch_id)
             .ok_or(GdnCheckpointError::EpochNotFound { epoch_id })?;
+        if entry.state.validate().is_err() {
+            return Ok(false);
+        }
         Ok(entry.state.sha256_digest() == entry.sha256)
     }
 
-    /// Verify a snapshot's SHA-256 digest and return its dequantized `f32` state for replay.
+    /// Verify a snapshot's shape/scale validity and SHA-256 digest, then return its dequantized
+    /// `f32` state for replay.
     ///
-    /// A corrupted snapshot is rejected with [`GdnCheckpointError::IntegrityFailure`].
+    /// A corrupted or malformed snapshot is rejected without panicking.
     pub fn replay_from_checkpoint(&self, epoch_id: u64) -> Result<Vec<f32>, GdnCheckpointError> {
         let entry = self
             .get(epoch_id)
             .ok_or(GdnCheckpointError::EpochNotFound { epoch_id })?;
+        entry.state.validate()?;
         let actual = entry.state.sha256_digest();
         if actual != entry.sha256 {
             return Err(GdnCheckpointError::IntegrityFailure {
@@ -568,11 +603,12 @@ impl GdnCheckpointRing {
 
     /// Return a shared `Arc` CoW handle for `epoch_id` without cloning state buffers.
     ///
-    /// Verifies integrity first so corrupted snapshots cannot be forked.
+    /// Verifies shape/scale validity and integrity first so corrupted snapshots cannot be forked.
     pub fn fork_branch(&self, epoch_id: u64) -> Result<Arc<QuantizedGdnState>, GdnCheckpointError> {
         let entry = self
             .get(epoch_id)
             .ok_or(GdnCheckpointError::EpochNotFound { epoch_id })?;
+        entry.state.validate()?;
         let actual = entry.state.sha256_digest();
         if actual != entry.sha256 {
             return Err(GdnCheckpointError::IntegrityFailure {
@@ -1161,5 +1197,24 @@ mod tests {
              passkey_token={PASSKEY_TOKEN}, baseline_match={baseline_match}",
             q8_ring.len()
         );
+    }
+
+    #[test]
+    fn gdn_checkpoint_rejects_malformed_snapshot_lengths_without_panicking() {
+        let mut bad =
+            QuantizedGdnState::quantize_from_f32(&[1.0f32; 2 * 4 * 4], 2, 4, 4, GdnStateFormat::Q8)
+                .unwrap();
+        bad.payload.pop();
+        let mut ring = GdnCheckpointRing::new(1, 4).unwrap();
+        assert!(matches!(
+            ring.force_snapshot(1, Arc::new(bad.clone())),
+            Err(GdnCheckpointError::InvalidStateShape(_))
+        ));
+        bad.payload.push(0);
+        bad.scales.push(f32::NAN);
+        assert!(matches!(
+            ring.force_snapshot(2, Arc::new(bad)),
+            Err(GdnCheckpointError::InvalidStateShape(_))
+        ));
     }
 }
