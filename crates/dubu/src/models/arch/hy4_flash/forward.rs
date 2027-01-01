@@ -29,14 +29,23 @@ pub fn hy4_engram_hash(
     let offs = &hy.engram_offsets[engram_idx * n_cols..(engram_idx + 1) * n_cols];
     let tmap = &hy.engram_token_map;
 
-    let cid = |t: u32| -> i64 {
-        tmap.get(t as usize)
-            .map(|&v| i64::from(v))
-            .filter(|&v| v >= 0)
-            .unwrap_or(-1)
+    // Mirror the reference `lookup_table` mapping: tokens at or above the table length map to
+    // `lookup_table[pad_id]` (keeping their n-gram positions valid); only `pad_token` itself is
+    // masked out by `ple_mask`.
+    let pad_raw = tmap
+        .get(hy.engram_pad_token as usize)
+        .copied()
+        .filter(|&v| v >= 0);
+    let pad = pad_raw.unwrap_or(0) as u64;
+    let map_token = |t: u32| -> u64 {
+        if t == hy.engram_pad_token {
+            return pad;
+        }
+        match tmap.get(t as usize).copied() {
+            Some(v) if v >= 0 => v as u64,
+            _ => pad,
+        }
     };
-    let pad_raw = cid(hy.engram_pad_token);
-    let pad = if pad_raw >= 0 { pad_raw as u64 } else { 0 };
 
     let mut ids = Vec::with_capacity(batch_tokens.len() * n_cols);
     let mut valid = Vec::with_capacity(batch_tokens.len() * n_cols);
@@ -44,12 +53,11 @@ pub fn hy4_engram_hash(
 
     for (i, &tok) in batch_tokens.iter().enumerate() {
         let abs_pos = pos_start + i;
-        let c0 = cid(tok);
-        let dead = c0 < 0 || (hy.engram_pad_token != 0 && tok == hy.engram_pad_token);
-        toks[0] = if dead { pad } else { c0 as u64 };
+        let dead = tok == hy.engram_pad_token;
+        toks[0] = map_token(tok);
         for (s, item) in toks.iter_mut().enumerate().skip(1) {
-            let cp = if abs_pos < s {
-                -1
+            let mapped = if abs_pos < s {
+                pad
             } else {
                 let target_pos = abs_pos - s;
                 let prev_tok = if target_pos < pos_start {
@@ -57,9 +65,9 @@ pub fn hy4_engram_hash(
                 } else {
                     batch_tokens.get(target_pos - pos_start).copied()
                 };
-                prev_tok.map(&cid).unwrap_or(-1)
+                prev_tok.map(&map_token).unwrap_or(pad)
             };
-            *item = if cp < 0 { pad } else { cp as u64 };
+            *item = mapped;
         }
         let mut rolling = toks[0].wrapping_mul(mult[0]);
         for o in 1..n_gram {
@@ -698,13 +706,14 @@ pub(super) fn gpu_forward_hy4_flash_core(
             let t_eng = Instant::now();
             let t_eng_mark = Instant::now();
             let (ref ids, ref valid, ref mut handle_opt) = engram_plan[e_idx];
-            let rows_f32 = if let Some(hnd) = handle_opt.take() {
+            let mut rows_f32 = if let Some(hnd) = handle_opt.take() {
                 hnd.wait()?
             } else if let Some(tbl) = &weights.per_layer_tok_embd {
                 tbl.lookup_rows(ids)?
             } else {
                 vec![0.0; batch * n_eng_cols * ple_dim]
             };
+            hy4_engram_fp8_round_trip(&mut rows_f32, ple_dim);
             let rows_gpu = dev.create_f32(&rows_f32);
             let valid_gpu = dev.create_f32(valid);
             hyperconn::hy4_engram_norm_rows(
@@ -1175,5 +1184,86 @@ pub fn gpu_forward_hy4_flash_mtp_token_gpu(
         sampling::argmax_f32(dev, &scratch.logits, &scratch.argmax_out, cfg.vocab_size);
         let tok = dev.read_u32(&scratch.argmax_out)?[0];
         Ok(tok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::config::{FrontierConfig, Hy4FlashConfig, ModelArch, ModelConfig};
+
+    fn engram_test_config() -> ModelConfig {
+        let frontier = FrontierConfig {
+            hy4: Hy4FlashConfig {
+                engram_ngram_size: 3,
+                engram_heads_per_ngram: 1,
+                engram_pad_token: 9,
+                engram_multipliers: vec![1, 1, 1],
+                engram_offsets: vec![0, 100],
+                engram_vocab_sizes: vec![100, 200],
+                engram_token_map: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 7],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ModelConfig {
+            arch: ModelArch::Hy4Flash,
+            n_layers: 1,
+            hidden_size: 16,
+            intermediate_size: 32,
+            expert_intermediate_size: 32,
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 16,
+            vocab_size: 128,
+            max_context_len: 256,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1e4,
+            rope_neox: false,
+            tie_word_embeddings: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            n_experts: 0,
+            n_experts_used: 0,
+            frontier,
+        }
+    }
+
+    #[test]
+    fn engram_hash_maps_out_of_table_tokens_like_reference_and_masks_only_pad() {
+        let cfg = engram_test_config();
+        // pos_start=2, history=[1,2], batch=[pad(9), 3, out-of-table(99)].
+        let (ids, valid) = hy4_engram_hash(&cfg, 0, &[1, 2], &[9, 3, 99], 2);
+        // Order-2 rolling is XOR of current and previous token; order-3 adds t-2.
+        // pad token maps through lookup_table[9] = 7.
+        assert_eq!(ids, vec![5, 104, 4, 106, 4, 103]);
+        assert_eq!(valid, vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn engram_fp8_round_trip_matches_per_row_saturation_and_idempotence() {
+        // Mirrors `_fp8_round_trip`: per-row scale = amax / 448, quantize E4M3, rescale.
+        let input = vec![3.0f32, -1.5, 0.0, 0.25, -0.125, 0.0625];
+        let mut rows = input.clone();
+        let round_trip_row = |row: &[f32]| -> Vec<f32> {
+            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let scale = amax.max(1e-12) / 448.0;
+            let q = |v: f32| {
+                crate::kv::gdn_checkpoint::fp8_e4m3_decode(
+                    crate::kv::gdn_checkpoint::fp8_e4m3_encode((v / scale).clamp(-448.0, 448.0)),
+                ) * scale
+            };
+            row.iter().map(|&v| q(v)).collect()
+        };
+        let expected = [round_trip_row(&input[..3]), round_trip_row(&input[3..])];
+        super::super::hy4_engram_fp8_round_trip(&mut rows, 3);
+        assert_eq!(rows[..3], expected[0][..]);
+        assert_eq!(rows[3..], expected[1][..]);
+        let mut again = rows.clone();
+        super::super::hy4_engram_fp8_round_trip(&mut again, 3);
+        assert_eq!(again, rows);
+        let mut zeros = vec![0.0f32; 3];
+        super::super::hy4_engram_fp8_round_trip(&mut zeros, 3);
+        assert!(zeros.iter().all(|&v| v == 0.0));
     }
 }
