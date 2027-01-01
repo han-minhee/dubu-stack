@@ -6,6 +6,7 @@ mod blocksum;
 mod ggml_raw;
 mod ggml_raw_dp4a;
 mod ggml_raw_wmma;
+pub mod persistent_decode;
 mod q8_0_direct;
 mod q8_0_grouped;
 mod q8_0_wmma;
@@ -113,6 +114,11 @@ pub use uprog24_dp4a::moe_stage2_uprog24_with_tiles;
 pub use uprog24_wmma::moe_build_tiles16_gpu;
 pub use uprog24_wmma::moe_wmma_min_batch;
 pub use uprog24_wmma::moe_wmma_tile16_eligible;
+
+pub use persistent_decode::{
+    CuSplitAllocation, CuSplitConfig, MagosCycleError, PersistentDecodeError,
+    PersistentDecodePlanner, PersistentTaskGraph, check_magos_acyclic, plan_decode_cu_split,
+};
 
 pub(crate) fn should_use_wmma_grouped_moe(
     dev: &Device,
