@@ -6,6 +6,7 @@ use crate::ledger::{BudgetLedger, PageCacheBudgetController};
 use crate::objects::{FenceToken, InstanceRef, ObjectCatalog, ObjectId, QueueId};
 use crate::plan::ExecutionTemplate;
 use crate::residency::ResidencyEngine;
+use crate::sched::hybrid_spec::HybridSpecTelemetry;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -97,6 +98,7 @@ pub struct ExecutionScheduler {
     pub ledger: BudgetLedger,
     pub cgroup_ctrl: PageCacheBudgetController,
     pub decode_meta: DecodeMetadataBuffer,
+    pub hybrid_telemetry: HybridSpecTelemetry,
     active_epoch: u64,
     branch_inflight_instances: BTreeMap<(u64, u32), Vec<InstanceRef>>,
 }
@@ -116,6 +118,7 @@ impl ExecutionScheduler {
             ledger,
             cgroup_ctrl: PageCacheBudgetController::default(),
             decode_meta: DecodeMetadataBuffer::new(max_seqs, max_routed_experts, 16),
+            hybrid_telemetry: HybridSpecTelemetry::default(),
             active_epoch,
             branch_inflight_instances: BTreeMap::new(),
         }
@@ -179,6 +182,20 @@ impl ExecutionScheduler {
                 }
             }
         }
+
+        self.hybrid_telemetry.decode_steps = self.hybrid_telemetry.decode_steps.saturating_add(1);
+        self.hybrid_telemetry.routed_expert_dispatches = self
+            .hybrid_telemetry
+            .routed_expert_dispatches
+            .saturating_add(input.routed_experts.len() as u64);
+        self.hybrid_telemetry.cpu_fallback_experts = self
+            .hybrid_telemetry
+            .cpu_fallback_experts
+            .saturating_add(cpu_fallback_experts as u64);
+        self.hybrid_telemetry.staged_experts = self
+            .hybrid_telemetry
+            .staged_experts
+            .saturating_add(staged_experts as u64);
 
         let dispatched_slots =
             (self.template.dense_slots.len() + input.routed_experts.len()) as u32;
