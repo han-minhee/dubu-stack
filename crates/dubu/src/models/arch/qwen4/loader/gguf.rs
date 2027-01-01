@@ -18,195 +18,6 @@ pub(in super::super) fn expand_hc_norm(
     dev.create_f32(&v)
 }
 
-/// Load a per-stream HC/PLE norm `[hc * h]` (expanding `[h]` to `[hc * h]` for synthetic GGUFs).
-pub(in super::super) fn load_hc_norm_any(
-    dev: &Device,
-    gguf: &GgufFile,
-    names: &[&str],
-    h: usize,
-    hc: usize,
-    bytes: &mut u64,
-) -> Result<GpuBuffer> {
-    for &name in names {
-        if gguf.tensors.contains_key(name) {
-            let v = read_f32_vector(gguf, name)?;
-            return Ok(expand_hc_norm(dev, v, h, hc, bytes));
-        }
-    }
-    Err(ModelError::Unsupported(format!(
-        "missing required HC norm tensor: {}",
-        names.join(" | ")
-    )))
-}
-
-/// Load a 1D `[h]` vector as `[1, h]` F32 `WeightMatrix` or a regular 2D matrix.
-pub(in super::super) fn load_1d_or_matrix_opt(
-    dev: &Device,
-    gguf: &GgufFile,
-    name: &str,
-    h: usize,
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<Option<WeightMatrix>> {
-    if !gguf.tensors.contains_key(name) {
-        return Ok(None);
-    }
-    let info = gguf.tensor_info(name)?;
-    if info.dims.len() == 1 {
-        let v = read_f32_vector(gguf, name)?;
-        if v.len() != h {
-            return Err(ModelError::Unsupported(format!(
-                "1D tensor {name} length {} does not match hidden size {h}",
-                v.len()
-            )));
-        }
-        *bytes += (v.len() * 4) as u64;
-        let words: Vec<u32> = v.iter().map(|f| f.to_bits()).collect();
-        Ok(Some(WeightMatrix::F32 {
-            buf: dev.create_u32(&words),
-            rows: 1,
-            cols: h,
-        }))
-    } else {
-        load_opt_matrix(dev, gguf, name, opts, bytes)
-    }
-}
-
-pub(in super::super) fn load_hc_mix(
-    dev: &Device,
-    gguf: &GgufFile,
-    prefix: &str,
-    alt_prefix: Option<&str>,
-    cfg: &ModelConfig,
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<Qwen4HcMixWeights> {
-    let h = cfg.hidden_size;
-    let hc = cfg.frontier.qwen4.hc_mult.max(1);
-
-    let norm_a = format!("{prefix}_norm.weight");
-    let norm_b = alt_prefix.map(|p| format!("{p}_norm.weight"));
-    let norm = if let Some(nb) = norm_b.as_deref() {
-        load_hc_norm_any(dev, gguf, &[&norm_a, nb], h, hc, bytes)?
-    } else {
-        load_hc_norm_any(dev, gguf, &[&norm_a], h, hc, bytes)?
-    };
-
-    let up_a = format!("{prefix}_up.weight");
-    let up_b = alt_prefix.map(|p| format!("{p}_up.weight"));
-    let up = if let Some(ub) = up_b.as_deref() {
-        load_matrix_any(dev, gguf, &[&up_a, ub], opts, bytes)?
-    } else {
-        load_matrix(dev, gguf, &up_a, opts, bytes)?
-    };
-
-    let di_a = format!("{prefix}_down_inject.weight");
-    let down_inject = match load_opt_matrix(dev, gguf, &di_a, opts, bytes)? {
-        Some(m) => Some(m),
-        None => match alt_prefix.map(|p| format!("{p}_down_inject.weight")) {
-            Some(di_b) => load_opt_matrix(dev, gguf, &di_b, opts, bytes)?,
-            None => None,
-        },
-    };
-    let (down, inject, hc_lr) = if let Some(ref di) = down_inject {
-        (None, None, di.rows().saturating_sub(hc).max(1))
-    } else {
-        let d_a = format!("{prefix}_down.weight");
-        let d_b = alt_prefix.map(|p| format!("{p}_down.weight"));
-        let down = if let Some(db) = d_b.as_deref() {
-            load_matrix_any(dev, gguf, &[&d_a, db], opts, bytes)?
-        } else {
-            load_matrix(dev, gguf, &d_a, opts, bytes)?
-        };
-        let inj_a = format!("{prefix}_inject.weight");
-        let inject = match load_opt_matrix(dev, gguf, &inj_a, opts, bytes)? {
-            Some(m) => Some(m),
-            None => match alt_prefix.map(|p| format!("{p}_inject.weight")) {
-                Some(inj_b) => load_opt_matrix(dev, gguf, &inj_b, opts, bytes)?,
-                None => None,
-            },
-        };
-        let lr = down.rows();
-        (Some(down), inject, lr)
-    };
-
-    let full_channel_gate = up.rows() == hc * h;
-    Ok(Qwen4HcMixWeights {
-        norm,
-        down,
-        up,
-        inject,
-        down_inject,
-        hc_lr,
-        full_channel_gate,
-    })
-}
-
-pub(in super::super) fn load_qsa_layer(
-    dev: &Device,
-    gguf: &GgufFile,
-    l: usize,
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<Qwen4AttnWeights> {
-    Ok(Qwen4AttnWeights::Qsa {
-        wq: load_matrix(dev, gguf, &format!("blk.{l}.attn_q.weight"), opts, bytes)?,
-        wk: load_matrix(dev, gguf, &format!("blk.{l}.attn_k.weight"), opts, bytes)?,
-        wv: load_matrix(dev, gguf, &format!("blk.{l}.attn_v.weight"), opts, bytes)?,
-        wo: load_matrix(
-            dev,
-            gguf,
-            &format!("blk.{l}.attn_output.weight"),
-            opts,
-            bytes,
-        )?,
-        q_norm: load_vec_any(dev, gguf, &[&format!("blk.{l}.attn_q_norm.weight")], bytes)?,
-        k_norm: load_vec_any(dev, gguf, &[&format!("blk.{l}.attn_k_norm.weight")], bytes)?,
-        index_q_proj: load_opt_matrix_any(
-            dev,
-            gguf,
-            &[
-                &format!("blk.{l}.indexer.q_proj.weight"),
-                &format!("blk.{l}.attn_indexer_q.weight"),
-                &format!("blk.{l}.index_q_proj.weight"),
-            ],
-            opts,
-            bytes,
-        )?,
-        index_k_proj: load_opt_matrix_any(
-            dev,
-            gguf,
-            &[
-                &format!("blk.{l}.indexer.k_proj.weight"),
-                &format!("blk.{l}.attn_indexer_k.weight"),
-                &format!("blk.{l}.index_k_proj.weight"),
-            ],
-            opts,
-            bytes,
-        )?,
-        index_q_norm: load_opt_vec_any(
-            dev,
-            gguf,
-            &[
-                &format!("blk.{l}.indexer.q_norm.weight"),
-                &format!("blk.{l}.attn_indexer_q_norm.weight"),
-                &format!("blk.{l}.index_q_norm.weight"),
-            ],
-            bytes,
-        )?,
-        index_k_norm: load_opt_vec_any(
-            dev,
-            gguf,
-            &[
-                &format!("blk.{l}.indexer.k_norm.weight"),
-                &format!("blk.{l}.attn_indexer_k_norm.weight"),
-                &format!("blk.{l}.index_k_norm.weight"),
-            ],
-            bytes,
-        )?,
-    })
-}
-
 pub(in super::super) fn try_concat_q8_0_soa_rows(
     dev: &Device,
     a: &WeightMatrix,
@@ -301,126 +112,117 @@ pub(in super::super) fn try_concat_f32_rows(
     }
 }
 
-pub(in super::super) fn load_qwen4_ffn_hot(
-    dev: &Device,
-    gguf: &GgufFile,
-    l: usize,
-    cfg: &ModelConfig,
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<(WeightMatrix, Option<Qwen4SharedExpertWeights>, bool)> {
-    let mut router = load_matrix(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_gate_inp.weight"),
-        opts,
-        bytes,
-    )?;
-    let gate_sh = load_opt_matrix(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_gate_shexp.weight"),
-        opts,
-        bytes,
-    )?;
-    let up_sh = load_opt_matrix(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_up_shexp.weight"),
-        opts,
-        bytes,
-    )?;
-    let down_sh = load_opt_matrix(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_down_shexp.weight"),
-        opts,
-        bytes,
-    )?;
-    let mut router_has_shared_gate = false;
-    let shared = match (gate_sh, up_sh, down_sh) {
-        (Some(gate), Some(up), Some(down)) => {
-            let mut gate_inp = load_1d_or_matrix_opt(
-                dev,
-                gguf,
-                &format!("blk.{l}.ffn_gate_inp_shexp.weight"),
-                cfg.hidden_size,
-                opts,
-                bytes,
-            )?;
-            if let Some(gi) = gate_inp.as_ref()
-                && let Some(fused_router) = try_concat_f32_rows(dev, &router, gi)
-            {
-                router = fused_router;
-                gate_inp = None;
-                router_has_shared_gate = true;
-            }
-            Some(Qwen4SharedExpertWeights {
-                gate,
-                up,
-                down,
-                gate_inp,
-            })
+struct GgufSource<'a> {
+    gguf: &'a GgufFile,
+    opts: &'a LoadOptions,
+}
+
+impl Qwen4TensorSource for GgufSource<'_> {
+    fn has_tensor(&self, name: &str) -> bool {
+        self.gguf.tensors.contains_key(name)
+    }
+
+    fn tensor_is_1d(&self, name: &str) -> Result<bool> {
+        Ok(self.gguf.tensor_info(name)?.dims.len() == 1)
+    }
+
+    fn read_f32_vec(&self, name: &str) -> Result<Vec<f32>> {
+        crate::models::weights::read_f32_vector(self.gguf, name)
+    }
+
+    fn load_matrix(&self, dev: &Device, name: &str, bytes: &mut u64) -> Result<WeightMatrix> {
+        crate::models::arch::load_matrix(dev, self.gguf, name, self.opts, bytes)
+    }
+
+    fn load_opt_matrix(
+        &self,
+        dev: &Device,
+        name: &str,
+        bytes: &mut u64,
+    ) -> Result<Option<WeightMatrix>> {
+        crate::models::arch::load_opt_matrix(dev, self.gguf, name, self.opts, bytes)
+    }
+
+    fn load_vec(&self, dev: &Device, name: &str, bytes: &mut u64) -> Result<GpuBuffer> {
+        crate::models::arch::load_vec(dev, self.gguf, name, bytes)
+    }
+
+    fn load_opt_vec(&self, dev: &Device, name: &str, bytes: &mut u64) -> Result<Option<GpuBuffer>> {
+        crate::models::arch::load_opt_vec(dev, self.gguf, name, bytes)
+    }
+
+    fn load_matrix_any(
+        &self,
+        dev: &Device,
+        names: &[&str],
+        bytes: &mut u64,
+    ) -> Result<WeightMatrix> {
+        crate::models::arch::load_matrix_any(dev, self.gguf, names, self.opts, bytes)
+    }
+
+    fn load_opt_matrix_any(
+        &self,
+        dev: &Device,
+        names: &[&str],
+        bytes: &mut u64,
+    ) -> Result<Option<WeightMatrix>> {
+        crate::models::arch::load_opt_matrix_any(dev, self.gguf, names, self.opts, bytes)
+    }
+
+    fn load_vec_any(&self, dev: &Device, names: &[&str], bytes: &mut u64) -> Result<GpuBuffer> {
+        crate::models::arch::load_vec_any(dev, self.gguf, names, bytes)
+    }
+
+    fn load_opt_vec_any(
+        &self,
+        dev: &Device,
+        names: &[&str],
+        bytes: &mut u64,
+    ) -> Result<Option<GpuBuffer>> {
+        crate::models::arch::load_opt_vec_any(dev, self.gguf, names, bytes)
+    }
+
+    fn load_packed_moe(
+        &self,
+        dev: &Device,
+        weight_name: &str,
+        prefix: &str,
+        n_exp: usize,
+        bytes: &mut u64,
+    ) -> Result<PackedMoeProj> {
+        crate::models::arch::load_packed_moe_proj(dev, self.gguf, weight_name, prefix, n_exp, bytes)
+    }
+
+    fn load_ple_table(
+        &self,
+        bytes: &mut u64,
+        allocatable_uma: u64,
+        topo: &crate::core::MemoryTopology,
+        names: &[&str],
+    ) -> Result<Option<HostEmbeddingTable>> {
+        HostEmbeddingTable::load_opt_any_with_policy(
+            self.gguf,
+            names,
+            &self.opts.ssd_offload,
+            self.opts.memory_policy,
+            *bytes,
+            allocatable_uma,
+            Some(topo),
+        )
+    }
+
+    fn missing_required(&self, kind: &str, names: &[&str]) -> ModelError {
+        match kind {
+            "HC norm" => ModelError::Unsupported(format!(
+                "missing required HC norm tensor: {}",
+                names.join(" | ")
+            )),
+            _ => ModelError::Unsupported(format!(
+                "missing {kind} tensor (tried: {})",
+                names.join(", ")
+            )),
         }
-        _ => None,
-    };
-    Ok((router, shared, router_has_shared_gate))
-}
-
-pub(in super::super) fn load_qwen4_ffn_experts(
-    dev: &Device,
-    gguf: &GgufFile,
-    l: usize,
-    cfg: &ModelConfig,
-    bytes: &mut u64,
-) -> Result<(PackedMoeProj, PackedMoeProj, PackedMoeProj)> {
-    let n_exp = cfg.n_experts;
-    let gate_exps = load_packed_moe_proj(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_gate_exps.weight"),
-        &format!("blk.{l}.ffn_gate"),
-        n_exp,
-        bytes,
-    )?;
-    let up_exps = load_packed_moe_proj(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_up_exps.weight"),
-        &format!("blk.{l}.ffn_up"),
-        n_exp,
-        bytes,
-    )?;
-    let down_exps = load_packed_moe_proj(
-        dev,
-        gguf,
-        &format!("blk.{l}.ffn_down_exps.weight"),
-        &format!("blk.{l}.ffn_down"),
-        n_exp,
-        bytes,
-    )?;
-    Ok((gate_exps, up_exps, down_exps))
-}
-
-pub(in super::super) fn load_qwen4_ffn(
-    dev: &Device,
-    gguf: &GgufFile,
-    l: usize,
-    cfg: &ModelConfig,
-    opts: &LoadOptions,
-    bytes: &mut u64,
-) -> Result<Qwen4FfnWeights> {
-    let (router, shared, router_has_shared_gate) =
-        load_qwen4_ffn_hot(dev, gguf, l, cfg, opts, bytes)?;
-    let (gate_exps, up_exps, down_exps) = load_qwen4_ffn_experts(dev, gguf, l, cfg, bytes)?;
-    Ok(Qwen4FfnWeights {
-        router,
-        gate_exps,
-        up_exps,
-        down_exps,
-        shared,
-        router_has_shared_gate,
-    })
+    }
 }
 
 pub fn load_qwen4_weights(
@@ -441,363 +243,6 @@ pub fn load_qwen4_weights_dist(
     dist: Option<&DistContext>,
     bytes: &mut u64,
 ) -> Result<Qwen4Weights> {
-    let q4 = &cfg.frontier.qwen4;
-    let hc = q4.hc_mult.max(1);
-    let h = cfg.hidden_size;
-    let is_pp = dist.is_some_and(|d| d.is_pp());
-    let pp_rank = dist.map_or(0, DistContext::rank);
-    let pp_ws = dist.map_or(1, DistContext::world_size);
-    let layer_range = dist
-        .filter(|d| d.is_pp())
-        .map_or(0..cfg.n_layers, |d| d.layer_range.clone());
-
-    struct HotLayer {
-        attn_hc: Qwen4HcMixWeights,
-        attn: Qwen4AttnWeights,
-        ffn_hc: Qwen4HcMixWeights,
-        router: WeightMatrix,
-        shared: Option<Qwen4SharedExpertWeights>,
-        router_has_shared_gate: bool,
-        ple: Option<Qwen4PleLayerWeights>,
-    }
-
-    // Phase 1 (Hot-First): allocate dense attention, DeltaNet, QSA, HC, PLE projections,
-    // routers, and shared experts before cold bulk MoE experts so asymmetrical Flex Mode
-    // systems place every always-touched tensor in the fast interleaved memory zone.
-    let mut hot_layers = Vec::with_capacity(layer_range.len());
-    for l in layer_range.clone() {
-        let attn_hc = load_hc_mix(
-            dev,
-            gguf,
-            &format!("blk.{l}.hc_attn"),
-            None,
-            cfg,
-            opts,
-            bytes,
-        )?;
-        let is_recr = q4.is_recurrent_layer(l);
-        let attn = if is_recr {
-            let mut qkv_gate = load_opt_matrix(
-                dev,
-                gguf,
-                &format!("blk.{l}.attn_qkv_gate.weight"),
-                opts,
-                bytes,
-            )?;
-            let (wqkv, wqkv_gate) = if qkv_gate.is_some() {
-                (None, None)
-            } else {
-                (
-                    Some(load_matrix(
-                        dev,
-                        gguf,
-                        &format!("blk.{l}.attn_qkv.weight"),
-                        opts,
-                        bytes,
-                    )?),
-                    Some(load_matrix(
-                        dev,
-                        gguf,
-                        &format!("blk.{l}.attn_gate.weight"),
-                        opts,
-                        bytes,
-                    )?),
-                )
-            };
-
-            let mut beta_alpha = load_opt_matrix(
-                dev,
-                gguf,
-                &format!("blk.{l}.ssm_beta_alpha.weight"),
-                opts,
-                bytes,
-            )?;
-            let mut qkv_gate_ba_fused = false;
-            if let (Some(qg), Some(ba)) = (qkv_gate.as_ref(), beta_alpha.as_ref())
-                && let Some(fused_qba) = try_concat_q8_0_soa_rows(dev, qg, ba)
-            {
-                qkv_gate = Some(fused_qba);
-                beta_alpha = None;
-                qkv_gate_ba_fused = true;
-            }
-            let (ssm_beta, ssm_alpha) = if qkv_gate_ba_fused || beta_alpha.is_some() {
-                (None, None)
-            } else {
-                (
-                    Some(load_matrix(
-                        dev,
-                        gguf,
-                        &format!("blk.{l}.ssm_beta.weight"),
-                        opts,
-                        bytes,
-                    )?),
-                    Some(load_matrix(
-                        dev,
-                        gguf,
-                        &format!("blk.{l}.ssm_alpha.weight"),
-                        opts,
-                        bytes,
-                    )?),
-                )
-            };
-
-            Qwen4AttnWeights::Linear {
-                qkv_gate,
-                qkv_gate_ba_fused,
-                wqkv,
-                wqkv_gate,
-                beta_alpha,
-                ssm_beta,
-                ssm_alpha,
-                ssm_dt: load_vec_any(dev, gguf, &[&format!("blk.{l}.ssm_dt.bias")], bytes)?,
-                ssm_a: load_vec_any(dev, gguf, &[&format!("blk.{l}.ssm_a")], bytes)?,
-                ssm_conv1d: load_vec_any(
-                    dev,
-                    gguf,
-                    &[&format!("blk.{l}.ssm_conv1d.weight")],
-                    bytes,
-                )?,
-                ssm_norm: load_vec_any(dev, gguf, &[&format!("blk.{l}.ssm_norm.weight")], bytes)?,
-                ssm_out: load_matrix(dev, gguf, &format!("blk.{l}.ssm_out.weight"), opts, bytes)?,
-            }
-        } else {
-            load_qsa_layer(dev, gguf, l, opts, bytes)?
-        };
-
-        let ffn_hc = load_hc_mix(
-            dev,
-            gguf,
-            &format!("blk.{l}.hc_ffn"),
-            None,
-            cfg,
-            opts,
-            bytes,
-        )?;
-        let (router, shared, router_has_shared_gate) =
-            load_qwen4_ffn_hot(dev, gguf, l, cfg, opts, bytes)?;
-        let ple = if q4.ple_layers.contains(&l) {
-            Some(Qwen4PleLayerWeights {
-                key: load_matrix(dev, gguf, &format!("blk.{l}.ple_key.weight"), opts, bytes)?,
-                value: load_matrix(dev, gguf, &format!("blk.{l}.ple_value.weight"), opts, bytes)?,
-                norm_key: load_hc_norm_any(
-                    dev,
-                    gguf,
-                    &[&format!("blk.{l}.ple_norm_key.weight")],
-                    h,
-                    hc,
-                    bytes,
-                )?,
-                norm_query: load_hc_norm_any(
-                    dev,
-                    gguf,
-                    &[&format!("blk.{l}.ple_norm_query.weight")],
-                    h,
-                    hc,
-                    bytes,
-                )?,
-                norm_conv: load_hc_norm_any(
-                    dev,
-                    gguf,
-                    &[&format!("blk.{l}.ple_norm_conv.weight")],
-                    h,
-                    hc,
-                    bytes,
-                )?,
-                conv1d: load_vec_any(dev, gguf, &[&format!("blk.{l}.ple_conv1d.weight")], bytes)?,
-            })
-        } else {
-            None
-        };
-        hot_layers.push(HotLayer {
-            attn_hc,
-            attn,
-            ffn_hc,
-            router,
-            shared,
-            router_has_shared_gate,
-            ple,
-        });
-    }
-
-    let need_head = !is_pp || pp_rank + 1 == pp_ws;
-    let (hc_head_norm, hc_head_down, hc_head_up) = if need_head {
-        (
-            load_hc_norm_any(
-                dev,
-                gguf,
-                &["output_hc_norm.weight", "hc_head_norm.weight"],
-                h,
-                hc,
-                bytes,
-            )?,
-            load_matrix_any(
-                dev,
-                gguf,
-                &["output_hc_down.weight", "hc_head_down.weight"],
-                opts,
-                bytes,
-            )?,
-            load_matrix_any(
-                dev,
-                gguf,
-                &["output_hc_up.weight", "hc_head_up.weight"],
-                opts,
-                bytes,
-            )?,
-        )
-    } else {
-        (
-            dev.zeros_f32(1),
-            WeightMatrix::F32 {
-                buf: dev.zeros_f32(1),
-                rows: 1,
-                cols: 1,
-            },
-            WeightMatrix::F32 {
-                buf: dev.zeros_f32(1),
-                rows: 1,
-                cols: 1,
-            },
-        )
-    };
-
-    // Phase 2: Bulk routed MoE experts (largest weights, sparse top-8/256 access).
-    let mut layers = Vec::with_capacity(hot_layers.len());
-    for (local_idx, hot) in hot_layers.into_iter().enumerate() {
-        let l = layer_range.start + local_idx;
-        let (gate_exps, up_exps, down_exps) = load_qwen4_ffn_experts(dev, gguf, l, cfg, bytes)?;
-        layers.push(Qwen4LayerWeights {
-            attn_hc: hot.attn_hc,
-            attn: hot.attn,
-            ffn_hc: hot.ffn_hc,
-            ffn: Qwen4FfnWeights {
-                router: hot.router,
-                gate_exps,
-                up_exps,
-                down_exps,
-                shared: hot.shared,
-                router_has_shared_gate: hot.router_has_shared_gate,
-            },
-            ple: hot.ple,
-        });
-    }
-
-    // Phase 3: Host/SSD PLE table (topology-aware offload keeps fast dual-channel RAM free on Flex Mode hosts).
-    let topo = crate::core::MemoryTopology::detect_with_override(opts.memory_channels.as_deref());
-    let uma_budget = crate::core::MemoryBudget::for_topology(&topo);
-    let allocatable_uma = uma_budget.allocatable_bytes();
-    let has_local_ple = layer_range.clone().any(|l| q4.ple_layers.contains(&l));
-    let per_layer_tok_embd = if has_local_ple {
-        HostEmbeddingTable::load_opt_any_with_policy(
-            gguf,
-            &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
-            &opts.ssd_offload,
-            opts.memory_policy,
-            *bytes,
-            allocatable_uma,
-            Some(&topo),
-        )?
-    } else {
-        None
-    };
-    let per_layer_tok_embd_scale =
-        if has_local_ple && gguf.tensors.contains_key("per_layer_token_embd.scale") {
-            read_f32_vector(gguf, "per_layer_token_embd.scale")?
-                .into_iter()
-                .next()
-                .unwrap_or(1.0)
-        } else {
-            1.0
-        };
-
-    let mtp = if need_head && q4.has_mtp {
-        let ml = cfg.n_layers;
-        let eh_proj_name = format!("blk.{ml}.nextn.eh_proj.weight");
-        if gguf.tensors.contains_key(&eh_proj_name) {
-            let hc_head_norm_mtp = load_opt_vec_any(
-                dev,
-                gguf,
-                &[&format!("blk.{ml}.nextn.hc_head_norm.weight")],
-                bytes,
-            )?
-            .map(|buf| {
-                // Repeat if synthetic [h] instead of [hc*h]
-                if buf.len == h && hc > 1 {
-                    let v = dev.read_f32(&buf).unwrap_or_default();
-                    let mut rep = Vec::with_capacity(hc * h);
-                    for _ in 0..hc {
-                        rep.extend_from_slice(&v);
-                    }
-                    dev.create_f32(&rep)
-                } else {
-                    buf
-                }
-            });
-            Some(Qwen4MtpWeights {
-                enorm: load_vec_any(dev, gguf, &[&format!("blk.{ml}.nextn.enorm.weight")], bytes)?,
-                hnorm: load_hc_norm_any(
-                    dev,
-                    gguf,
-                    &[&format!("blk.{ml}.nextn.hnorm.weight")],
-                    h,
-                    hc,
-                    bytes,
-                )?,
-                eh_proj: load_matrix(dev, gguf, &eh_proj_name, opts, bytes)?,
-                hc_head_norm: hc_head_norm_mtp,
-                hc_head_down: load_opt_matrix(
-                    dev,
-                    gguf,
-                    &format!("blk.{ml}.nextn.hc_head_down.weight"),
-                    opts,
-                    bytes,
-                )?,
-                hc_head_up: load_opt_matrix(
-                    dev,
-                    gguf,
-                    &format!("blk.{ml}.nextn.hc_head_up.weight"),
-                    opts,
-                    bytes,
-                )?,
-                attn_hc: load_hc_mix(
-                    dev,
-                    gguf,
-                    &format!("blk.{ml}.nextn.hc_attn"),
-                    Some(&format!("blk.{ml}.hc_attn")),
-                    cfg,
-                    opts,
-                    bytes,
-                )?,
-                attn: load_qsa_layer(dev, gguf, ml, opts, bytes)?,
-                ffn_hc: load_hc_mix(
-                    dev,
-                    gguf,
-                    &format!("blk.{ml}.nextn.hc_ffn"),
-                    Some(&format!("blk.{ml}.hc_ffn")),
-                    cfg,
-                    opts,
-                    bytes,
-                )?,
-                ffn: load_qwen4_ffn(dev, gguf, ml, cfg, opts, bytes)?,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok(Qwen4Weights {
-        layers,
-        layer_offset: layer_range.start,
-        per_layer_tok_embd,
-        per_layer_tok_embd_scale,
-        hc_head_norm,
-        hc_head_down,
-        hc_head_up,
-        mtp,
-        lora_shadow_2d: HashMap::new(),
-        lora_shadow_moe: HashMap::new(),
-        merged_lora_name: None,
-    })
+    let source = GgufSource { gguf, opts };
+    load_qwen4_weights_from(dev, &source, cfg, opts, dist, bytes)
 }
