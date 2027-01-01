@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use dubu::tooling::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
 
-use crate::{admin_cmd, chat_cmd, eval, output, profile_cmd, setup_cmd};
+use crate::{admin_cmd, bench_media_cmd, chat_cmd, eval, output, profile_cmd, setup_cmd};
 
 const AFTER_HELP: &str = "\
 Quick start:
@@ -201,6 +201,9 @@ pub(crate) enum BenchAction {
     Run(Box<eval::EvalRunArgs>),
     /// Benchmark isolated layers, sub-model slices, or operator breakdowns
     Layers(Box<eval::EvalLayersArgs>),
+    /// Benchmark native diffusion DiT blocks with synthetic weights across models and formats
+    #[command(visible_alias = "diffusion")]
+    Media(bench_media_cmd::BenchMediaArgs),
     /// Run synthetic UMA, NPU, quant-lab, RDMA, or topology simulation microbenchmarks
     Hardware {
         /// Benchmark suite to execute

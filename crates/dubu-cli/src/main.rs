@@ -2,6 +2,7 @@
 
 mod admin_cmd;
 mod args;
+mod bench_media_cmd;
 mod chat_cmd;
 mod eval;
 mod fit;
@@ -871,6 +872,7 @@ async fn dispatch_bench(
         BenchAction::Layers(args) => {
             eval::cmd_layers(*args, backend_pref, config_path, sets, backend_override)
         }
+        BenchAction::Media(args) => bench_media_cmd::cmd_bench_media(args, backend_pref, json),
         BenchAction::Hardware {
             suite,
             iters,
