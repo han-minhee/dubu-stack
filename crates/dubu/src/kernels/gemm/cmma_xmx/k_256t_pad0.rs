@@ -30,7 +30,7 @@ pub(crate) fn can_use_xmx_rq_bk64_256t(dev: &Device, cols: usize) -> bool {
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(in crate::kernels::gemm) fn cmma_xmx_load_x_64x64_pad0(
+pub(in crate::kernels::gemm) fn cmma_xmx_load_x_bm_64_pad0(
     x: &[Vector<f32, Const<4>>],
     sh_x: &mut Shared<[f16]>,
     tid: usize,
@@ -39,12 +39,13 @@ pub(in crate::kernels::gemm) fn cmma_xmx_load_x_64x64_pad0(
     batch_u: usize,
     vec4_cols: usize,
     x_scale: f32,
+    #[comptime] bm: usize,
     #[comptime] n_threads: usize,
 ) {
     let x_kv = tid % 16usize;
     let x_r0 = tid / 16usize;
     let row_step = comptime!(n_threads / 16usize);
-    let n_passes = comptime!(64usize / row_step);
+    let n_passes = comptime!(bm / row_step);
     #[unroll]
     for pass in 0..n_passes {
         let m = pass * row_step + x_r0;
@@ -64,7 +65,25 @@ pub(in crate::kernels::gemm) fn cmma_xmx_load_x_64x64_pad0(
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-pub(in crate::kernels::gemm) fn cmma_xmx_step_bk64_256t_2x2(
+pub(in crate::kernels::gemm) fn cmma_xmx_load_x_64x64_pad0(
+    x: &[Vector<f32, Const<4>>],
+    sh_x: &mut Shared<[f16]>,
+    tid: usize,
+    k_blk: usize,
+    b_base: usize,
+    batch_u: usize,
+    vec4_cols: usize,
+    x_scale: f32,
+    #[comptime] n_threads: usize,
+) {
+    cmma_xmx_load_x_bm_64_pad0(
+        x, sh_x, tid, k_blk, b_base, batch_u, vec4_cols, x_scale, 64usize, n_threads,
+    );
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernels::gemm) fn cmma_xmx_step_bm_bk64_256t(
     sh_x: &Shared<[f16]>,
     sh_w: &Shared<[f16]>,
     c0: &cmma::Matrix<f32>,
@@ -72,18 +91,15 @@ pub(in crate::kernels::gemm) fn cmma_xmx_step_bk64_256t_2x2(
     c2: &cmma::Matrix<f32>,
     c3: &cmma::Matrix<f32>,
     p: usize,
+    #[comptime] bm: usize,
     #[comptime] two_m: bool,
 ) {
-    // Supports both SIMD32 (two_m=true: 8 planes, 4x2 owning 16x32 via c0..c3) and SIMD16
-    // (two_m=false: 16 planes, 8x2 owning 8x32 via c0..c1). Comptime specialization keeps
-    // zero runtime branches and preserves pipelined a0/a1/b0/b1 loads before executes.
+    // Dynamic M-tile specialization keeping all planes active:
+    // - bm=64: SIMD32 4x2 (16x32, c0..c3), SIMD16 8x2 (8x32, c0..c1)
+    // - bm=32: SIMD32 4x2 (8x32, c0..c1),  SIMD16 4x4 (8x16, c0)
+    // - bm=16: SIMD32 2x4 (8x16, c0),      SIMD16 p<8 2x4 (dispatch routes SIMD16 bm=16 to 128t)
     const SH64_P0: usize = 4096usize;
-    let x_base = if two_m {
-        (p / 2usize) * 16usize * 64usize
-    } else {
-        (p / 2usize) * 8usize * 64usize
-    };
-    let w_base = (p % 2usize) * 32usize * 64usize;
+    let sh_x_len = comptime!(bm * 64usize);
     let mut a0 = unsafe {
         cmma::Matrix::<f16>::uninitialized(
             MatrixIdent::A,
@@ -120,29 +136,315 @@ pub(in crate::kernels::gemm) fn cmma_xmx_step_bk64_256t_2x2(
             MatrixLayout::ColMajor,
         )
     };
-    #[unroll]
-    for k_sub in 0..4usize {
-        let k_off = k_sub * 16usize;
-        cmma::load(&mut a0, sh_x.slice(x_base + k_off, SH64_P0), 64u32);
-        if two_m {
+    if bm == 64usize {
+        let x_base = if two_m {
+            (p / 2usize) * 16usize * 64usize
+        } else {
+            (p / 2usize) * 8usize * 64usize
+        };
+        let w_base = (p % 2usize) * 32usize * 64usize;
+        #[unroll]
+        for k_sub in 0..4usize {
+            let k_off = k_sub * 16usize;
+            cmma::load(&mut a0, sh_x.slice(x_base + k_off, sh_x_len), 64u32);
+            if two_m {
+                cmma::load(
+                    &mut a1,
+                    sh_x.slice(x_base + 8usize * 64usize + k_off, sh_x_len),
+                    64u32,
+                );
+            }
+            cmma::load(&mut b0, sh_w.slice(w_base + k_off, SH64_P0), 64u32);
             cmma::load(
-                &mut a1,
-                sh_x.slice(x_base + 8usize * 64usize + k_off, SH64_P0),
+                &mut b1,
+                sh_w.slice(w_base + 16usize * 64usize + k_off, SH64_P0),
                 64u32,
             );
+            cmma::execute(&a0, &b0, c0, c0);
+            cmma::execute(&a0, &b1, c1, c1);
+            if two_m {
+                cmma::execute(&a1, &b0, c2, c2);
+                cmma::execute(&a1, &b1, c3, c3);
+            }
         }
-        cmma::load(&mut b0, sh_w.slice(w_base + k_off, SH64_P0), 64u32);
-        cmma::load(
-            &mut b1,
-            sh_w.slice(w_base + 16usize * 64usize + k_off, SH64_P0),
-            64u32,
-        );
-        cmma::execute(&a0, &b0, c0, c0);
-        cmma::execute(&a0, &b1, c1, c1);
+    } else if bm == 32usize {
         if two_m {
-            cmma::execute(&a1, &b0, c2, c2);
-            cmma::execute(&a1, &b1, c3, c3);
+            let x_base = (p / 2usize) * 8usize * 64usize;
+            let w_base = (p % 2usize) * 32usize * 64usize;
+            #[unroll]
+            for k_sub in 0..4usize {
+                let k_off = k_sub * 16usize;
+                cmma::load(&mut a0, sh_x.slice(x_base + k_off, sh_x_len), 64u32);
+                cmma::load(&mut b0, sh_w.slice(w_base + k_off, SH64_P0), 64u32);
+                cmma::load(
+                    &mut b1,
+                    sh_w.slice(w_base + 16usize * 64usize + k_off, SH64_P0),
+                    64u32,
+                );
+                cmma::execute(&a0, &b0, c0, c0);
+                cmma::execute(&a0, &b1, c1, c1);
+            }
+        } else {
+            let x_base = (p / 4usize) * 8usize * 64usize;
+            let w_base = (p % 4usize) * 16usize * 64usize;
+            #[unroll]
+            for k_sub in 0..4usize {
+                let k_off = k_sub * 16usize;
+                cmma::load(&mut a0, sh_x.slice(x_base + k_off, sh_x_len), 64u32);
+                cmma::load(&mut b0, sh_w.slice(w_base + k_off, SH64_P0), 64u32);
+                cmma::execute(&a0, &b0, c0, c0);
+            }
         }
+    } else if two_m || p < 8usize {
+        let x_base = (p / 4usize) * 8usize * 64usize;
+        let w_base = (p % 4usize) * 16usize * 64usize;
+        #[unroll]
+        for k_sub in 0..4usize {
+            let k_off = k_sub * 16usize;
+            cmma::load(&mut a0, sh_x.slice(x_base + k_off, sh_x_len), 64u32);
+            cmma::load(&mut b0, sh_w.slice(w_base + k_off, SH64_P0), 64u32);
+            cmma::execute(&a0, &b0, c0, c0);
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernels::gemm) fn cmma_xmx_step_bk64_256t_2x2(
+    sh_x: &Shared<[f16]>,
+    sh_w: &Shared<[f16]>,
+    c0: &cmma::Matrix<f32>,
+    c1: &cmma::Matrix<f32>,
+    c2: &cmma::Matrix<f32>,
+    c3: &cmma::Matrix<f32>,
+    p: usize,
+    #[comptime] two_m: bool,
+) {
+    cmma_xmx_step_bm_bk64_256t(sh_x, sh_w, c0, c1, c2, c3, p, 64usize, two_m);
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernels::gemm) fn store_xmx_bm_2x2_tiles(
+    sh_out: &mut Shared<[f32]>,
+    out: &mut [f32],
+    c0: &cmma::Matrix<f32>,
+    c1: &cmma::Matrix<f32>,
+    c2: &cmma::Matrix<f32>,
+    c3: &cmma::Matrix<f32>,
+    p: usize,
+    lane: usize,
+    plane_dim: usize,
+    b_base: usize,
+    r_base: usize,
+    batch_u: usize,
+    rows_u: usize,
+    inv_x_scale: f32,
+    #[comptime] bm: usize,
+    #[comptime] two_m: bool,
+) {
+    if bm == 64usize {
+        let m0 = if two_m {
+            b_base + (p / 2usize) * 16usize
+        } else {
+            b_base + (p / 2usize) * 8usize
+        };
+        let n0 = r_base + (p % 2usize) * 32usize;
+        if two_m {
+            store_xmx_tile(
+                sh_out,
+                out,
+                c0,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+            store_xmx_tile(
+                sh_out,
+                out,
+                c1,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0 + 16usize,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+            store_xmx_tile(
+                sh_out,
+                out,
+                c2,
+                p,
+                lane,
+                plane_dim,
+                m0 + 8usize,
+                n0,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+            store_xmx_tile(
+                sh_out,
+                out,
+                c3,
+                p,
+                lane,
+                plane_dim,
+                m0 + 8usize,
+                n0 + 16usize,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+        } else {
+            // SIMD16 (16 planes): two-wave epilogue reusing 8 x 128-f32 slots in `sh_out`.
+            if p < 8usize {
+                store_xmx_tile(
+                    sh_out,
+                    out,
+                    c0,
+                    p,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    inv_x_scale,
+                );
+                store_xmx_tile(
+                    sh_out,
+                    out,
+                    c1,
+                    p,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0 + 16usize,
+                    batch_u,
+                    rows_u,
+                    inv_x_scale,
+                );
+            }
+            sync_cube();
+            if p >= 8usize {
+                let slot = p - 8usize;
+                store_xmx_tile(
+                    sh_out,
+                    out,
+                    c0,
+                    slot,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    inv_x_scale,
+                );
+                store_xmx_tile(
+                    sh_out,
+                    out,
+                    c1,
+                    slot,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0 + 16usize,
+                    batch_u,
+                    rows_u,
+                    inv_x_scale,
+                );
+            }
+        }
+    } else if bm == 32usize {
+        if two_m {
+            let m0 = b_base + (p / 2usize) * 8usize;
+            let n0 = r_base + (p % 2usize) * 32usize;
+            store_xmx_tile(
+                sh_out,
+                out,
+                c0,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+            store_xmx_tile(
+                sh_out,
+                out,
+                c1,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0 + 16usize,
+                batch_u,
+                rows_u,
+                inv_x_scale,
+            );
+        } else {
+            let m0 = b_base + (p / 4usize) * 8usize;
+            let n0 = r_base + (p % 4usize) * 16usize;
+            if p < 8usize {
+                store_xmx_tile(
+                    sh_out,
+                    out,
+                    c0,
+                    p,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    inv_x_scale,
+                );
+            }
+            sync_cube();
+            if p >= 8usize {
+                store_xmx_tile(
+                    sh_out,
+                    out,
+                    c0,
+                    p - 8usize,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    inv_x_scale,
+                );
+            }
+        }
+    } else if two_m || p < 8usize {
+        let m0 = b_base + (p / 4usize) * 8usize;
+        let n0 = r_base + (p % 4usize) * 16usize;
+        store_xmx_tile(
+            sh_out,
+            out,
+            c0,
+            p,
+            lane,
+            plane_dim,
+            m0,
+            n0,
+            batch_u,
+            rows_u,
+            inv_x_scale,
+        );
     }
 }
 
@@ -165,126 +467,24 @@ pub(in crate::kernels::gemm) fn store_xmx_2x2_tiles(
     inv_x_scale: f32,
     #[comptime] two_m: bool,
 ) {
-    let m0 = if two_m {
-        b_base + (p / 2usize) * 16usize
-    } else {
-        b_base + (p / 2usize) * 8usize
-    };
-    let n0 = r_base + (p % 2usize) * 32usize;
-    if two_m {
-        store_xmx_tile(
-            sh_out,
-            out,
-            c0,
-            p,
-            lane,
-            plane_dim,
-            m0,
-            n0,
-            batch_u,
-            rows_u,
-            inv_x_scale,
-        );
-        store_xmx_tile(
-            sh_out,
-            out,
-            c1,
-            p,
-            lane,
-            plane_dim,
-            m0,
-            n0 + 16usize,
-            batch_u,
-            rows_u,
-            inv_x_scale,
-        );
-        store_xmx_tile(
-            sh_out,
-            out,
-            c2,
-            p,
-            lane,
-            plane_dim,
-            m0 + 8usize,
-            n0,
-            batch_u,
-            rows_u,
-            inv_x_scale,
-        );
-        store_xmx_tile(
-            sh_out,
-            out,
-            c3,
-            p,
-            lane,
-            plane_dim,
-            m0 + 8usize,
-            n0 + 16usize,
-            batch_u,
-            rows_u,
-            inv_x_scale,
-        );
-    } else {
-        // SIMD16 (16 planes): two-wave epilogue reusing 8 x 128-f32 slots in `sh_out`.
-        if p < 8usize {
-            store_xmx_tile(
-                sh_out,
-                out,
-                c0,
-                p,
-                lane,
-                plane_dim,
-                m0,
-                n0,
-                batch_u,
-                rows_u,
-                inv_x_scale,
-            );
-            store_xmx_tile(
-                sh_out,
-                out,
-                c1,
-                p,
-                lane,
-                plane_dim,
-                m0,
-                n0 + 16usize,
-                batch_u,
-                rows_u,
-                inv_x_scale,
-            );
-        }
-        sync_cube();
-        if p >= 8usize {
-            let slot = p - 8usize;
-            store_xmx_tile(
-                sh_out,
-                out,
-                c0,
-                slot,
-                lane,
-                plane_dim,
-                m0,
-                n0,
-                batch_u,
-                rows_u,
-                inv_x_scale,
-            );
-            store_xmx_tile(
-                sh_out,
-                out,
-                c1,
-                slot,
-                lane,
-                plane_dim,
-                m0,
-                n0 + 16usize,
-                batch_u,
-                rows_u,
-                inv_x_scale,
-            );
-        }
-    }
+    store_xmx_bm_2x2_tiles(
+        sh_out,
+        out,
+        c0,
+        c1,
+        c2,
+        c3,
+        p,
+        lane,
+        plane_dim,
+        b_base,
+        r_base,
+        batch_u,
+        rows_u,
+        inv_x_scale,
+        64usize,
+        two_m,
+    );
 }
 
 #[cube]
@@ -361,6 +561,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] bm: usize,
     #[comptime] two_m: bool,
 ) {
     let tid = UNIT_POS_X as usize;
@@ -370,7 +571,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
     let n_tiles = CUBE_COUNT_X as usize;
     let swz = swizzle_tile_packed();
     let r_base = (swz % n_tiles) * 64usize;
-    let b_base = (swz / n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * bm;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -378,7 +579,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
     let k_tiles = cols_u / 64usize;
     let row_stride_v4 = (cols_u / 256usize) * 9usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4096usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(bm * 64usize));
     let mut sh_w = Shared::<[f16]>::new_slice(4096usize);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
 
@@ -389,8 +590,8 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
 
     for blk in 0..k_tiles {
         if tid < 128usize {
-            cmma_xmx_load_x_64x64_pad0(
-                x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, 128usize,
+            cmma_xmx_load_x_bm_64_pad0(
+                x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, bm, 128usize,
             );
         } else {
             let wt = tid - 128usize;
@@ -406,10 +607,10 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
             );
         }
         sync_cube();
-        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, two_m);
+        cmma_xmx_step_bm_bk64_256t(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, bm, two_m);
         sync_cube();
     }
-    store_xmx_2x2_tiles(
+    store_xmx_bm_2x2_tiles(
         &mut sh_out,
         out,
         &c0,
@@ -424,6 +625,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_256t_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        bm,
         two_m,
     );
 }
