@@ -15,6 +15,7 @@ pub mod hetero;
 pub mod hybrid;
 pub mod inproc;
 pub mod net;
+pub mod pd_disagg;
 pub mod tcp;
 #[cfg(test)]
 mod tests;
