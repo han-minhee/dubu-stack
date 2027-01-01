@@ -2625,16 +2625,22 @@ mod tests {
         assert_eq!(l_bytes.len(), 128 * 16 * 2);
         assert_eq!(r_bytes.len(), 16 * 256 * 2);
         let scales: Vec<f32> = scale_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let l_f16: Vec<f16> = l_bytes
-            .chunks_exact(2)
-            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c))
             .collect();
         let r_f16: Vec<f16> = r_bytes
-            .chunks_exact(2)
-            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f16::from_le_bytes(*c))
             .collect();
         let disk_result = SvdQuantW4A4Result {
             rows: 128,
@@ -2653,8 +2659,10 @@ mod tests {
         assert_eq!(reconstructed.len(), 128 * 256);
         assert!(reconstructed.iter().all(|v| v.is_finite()));
         let reference: Vec<f32> = linear_bf16
-            .chunks_exact(2)
-            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16::from_le_bytes(*c).to_f32())
             .collect();
         let (psnr_db, sqnr_db, max_abs_err) =
             distortion_metrics(&reference, &reconstructed).unwrap();
