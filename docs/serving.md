@@ -31,7 +31,7 @@ curl http://127.0.0.1:13828/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-`qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin routes live at `/admin/v1/*` (loopback-only unless `server.admin_key_file` is set). `/healthz`, `/readyz`, and `/metrics` are unauthenticated.
+`qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin routes live at `/admin/v1/*` (loopback-only unless `server.admin_key_file` is set). `/healthz`, `/readyz`, and `/metrics` are unauthenticated. The embedded `/` page is kept as a minimal standalone smoke/admin console; use [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`) for the full unified WebUI (Agent, Media, ComfyUI/A1111/OpenAI compatibility, Realtime Voice, 3D Studio, and Stack control).
 
 ## Telemetry, lifecycle & load benchmarks
 
