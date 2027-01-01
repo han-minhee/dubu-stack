@@ -10,6 +10,7 @@ pub mod model;
 pub mod npu_bridge;
 pub mod scope;
 pub mod scratch;
+pub mod speculative_hybrid;
 pub mod weights;
 
 pub use arch::gemma4::Gemma4DecodeProfile;
@@ -30,6 +31,11 @@ pub use scope::{
     LayerOpBreakdown, LayerSpec, ScopedForwardOptions, ScopedForwardOutput, ScopedForwardProfile,
 };
 pub use scratch::{ExecutionScratch, MAX_SPEC_VERIFY_K, WeightMatrix};
+pub use speculative_hybrid::{
+    DynamicVerifyLengthSelector, GdnState, GdnStateRebuildPlanner, GdnStepInputs,
+    IncrementalSuffixAutomaton, RouterBoundaryVerifier, SuffixDraftProposal, VerifyCostModel,
+    VerifyLengthDecision,
+};
 pub use weights::{
     ColdExpertSsdRuntime, ExpertWeights, FfnWeights, LayerWeights, LedgerBudgetBinding,
     LoadOptions, ModelTopologyManifest, ModelWeightsVariant, TransformerWeights,
