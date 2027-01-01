@@ -17,7 +17,10 @@ pub mod minimax_h3_vae;
 pub mod radial_attn;
 pub mod teacache;
 
-pub use radial_attn::{RadialAttnConfig, RadialAttnMask};
+pub use radial_attn::{
+    RadialAttnConfig, RadialAttnMask, RadialAttnSparseMask, RadialBlockSchedule, RadialBlockSpan,
+    plan_radial_block_schedule,
+};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

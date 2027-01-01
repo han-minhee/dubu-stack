@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::gguf::GgufFile;
 use crate::models::diffusion::{
-    DiffusionBackend, DiffusionModality, LatentShape, RectifiedFlowSchedule,
+    DiffusionBackend, DiffusionModality, LatentShape, RadialAttnConfig, RadialBlockSchedule,
+    RectifiedFlowSchedule, plan_radial_block_schedule,
 };
 
 /// MiniMax H3 architectural variant.
@@ -131,6 +132,59 @@ impl MiniMaxH3DitConfig {
         }
     }
 
+    /// Derive the video radial-attention block grid from latent frame geometry.
+    ///
+    /// `frame_tokens` is the number of DiT patch tokens per latent frame:
+    /// `(latent_height / patch_size) * (latent_width / patch_size)`.
+    pub fn radial_attn_config_for_latent_video(
+        &self,
+        latent_frames: usize,
+        latent_height: usize,
+        latent_width: usize,
+        block_size: usize,
+    ) -> Result<RadialAttnConfig> {
+        ensure!(latent_frames > 0, "latent_frames must be > 0");
+        let patch = self.patch_size as usize;
+        ensure!(patch > 0, "patch_size must be > 0");
+        ensure!(
+            latent_height > 0 && latent_height.is_multiple_of(patch),
+            "latent_height ({latent_height}) must be a positive multiple of patch_size ({patch})"
+        );
+        ensure!(
+            latent_width > 0 && latent_width.is_multiple_of(patch),
+            "latent_width ({latent_width}) must be a positive multiple of patch_size ({patch})"
+        );
+        let frame_tokens = (latent_height / patch)
+            .checked_mul(latent_width / patch)
+            .ok_or_else(|| anyhow::anyhow!("MiniMax H3 frame token count overflow"))?;
+        Ok(RadialAttnConfig::new(latent_frames, frame_tokens).with_block_size(block_size))
+    }
+
+    /// Plan video radial-attention block skip metrics from pixel geometry.
+    pub fn plan_radial_block_schedule_for_video(
+        &self,
+        target_w: u32,
+        target_h: u32,
+        target_frames: u32,
+        block_size: usize,
+    ) -> Result<RadialBlockSchedule> {
+        let shape = LatentShape::from_pixel_dims(
+            target_w,
+            target_h,
+            target_frames,
+            self.spatial_downsample,
+            self.temporal_downsample,
+            self.latent_channels,
+        )?;
+        let config = self.radial_attn_config_for_latent_video(
+            shape.frames,
+            shape.height,
+            shape.width,
+            block_size,
+        )?;
+        plan_radial_block_schedule(&config)
+    }
+
     /// Compact configuration for deterministic CPU forward-pass unit tests.
     pub fn tiny_for_test() -> Self {
         Self {
@@ -222,6 +276,31 @@ pub struct MiniMaxH3ConditioningPlan {
 }
 
 impl MiniMaxH3ConditioningPlan {
+    /// Number of target video tokens per latent frame in the packed DiT sequence.
+    pub fn video_frame_tokens(&self) -> Result<usize> {
+        let frames = self.target_latent_shape.frames;
+        ensure!(frames > 0, "target latent frames must be > 0");
+        ensure!(
+            self.target_token_count.is_multiple_of(frames),
+            "target token count ({}) is not divisible by latent frames ({frames})",
+            self.target_token_count
+        );
+        Ok(self.target_token_count / frames)
+    }
+
+    /// Build a radial-attention config covering the plan's video target tokens.
+    pub fn radial_attn_config(&self, block_size: usize) -> Result<RadialAttnConfig> {
+        Ok(
+            RadialAttnConfig::new(self.target_latent_shape.frames, self.video_frame_tokens()?)
+                .with_block_size(block_size),
+        )
+    }
+
+    /// Plan exact block-skip metrics and per-query active KV block ranges for this plan.
+    pub fn plan_radial_block_schedule(&self, block_size: usize) -> Result<RadialBlockSchedule> {
+        plan_radial_block_schedule(&self.radial_attn_config(block_size)?)
+    }
+
     /// Validate dimensions/references and build packed 3D multimodal RoPE coordinates.
     pub fn build(
         config: &MiniMaxH3DitConfig,
@@ -652,6 +731,47 @@ mod tests {
             })
             .collect();
         assert!(MiniMaxH3ConditioningPlan::build(&cfg, 8, &too_many, 512, 512, 1).is_err());
+    }
+
+    #[test]
+    fn radial_video_schedule_matches_minimax_conditioning_token_math() {
+        let cfg = MiniMaxH3DitConfig::video_fl2va_33b();
+        for pixel_frames in [4u32, 16, 64] {
+            let plan =
+                MiniMaxH3ConditioningPlan::build(&cfg, 16, &[], 1024, 1024, pixel_frames).unwrap();
+            let config = plan.radial_attn_config(64).unwrap();
+            let frame_tokens = plan.video_frame_tokens().unwrap();
+            assert_eq!(config.num_frames, plan.target_latent_shape.frames);
+            assert_eq!(config.frame_tokens, frame_tokens);
+            assert_eq!(config.block_size, 64);
+
+            let schedule = plan.plan_radial_block_schedule(64).unwrap();
+            assert_eq!(schedule.num_frames, plan.target_latent_shape.frames);
+            assert_eq!(schedule.frame_tokens, frame_tokens);
+            assert_eq!(
+                schedule.total_tokens,
+                plan.target_latent_shape.frames * frame_tokens
+            );
+            assert_eq!(schedule.num_blocks, schedule.total_tokens.div_ceil(64));
+            assert_eq!(schedule.total_blocks, schedule.num_blocks.pow(2));
+            let summed: usize = schedule
+                .query_active_ranges
+                .iter()
+                .map(|spans| spans.iter().map(|s| s.end - s.start).sum::<usize>())
+                .sum();
+            assert_eq!(summed, schedule.active_blocks);
+            assert!(
+                (schedule.density - schedule.active_blocks as f64 / schedule.total_blocks as f64)
+                    .abs()
+                    < 1e-12
+            );
+            assert_ne!(schedule.active_blocks, 0);
+        }
+        let pixel_plan = cfg
+            .plan_radial_block_schedule_for_video(1024, 1024, 64, 64)
+            .unwrap();
+        assert_eq!(pixel_plan.num_frames, 16); // (64 - 1) / 4 + 1
+        assert_eq!(pixel_plan.frame_tokens, 1024);
     }
 
     #[test]

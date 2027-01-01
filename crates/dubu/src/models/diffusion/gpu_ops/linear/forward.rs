@@ -4,7 +4,9 @@ use crate::models::scratch::WeightMatrix;
 use super::super::fp8_w8a8::{gemm_fp8_e4m3_gpu, gemm_w8a8_per_row_f32_gpu};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use super::super::hiprtc as hiprtc_diffusion;
-use super::super::kernels::{add_bias_rows, fused_swiglu_chunked, regular_hadamard_rows_gpu};
+use super::super::kernels::{
+    add_bias_rows, add_inplace_gpu, fused_swiglu_chunked, regular_hadamard_rows_gpu,
+};
 use super::{GpuGemmScratch, GpuLinear, GpuLinearBacking};
 
 impl GpuLinear {
@@ -127,7 +129,7 @@ impl GpuLinear {
                     *per_row_scale,
                 )
             }
-            GpuLinearBacking::Matrix(_) => false,
+            GpuLinearBacking::Matrix(_) | GpuLinearBacking::SvdQuantW4A4 { .. } => false,
         }
     }
 
@@ -266,6 +268,39 @@ impl GpuLinear {
                 } else {
                     weight.linear(dev, x, out, &scratch.partial, batch);
                 }
+            }
+            GpuLinearBacking::SvdQuantW4A4 {
+                residual,
+                low_rank_r,
+                low_rank_l,
+                rank,
+            } => {
+                residual.linear(dev, x, out, &scratch.partial, batch);
+                let rank_elems = batch * (*rank);
+                let mut hidden_slot = scratch
+                    .svd_hidden
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if hidden_slot.as_ref().is_none_or(|buf| buf.len < rank_elems) {
+                    *hidden_slot = Some(dev.empty_f32(rank_elems.max(1)));
+                }
+                let hidden = hidden_slot
+                    .as_ref()
+                    .expect("SVDQuant hidden scratch allocated");
+                low_rank_r.linear(dev, x, hidden, &scratch.partial, batch);
+                let low_elems = batch * self.out_dim;
+                let mut low_slot = scratch
+                    .svd_low_out
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if low_slot.as_ref().is_none_or(|buf| buf.len < low_elems) {
+                    *low_slot = Some(dev.empty_f32(low_elems.max(1)));
+                }
+                let low_out = low_slot
+                    .as_ref()
+                    .expect("SVDQuant low-rank scratch allocated");
+                low_rank_l.linear(dev, hidden, low_out, &scratch.partial, batch);
+                add_inplace_gpu(dev, out, low_out, low_elems);
             }
         }
 

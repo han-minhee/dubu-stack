@@ -499,6 +499,52 @@ impl GpuMiniMaxH3DitModel {
         }
         Ok((sample, cache_state.stats()))
     }
+
+    /// Execute a full Rectified Flow Euler denoising pass on GPU with opt-in TaylorSeer
+    /// forecast-gated residual caching over the configured (optionally non-uniform)
+    /// `pdd_sigmas` schedule. Auto-disables cleanly on 1-4 step distilled runs.
+    pub fn denoise_gpu_with_taylorseer(
+        &self,
+        initial_latent: &[f32],
+        shape: LatentShape,
+        text_cond: &[f32],
+        plan: &MiniMaxH3ConditioningPlan,
+        taylor_cfg: TaylorSeerConfig,
+    ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
+        let sigmas = match &self.config.pdd_sigmas {
+            Some(s) if s.len() >= 2 => s.clone(),
+            _ => RectifiedFlowSchedule::new(self.config.default_steps, self.config.default_shift)?
+                .sigmas(),
+        };
+        let total_steps = sigmas.len().saturating_sub(1);
+        let (enabled, resolved_taylor, cache_cfg) =
+            resolve_taylorseer_cache(taylor_cfg, total_steps);
+        let mut cache_state = TeaCacheGpuState::new_with_taylorseer(cache_cfg, resolved_taylor);
+        let mut sample = initial_latent.to_vec();
+        for (step_idx, pair) in sigmas.windows(2).enumerate() {
+            let dt = pair[1] - pair[0];
+            if enabled {
+                cache_state.set_step_coordinate(Some(-(pair[0] as f64)));
+            }
+            let vel = self.forward_step_gpu_cached(
+                &sample,
+                shape,
+                pair[0],
+                text_cond,
+                plan,
+                step_idx,
+                total_steps,
+                enabled.then_some(&mut cache_state),
+            )?;
+            RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
+        }
+        let taylor_stats = if enabled {
+            cache_state.taylor_stats()
+        } else {
+            TaylorSeerStats::auto_disabled(total_steps)
+        };
+        Ok((sample, cache_state.stats(), taylor_stats))
+    }
 }
 
 impl DiffusionBackend for GpuMiniMaxH3DitModel {

@@ -30,7 +30,8 @@ use crate::models::diffusion::minimax_h3_vae::{
     MiniMaxH3ImageVaeWeights, MiniMaxH3VaeBlockWeights, MiniMaxH3VaeConfig,
 };
 use crate::models::diffusion::teacache::{
-    TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState, TeaCacheStats,
+    TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,
+    TeaCacheStats, resolve_taylorseer_cache,
 };
 use crate::models::diffusion::{
     DiffusionBackend, DiffusionModality, LatentShape, RectifiedFlowSchedule,

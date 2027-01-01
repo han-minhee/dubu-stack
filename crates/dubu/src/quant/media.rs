@@ -689,14 +689,19 @@ pub struct SvdQuantW4A4Result {
     pub max_abs_err: f32,
 }
 
-fn add_low_rank_f16_product(
+fn add_low_rank_f16_product_scaled(
     l_f16: &[f16],
     r_f16: &[f16],
     rows: usize,
     cols: usize,
     rank: usize,
+    scale: f32,
     out: &mut [f32],
 ) -> Result<()> {
+    ensure!(
+        scale.is_finite(),
+        "low-rank composition scale must be finite (got {scale})"
+    );
     let expected = rows
         .checked_mul(cols)
         .ok_or_else(|| anyhow::anyhow!("low-rank output shape overflow"))?;
@@ -724,9 +729,14 @@ fn add_low_rank_f16_product(
         .try_for_each(|(i, out_row)| -> Result<()> {
             let l_row = &l_f16[i * rank..(i + 1) * rank];
             for (a, &lv) in l_row.iter().enumerate() {
-                let lf = lv.to_f32();
+                let lf = lv.to_f32() * scale;
                 if lf == 0.0 {
                     continue;
+                }
+                if !lf.is_finite() {
+                    return Err(anyhow::anyhow!(
+                        "low-rank factor scaling overflowed to non-finite value"
+                    ));
                 }
                 let r_row = &r_f16[a * cols..(a + 1) * cols];
                 for (dst, &rv) in out_row.iter_mut().zip(r_row.iter()) {
@@ -740,6 +750,205 @@ fn add_low_rank_f16_product(
         "low-rank reconstruction overflowed to non-finite values"
     );
     Ok(())
+}
+
+fn add_low_rank_f16_product(
+    l_f16: &[f16],
+    r_f16: &[f16],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    add_low_rank_f16_product_scaled(l_f16, r_f16, rows, cols, rank, 1.0, out)
+}
+
+/// Optional FP16 LoRA delta composed additively on top of an SVDQuant W4A4 tensor.
+///
+/// `delta = scale * L_f16 * R_f16` is merged in the exact same low-rank basis as the
+/// SVDQuant branch (subtracted before W4 residual quantization), so base row scales apply
+/// only to the INT4 residual and are never double-counted on the low-rank or LoRA terms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvdQuantLoraDelta {
+    pub rows: usize,
+    pub cols: usize,
+    pub rank: usize,
+    pub scale: f32,
+    pub l_f16: Vec<f16>,
+    pub r_f16: Vec<f16>,
+}
+
+impl SvdQuantLoraDelta {
+    /// Validate FP16 LoRA factors and alpha/rank scale before composition.
+    pub fn new(
+        rows: usize,
+        cols: usize,
+        rank: usize,
+        l_f16: Vec<f16>,
+        r_f16: Vec<f16>,
+        scale: f32,
+    ) -> Result<Self> {
+        ensure!(rows > 0 && cols > 0, "LoRA rows/cols must be > 0");
+        ensure!(rank > 0, "LoRA rank must be > 0");
+        ensure!(scale.is_finite(), "LoRA scale must be finite (got {scale})");
+        let expected_l = rows
+            .checked_mul(rank)
+            .ok_or_else(|| anyhow::anyhow!("LoRA L shape overflow"))?;
+        let expected_r = rank
+            .checked_mul(cols)
+            .ok_or_else(|| anyhow::anyhow!("LoRA R shape overflow"))?;
+        ensure!(
+            l_f16.len() == expected_l,
+            "LoRA L length {} != rows({rows}) * rank({rank})",
+            l_f16.len()
+        );
+        ensure!(
+            r_f16.len() == expected_r,
+            "LoRA R length {} != rank({rank}) * cols({cols})",
+            r_f16.len()
+        );
+        ensure!(
+            l_f16.iter().all(|v| v.to_f32().is_finite()),
+            "LoRA L factor contains NaN/Inf"
+        );
+        ensure!(
+            r_f16.iter().all(|v| v.to_f32().is_finite()),
+            "LoRA R factor contains NaN/Inf"
+        );
+        Ok(Self {
+            rows,
+            cols,
+            rank,
+            scale,
+            l_f16,
+            r_f16,
+        })
+    }
+
+    fn validate_against(&self, result: &SvdQuantW4A4Result) -> Result<()> {
+        ensure!(self.rows > 0 && self.cols > 0, "LoRA rows/cols must be > 0");
+        ensure!(self.rank > 0, "LoRA rank must be > 0");
+        ensure!(
+            self.rows == result.rows && self.cols == result.cols,
+            "LoRA shape {}x{} != SVDQuant shape {}x{}",
+            self.rows,
+            self.cols,
+            result.rows,
+            result.cols
+        );
+        ensure!(
+            self.scale.is_finite(),
+            "LoRA scale must be finite (got {})",
+            self.scale
+        );
+        ensure!(
+            self.l_f16.len() == self.rows.saturating_mul(self.rank),
+            "LoRA L length mismatch"
+        );
+        ensure!(
+            self.r_f16.len() == self.rank.saturating_mul(self.cols),
+            "LoRA R length mismatch"
+        );
+        ensure!(
+            self.l_f16.iter().all(|v| v.to_f32().is_finite()),
+            "LoRA L factor contains NaN/Inf"
+        );
+        ensure!(
+            self.r_f16.iter().all(|v| v.to_f32().is_finite()),
+            "LoRA R factor contains NaN/Inf"
+        );
+        Ok(())
+    }
+}
+
+/// Inspection report from [`svdquant_lora_compat_check`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SvdQuantLoraCompatReport {
+    pub rows: usize,
+    pub cols: usize,
+    pub base_rank: usize,
+    pub lora_rank: Option<usize>,
+    pub lora_scale: f32,
+    pub effective_low_rank_rank: usize,
+    pub low_rank_branch_bytes: u64,
+    pub lora_delta_bytes: u64,
+    pub composition_max_abs_diff: f32,
+    pub finite: bool,
+}
+
+/// Reconstruct `dequant_w4(packed_q) + L_base * R_base + optional LoRA delta`.
+///
+/// The W4 dequantization is applied exactly once; low-rank base and LoRA delta are
+/// additive terms outside the per-row W4 residual scales.
+pub fn reconstruct_svdquant_w4a4_with_lora(
+    result: &SvdQuantW4A4Result,
+    lora: Option<&SvdQuantLoraDelta>,
+) -> Result<Vec<f32>> {
+    let mut out = reconstruct_svdquant_w4a4(result)?;
+    if let Some(lora) = lora {
+        lora.validate_against(result)?;
+        add_low_rank_f16_product_scaled(
+            &lora.l_f16,
+            &lora.r_f16,
+            lora.rows,
+            lora.cols,
+            lora.rank,
+            lora.scale,
+            &mut out,
+        )?;
+    }
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "SVDQuant reconstruction with LoRA contains non-finite values"
+    );
+    Ok(out)
+}
+
+/// Validate SVDQuant rank metadata and optional FP16 LoRA delta composition, returning
+/// an inspection report with finite-value guards.
+pub fn svdquant_lora_compat_check(
+    result: &SvdQuantW4A4Result,
+    lora: Option<&SvdQuantLoraDelta>,
+) -> Result<SvdQuantLoraCompatReport> {
+    validate_svdquant_rank(result.rank)?;
+    ensure!(
+        result.rows > 0 && result.cols > 0,
+        "SVDQuant rows/cols must be > 0"
+    );
+    if let Some(lora) = lora {
+        lora.validate_against(result)?;
+    }
+    let composed = reconstruct_svdquant_w4a4_with_lora(result, lora)?;
+    let base = reconstruct_svdquant_w4a4(result)?;
+    let mut composition_max_abs_diff = 0.0f32;
+    if let Some(lora) = lora {
+        let mut reference = base;
+        add_low_rank_f16_product_scaled(
+            &lora.l_f16,
+            &lora.r_f16,
+            lora.rows,
+            lora.cols,
+            lora.rank,
+            lora.scale,
+            &mut reference,
+        )?;
+        for (a, b) in composed.iter().zip(reference.iter()) {
+            composition_max_abs_diff = composition_max_abs_diff.max((a - b).abs());
+        }
+    }
+    let max_abs = composed.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    Ok(SvdQuantLoraCompatReport {
+        rows: result.rows,
+        cols: result.cols,
+        base_rank: result.rank,
+        lora_rank: lora.map(|d| d.rank),
+        lora_scale: lora.map_or(1.0, |d| d.scale),
+        effective_low_rank_rank: result.rank + lora.map_or(0, |d| d.rank),
+        low_rank_branch_bytes: (result.l_f16.len() + result.r_f16.len()) as u64 * 2,
+        lora_delta_bytes: lora.map_or(0, |d| (d.l_f16.len() + d.r_f16.len()) as u64 * 2),
+        composition_max_abs_diff,
+        finite: max_abs.is_finite() && composition_max_abs_diff.is_finite(),
+    })
 }
 
 /// Reconstruct `L_f16 * R_f16 + dequant_w4(packed_q)` for a quantized SVDQuant tensor.
@@ -2684,5 +2893,104 @@ mod tests {
         let sample = &receipt_val["sample_tensors"][0];
         assert!((sample["psnr_db"].as_f64().unwrap() - psnr_db).abs() < 1e-9);
         assert!((sample["sqnr_db"].as_f64().unwrap() - sqnr_db).abs() < 1e-9);
+    }
+
+    #[test]
+    fn svdquant_lora_compat_composes_without_double_counting_scales() {
+        let rows = 16usize;
+        let cols = 32usize;
+        let base_rank = 16usize;
+        let lora_rank = 4usize;
+        let lora_scale = 0.75f32;
+        let w = lcg_gaussianish(rows * cols, 4242);
+        let result = quantize_svdquant_w4a4(&w, rows, cols, base_rank).unwrap();
+        let base_recon = reconstruct_svdquant_w4a4(&result).unwrap();
+
+        let l_f16: Vec<f16> = (0..rows * lora_rank)
+            .map(|i| f16::from_f32(((i % 13) as f32 - 6.0) * 0.03))
+            .collect();
+        let r_f16: Vec<f16> = (0..lora_rank * cols)
+            .map(|i| f16::from_f32(((i % 17) as f32 - 8.0) * 0.02))
+            .collect();
+        let lora = SvdQuantLoraDelta::new(
+            rows,
+            cols,
+            lora_rank,
+            l_f16.clone(),
+            r_f16.clone(),
+            lora_scale,
+        )
+        .unwrap();
+
+        let composed = reconstruct_svdquant_w4a4_with_lora(&result, Some(&lora)).unwrap();
+        assert_eq!(composed.len(), rows * cols);
+        assert!(composed.iter().all(|v| v.is_finite()));
+        // Each element is exactly base + scale * L * R; base W4 row scales do not touch LoRA.
+        for i in 0..rows {
+            for j in 0..cols {
+                let mut delta = 0.0f64;
+                for a in 0..lora_rank {
+                    let lv = f64::from(l_f16[i * lora_rank + a].to_f32());
+                    let rv = f64::from(r_f16[a * cols + j].to_f32());
+                    delta += lv * rv * f64::from(lora_scale);
+                }
+                let idx = i * cols + j;
+                let expected = f64::from(base_recon[idx]) + delta;
+                assert!(
+                    (f64::from(composed[idx]) - expected).abs() < 1e-4,
+                    "LoRA composition mismatch at {idx}: {expected} vs {}",
+                    composed[idx]
+                );
+            }
+        }
+
+        let report = svdquant_lora_compat_check(&result, Some(&lora)).unwrap();
+        assert!(report.finite);
+        assert_eq!(report.base_rank, base_rank);
+        assert_eq!(report.lora_rank, Some(lora_rank));
+        assert_eq!(report.effective_low_rank_rank, base_rank + lora_rank);
+        assert!((report.lora_scale - lora_scale).abs() < 1e-6);
+        assert!(report.composition_max_abs_diff < 1e-6);
+        assert!(report.lora_delta_bytes > 0);
+
+        let no_lora = svdquant_lora_compat_check(&result, None).unwrap();
+        assert!(no_lora.finite);
+        assert_eq!(no_lora.lora_rank, None);
+        assert_eq!(no_lora.effective_low_rank_rank, base_rank);
+        assert_eq!(no_lora.lora_delta_bytes, 0);
+
+        // Rank metadata and finite-value guards.
+        let mut bad_rank = result.clone();
+        bad_rank.rank = 8;
+        assert!(svdquant_lora_compat_check(&bad_rank, None).is_err());
+        let bad_dims = SvdQuantLoraDelta {
+            rows: rows - 1,
+            ..lora.clone()
+        };
+        assert!(svdquant_lora_compat_check(&result, Some(&bad_dims)).is_err());
+        let mut bad_scale = lora.clone();
+        bad_scale.scale = f32::NAN;
+        assert!(svdquant_lora_compat_check(&result, Some(&bad_scale)).is_err());
+        let mut nan_lora = lora.clone();
+        nan_lora.l_f16[0] = f16::from_f32(f32::NAN);
+        assert!(svdquant_lora_compat_check(&result, Some(&nan_lora)).is_err());
+        let mut inf_lora = lora.clone();
+        inf_lora.r_f16[0] = f16::from_f32(f32::INFINITY);
+        assert!(svdquant_lora_compat_check(&result, Some(&inf_lora)).is_err());
+        assert!(
+            SvdQuantLoraDelta::new(
+                rows,
+                cols,
+                lora_rank,
+                l_f16.clone(),
+                r_f16.clone(),
+                f32::INFINITY
+            )
+            .is_err()
+        );
+        assert!(
+            SvdQuantLoraDelta::new(rows, cols, 0, vec![], r_f16, lora_scale).is_err(),
+            "zero LoRA rank must be rejected"
+        );
     }
 }

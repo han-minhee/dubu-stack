@@ -389,3 +389,54 @@ fn gpu_fused_hadamard_q8_1_rms_norm_rope_and_swiglu_parity() {
         }
     }
 }
+
+#[test]
+fn gpu_linear_svdquant_w4a4_low_rank_branch_matches_reconstruction() {
+    let Some(dev) = try_test_device() else {
+        return;
+    };
+    let dref = dev.as_ref();
+    let rows = 32usize;
+    let cols = 64usize;
+    let rank = 16usize;
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| {
+            let r = i / cols;
+            let c = i % cols;
+            (((r * 7 + c * 3) % 37) as f32 - 18.0) * 0.02
+                + (r as f32 * 0.07).sin() * (c as f32 * 0.05).cos() * 0.5
+        })
+        .collect();
+    let result = crate::quant::media::quantize_svdquant_w4a4(&w, rows, cols, rank).unwrap();
+    let recon = crate::quant::media::reconstruct_svdquant_w4a4(&result).unwrap();
+    let lin = GpuLinear::from_svdquant_w4a4(dref, &result, None).unwrap();
+    assert_eq!(lin.format, GpuWeightFormat::SvdQuantW4A4 { rank });
+    let batch = 4usize;
+    let x: Vec<f32> = (0..batch * cols)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+        .collect();
+    let mut reference = vec![0.0f32; batch * rows];
+    for b in 0..batch {
+        for r in 0..rows {
+            let mut acc = 0.0f64;
+            for c in 0..cols {
+                acc += f64::from(x[b * cols + c]) * f64::from(recon[r * cols + c]);
+            }
+            reference[b * rows + r] = acc as f32;
+        }
+    }
+    let x_gpu = dref.create_f32(&x);
+    let out_gpu = dref.empty_f32(batch * rows);
+    let scratch = GpuGemmScratch::new(dref, batch, cols, rows);
+    lin.forward(dref, &x_gpu, &out_gpu, &scratch, batch);
+    let got = dref.read_f32(&out_gpu).unwrap();
+    let diff = reference
+        .iter()
+        .zip(got.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        diff < 5e-2,
+        "SVDQuant W4A4 GpuLinear low-rank parity max_abs={diff}"
+    );
+}
