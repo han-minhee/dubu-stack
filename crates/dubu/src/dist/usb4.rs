@@ -175,9 +175,10 @@ pub(crate) struct ArMrAllocation<M> {
 /// Coherent host ring directly registered as a local RDMA MR (no exported FD).
 #[derive(Debug)]
 pub(crate) struct CoherentHostRingSlot<L> {
-    /// Declared before `local_mr` so the ring drops before the backing MR.
-    pub(crate) coherent_ring: Box<dyn CoherentArRing>,
+    /// Declared before `coherent_ring` so `BorrowedMr` deregisters before the
+    /// coherent HIP allocation is freed.
     pub(crate) local_mr: L,
+    pub(crate) coherent_ring: Box<dyn CoherentArRing>,
     pub(crate) len: usize,
     pub(crate) fallback_reason: Option<String>,
     pub(crate) payload_offset: usize,
@@ -481,7 +482,7 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 type HsaExportDmabufFn =
-    unsafe extern "C" fn(*const std::ffi::c_void, usize, *mut i32, *mut i32) -> i32;
+    unsafe extern "C" fn(*const std::ffi::c_void, usize, *mut i32, *mut u64) -> i32;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 fn hsa_export_symbol() -> Option<HsaExportDmabufFn> {
@@ -515,8 +516,8 @@ fn hsa_export_symbol() -> Option<HsaExportDmabufFn> {
         if sym.is_null() {
             return None;
         }
-        // SAFETY: `hsa_amd_portable_export_dmabuf` has the exact ROCm HSA signature
-        // `hsa_status_t(const void*, size_t, int*, int*)`.
+        // SAFETY: `hsa_amd_portable_export_dmabuf` has the exact ROCm HSA ABI signature
+        // `hsa_status_t(const void*, size_t, int*, uint64_t*)`.
         Some(unsafe { std::mem::transmute_copy(&sym) })
     })
 }
@@ -530,7 +531,7 @@ fn try_hsa_export_dmabuf(ptr: *const u8, len: usize) -> std::result::Result<Owne
         );
     };
     let mut fd: i32 = -1;
-    let mut offset: i32 = 0;
+    let mut offset: u64 = 0;
     // SAFETY: `ptr` is the live coherent ring base and `fd`/`offset` are valid
     // out-pointers for the ROCm HSA portable DMA-BUF export API.
     let status = unsafe { export_fn(ptr.cast(), len, &mut fd, &mut offset) };
@@ -1013,6 +1014,9 @@ struct PeerRdma {
     remote_rkey: u64,
     remote_mr_len: usize,
     posted_imm_recvs: AtomicU32,
+    /// Set once a posted RDMA write/send fails or times out without confirmed completion;
+    /// prevents subsequent collectives from overwriting potentially in-flight staging memory.
+    send_poisoned: AtomicBool,
 }
 
 impl PeerRdma {
@@ -1027,7 +1031,23 @@ impl PeerRdma {
             remote_rkey,
             remote_mr_len,
             posted_imm_recvs: AtomicU32::new(0),
+            send_poisoned: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn mark_send_poisoned(&self) {
+        self.send_poisoned.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn ensure_send_healthy(&self) -> Result<()> {
+        if self.send_poisoned.load(Ordering::Acquire) {
+            return Err(DistError::Protocol(
+                "usb4 peer endpoint poisoned after incomplete or failed RDMA send; refusing to reuse potentially in-flight staging buffer".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2065,7 +2085,7 @@ mod tests {
         drop(slot);
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["unregister_rdma_mr", "coherent-ring-drop", "backing-mr"]
+            vec!["unregister_rdma_mr", "backing-mr", "coherent-ring-drop"]
         );
 
         // Shared DMA-BUF allocation also drops its coherent ring guard before the MR.

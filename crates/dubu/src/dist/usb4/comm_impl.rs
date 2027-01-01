@@ -54,6 +54,7 @@ impl CommBackend for Usb4Comm {
         if self.world_size == 2 {
             let peer_rank = 1 - self.rank;
             let p = self.inner.peer(peer_rank)?;
+            p.ensure_send_healthy()?;
             for chunk in data.chunks_mut(max_chunk_elems) {
                 let nbytes = chunk.len() * elem_sz;
                 let remote_off = self.inner.next_pingpong_offset(half_cap);

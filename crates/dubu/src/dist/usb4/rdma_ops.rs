@@ -75,24 +75,6 @@ pub(super) enum ArRingSendView<'a> {
     Coherent { mr: &'a BorrowedMr, offset: usize },
 }
 
-impl ArRingSendView<'_> {
-    #[inline]
-    fn offset(&self) -> usize {
-        match self {
-            Self::Shared { offset, .. } | Self::Coherent { offset, .. } => *offset,
-        }
-    }
-
-    #[inline]
-    fn mutable_ptr(&self) -> Option<*mut u8> {
-        match self {
-            Self::Shared { mr, .. } => mr.as_mut_ptr(),
-            // `BorrowedMr` always exposes its registered mutable host pointer.
-            Self::Coherent { mr, .. } => Some(mr.as_mut_ptr()),
-        }
-    }
-}
-
 /// Read-only ABI view of the GPU-published AllReduce timeout sentinel mailbox.
 ///
 /// Layout matches `kernels::hiprtc::rdma::HostTimeoutMailbox` and the device offsets in
@@ -237,13 +219,29 @@ impl Usb4Inner {
             }
             return Ok(None);
         };
-        let base = view
-            .mutable_ptr()
-            .ok_or_else(|| DistError::Protocol("coherent AR ring MR is not writable".into()))?;
-        // SAFETY: `op_lock` serializes TP2 AR staging; `view` eligibility verified the
-        // payload range is in bounds and 16-byte aligned for the active ring path.
-        let dst = unsafe { std::slice::from_raw_parts_mut(base.add(view.offset()), nbytes) };
-        pack_and_round_wire_floats_in_place(chunk, wire, dst);
+        match &view {
+            ArRingSendView::Shared { mr, offset } => {
+                // Honor DMA_BUF_IOCTL_SYNC write boundaries on shared/DMA-BUF MRs via
+                // `OwnedMr::write_bytes` instead of writing through a raw mutable pointer.
+                if nbytes <= 16 * 1024 {
+                    let mut staged = [0u8; 16 * 1024];
+                    pack_and_round_wire_floats_in_place(chunk, wire, &mut staged[..nbytes]);
+                    mr.write_bytes(*offset, &staged[..nbytes])
+                        .map_err(map_rdma_err)?;
+                } else {
+                    let mut staged = vec![0u8; nbytes];
+                    pack_and_round_wire_floats_in_place(chunk, wire, &mut staged);
+                    mr.write_bytes(*offset, &staged).map_err(map_rdma_err)?;
+                }
+            }
+            ArRingSendView::Coherent { mr, offset } => {
+                let base = mr.as_mut_ptr();
+                // SAFETY: `op_lock` serializes TP2 AR staging; `view` eligibility verified
+                // the payload range is in bounds and 16-byte aligned for the coherent host ring.
+                let dst = unsafe { std::slice::from_raw_parts_mut(base.add(*offset), nbytes) };
+                pack_and_round_wire_floats_in_place(chunk, wire, dst);
+            }
+        }
         Ok(Some(view))
     }
 
@@ -571,17 +569,19 @@ impl Usb4Inner {
         let mut s_done: Option<WorkCompletion> = p.pop_overflow_send();
         let mut r_done: Option<WorkCompletion> = p.pop_overflow_recv();
         if let (Some(sw), Some(rw)) = (s_done, r_done) {
-            return Ok((
-                check_wc(sw, "rdma_write_imm send")?,
-                check_wc(rw, "rdma_write_imm recv")?,
-            ));
+            let sw = check_wc(sw, "rdma_write_imm send").inspect_err(|_| p.mark_send_poisoned())?;
+            let rw = check_wc(rw, "rdma_write_imm recv").inspect_err(|_| p.mark_send_poisoned())?;
+            return Ok((sw, rw));
         }
         let start = Instant::now();
         let mut spins = 0u32;
         let mut batch = [empty_wc(); 4];
 
         loop {
-            let n = p.cq.poll(&mut batch).map_err(map_rdma_err)?;
+            let n =
+                p.cq.poll(&mut batch)
+                    .map_err(map_rdma_err)
+                    .inspect_err(|_| p.mark_send_poisoned())?;
             for wc in batch.iter().copied().take(n) {
                 if is_send_opcode(wc.opcode) {
                     if s_done.is_none() {
@@ -597,23 +597,27 @@ impl Usb4Inner {
             }
             if let (Some(sw), Some(rw)) = (s_done, r_done) {
                 if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+                    p.mark_send_poisoned();
                     return Err(err);
                 }
-                return Ok((
-                    check_wc(sw, "rdma_write_imm send")?,
-                    check_wc(rw, "rdma_write_imm recv")?,
-                ));
+                let sw =
+                    check_wc(sw, "rdma_write_imm send").inspect_err(|_| p.mark_send_poisoned())?;
+                let rw =
+                    check_wc(rw, "rdma_write_imm recv").inspect_err(|_| p.mark_send_poisoned())?;
+                return Ok((sw, rw));
             }
             spins = spins.wrapping_add(1);
             // Bounded sentinel check every 16 spins (acquire-loaded coherent mailbox).
             if (spins & 15) == 0
                 && let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error)
             {
+                p.mark_send_poisoned();
                 return Err(err);
             }
             if (spins & 31) == 0 {
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
+                    p.mark_send_poisoned();
                     return Err(DistError::Timeout(
                         "usb4-rdma collective poll timed out".into(),
                     ));
