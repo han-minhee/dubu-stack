@@ -26,12 +26,21 @@ Measured on AMD Strix Halo (`gfx1151`, ROCm HIP, `q8` KV) vs `llama.cpp b13559`.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Gemma 4 31B `.dubu 20gb` (`dynamic-hq` I3)** | **16.08 / 16.07 GiB (`−7.3%` GPU)** | **22.87 (`−19.3%`)** | **0.2775 / 5.56 (`−17.5% / −28.7%`)** | **10.12%** | **268.5 (`1.26×` vs `llama.cpp`)** | **10.51** |
 | Gemma 4 31B `Q4_K_M` GGUF (`dubu` / `llama.cpp`) | 17.07 / 17.34 GiB | 28.34 | 0.3363 / 7.79 | 10.67% | 270.3 / 212.5 | 10.47 / 10.61 |
-| **Muse Glimmer 1.5 30B `.dubu 20gb` (`dynamic-hq`)** | **17.90 GiB (`−26.8%` / `−6.54 GiB`)** | **2.8839 (`−0.0031`)** | — | — | **324.2** | **10.85** |
-| Muse Glimmer 1.5 30B `UD-Q6_K_XL` GGUF | 24.44 GiB | 2.8870 | — | — | — | — |
+| **Muse Glimmer 1.5 30B `.dubu 20gb` (`dynamic-hq`)** | **17.08 GiB res (`−32.2%`)** | **2.8855 (`−0.0015`)** | **0.0164 / 0.2014** | **3.66%** | **350.2** (`85W`, `1.33×`) / **547.9** (`120W`) | **11.29** (`85W`, `1.48×`) / **12.0** (`120W`) |
+| Muse Glimmer 1.5 30B `UD-Q6_K_XL` GGUF | 24.43 GiB / 25.19 GiB res | 2.8870 | — (ref) | — | 263.9 (`llama.cpp`) | 7.62 (`llama.cpp`) |
+
+### Apple M4 24 GiB UMA (Metal, `18.62 GiB` working-set ceiling)
+
+| Model & Format | Disk / GPU Res | `pp512` (tok/s) | Decode `tg64` (tok/s) | Quality / Fit |
+| --- | ---: | ---: | ---: | --- |
+| **Muse Glimmer 1.5 30B `.dubu 20gb`** | `17.09 / 17.08 GiB` | **47.38** | **5.89** (`99.5 GB/s`) | PPL **`2.8866`**, **`91.2%` T3** (`100%` RULER), KLD `0.0521` vs `Q4_K_XL` |
+| Muse Glimmer 1.5 30B `UD-Q4_K_XL` (`dubu` / `llama.cpp`) | `14.60 / 15.00 GiB` | 50.52 / 50.81 | 6.59 / 6.76 | `UD-Q6_K_XL` (`24.43 GiB`) exceeds 24 GiB UMA |
+| **Gemma 4 31B `.dubu 20gb`** | `16.08 / 16.07 GiB` | **36.55** | **5.48** (`94.2 GB/s`) | **`1.95×` decode** vs `dubu Q4_K_M` (`2.82`) |
+| Gemma 4 31B `Q4_K_M` (`llama.cpp`) | `17.05 GiB` file | **OOM** (`pp128`: `45.9`) | `5.52` (`-p 0`) | `kIOGPUCommandBufferCallbackErrorOutOfMemory` on `pp512` |
 
 - On `lm-eval` (`n=117`, `temp=0.0`, `seed=42`), 1 item shifts a task score by `3.3–3.7 pt`.
 - Gemma 4 31B `Q8_0` ref PPL is `25.02`. `dynamic-hq` I6 reaches `9.38%` Top-1 flip; the `v3` prefill kernel hits `277.4 tok/s` `pp512` (`1.31×` vs `llama.cpp`) and `10.55 tok/s` `tg64`.
-- Muse Glimmer 1.5 30B `UD-Q6_K_XL` throughput was not measured on `llama.cpp`.
+- On a 24 GiB Mac, `qwen4-35b-a3b-20gb` (`18.0 GiB` GPU + `20.75 GiB` host PLE = `39.0 GiB` UMA) and `ggml-org` Qwen4 GGUFs (`Q2_K` = `25.95 GiB`) exceed UMA without SSD offloading.
 
 ## Formats
 
