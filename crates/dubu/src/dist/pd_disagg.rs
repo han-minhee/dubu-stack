@@ -361,6 +361,8 @@ pub struct PdNodeState {
     pub pending_kv_bytes: u64,
     /// GDN bytes reserved by admitted requests since the last metrics refresh.
     pub pending_gdn_bytes: u64,
+    /// Monotonic epoch incremented on each metrics refresh so stale completions cannot cross-subtract newer reservations.
+    metrics_epoch: u64,
     pub ttft_ms: f64,
     pub tpot_ms: f64,
     pub hot_prefixes: BTreeSet<u64>,
@@ -530,6 +532,10 @@ pub struct RouteDecision {
     pub reserved_kv_bytes: u64,
     /// GDN bytes reserved against pending admission headroom.
     pub reserved_gdn_bytes: u64,
+    /// Prefill node metrics epoch captured at admission time.
+    pub prefill_metrics_epoch: u64,
+    /// Decode node metrics epoch captured at admission time.
+    pub decode_metrics_epoch: u64,
 }
 
 /// Hybrid prefill/decode pool controller with elastic role-flip scheduling.
@@ -582,6 +588,7 @@ impl PdPoolController {
                 gdn_headroom_bytes: spec.gdn_headroom_bytes,
                 pending_kv_bytes: 0,
                 pending_gdn_bytes: 0,
+                metrics_epoch: 0,
                 ttft_ms: 0.0,
                 tpot_ms: 0.0,
                 hot_prefixes: BTreeSet::new(),
@@ -633,9 +640,12 @@ impl PdPoolController {
         state.queue_depth = metrics.queue_depth.min(state.max_queue);
         state.kv_headroom_bytes = metrics.kv_headroom_bytes;
         state.gdn_headroom_bytes = metrics.gdn_headroom_bytes;
-        // A fresh metrics snapshot supersedes pending admission reservations.
+        // A fresh metrics snapshot supersedes pending admission reservations;
+        // bumping metrics_epoch prevents late completions from prior epochs from
+        // subtracting newer post-refresh reservations.
         state.pending_kv_bytes = 0;
         state.pending_gdn_bytes = 0;
+        state.metrics_epoch = state.metrics_epoch.wrapping_add(1);
         state.ttft_ms = metrics.ttft_ms;
         state.tpot_ms = metrics.tpot_ms;
         Ok(())
@@ -897,6 +907,8 @@ impl PdPoolController {
             )?)
         };
 
+        let prefill_metrics_epoch = self.nodes[prefill_node].metrics_epoch;
+        let decode_metrics_epoch = self.nodes[decode_node].metrics_epoch;
         self.nodes[prefill_node].queue_depth =
             self.nodes[prefill_node].queue_depth.saturating_add(1);
         self.nodes[prefill_node].pending_kv_bytes = self.nodes[prefill_node]
@@ -923,6 +935,8 @@ impl PdPoolController {
             transfer_plan,
             reserved_kv_bytes: req.kv_bytes,
             reserved_gdn_bytes: req.gdn_bytes,
+            prefill_metrics_epoch,
+            decode_metrics_epoch,
         })
     }
 
@@ -937,12 +951,14 @@ impl PdPoolController {
             .get_mut(decision.prefill_node)
             .ok_or(PdDisaggError::UnknownNode(decision.prefill_node))?;
         prefill.queue_depth = prefill.queue_depth.saturating_sub(1);
-        prefill.pending_kv_bytes = prefill
-            .pending_kv_bytes
-            .saturating_sub(decision.reserved_kv_bytes);
-        prefill.pending_gdn_bytes = prefill
-            .pending_gdn_bytes
-            .saturating_sub(decision.reserved_gdn_bytes);
+        if prefill.metrics_epoch == decision.prefill_metrics_epoch {
+            prefill.pending_kv_bytes = prefill
+                .pending_kv_bytes
+                .saturating_sub(decision.reserved_kv_bytes);
+            prefill.pending_gdn_bytes = prefill
+                .pending_gdn_bytes
+                .saturating_sub(decision.reserved_gdn_bytes);
+        }
         if let Some(hash) = prefix_hash {
             prefill.remember_hot_prefix(hash);
         }
@@ -952,12 +968,14 @@ impl PdPoolController {
                 .get_mut(decision.decode_node)
                 .ok_or(PdDisaggError::UnknownNode(decision.decode_node))?;
             decode.queue_depth = decode.queue_depth.saturating_sub(1);
-            decode.pending_kv_bytes = decode
-                .pending_kv_bytes
-                .saturating_sub(decision.reserved_kv_bytes);
-            decode.pending_gdn_bytes = decode
-                .pending_gdn_bytes
-                .saturating_sub(decision.reserved_gdn_bytes);
+            if decode.metrics_epoch == decision.decode_metrics_epoch {
+                decode.pending_kv_bytes = decode
+                    .pending_kv_bytes
+                    .saturating_sub(decision.reserved_kv_bytes);
+                decode.pending_gdn_bytes = decode
+                    .pending_gdn_bytes
+                    .saturating_sub(decision.reserved_gdn_bytes);
+            }
             if let Some(hash) = prefix_hash {
                 decode.remember_hot_prefix(hash);
             }
@@ -1646,8 +1664,20 @@ mod tests {
         let recovered = refresh_ctl
             .route_request(&PdRequestProfile::new(None, 600, 100))
             .unwrap();
-        refresh_ctl.complete_request(&recovered, None).unwrap();
+        assert_eq!(refresh_ctl.nodes()[0].pending_kv_bytes, 600);
+        assert_eq!(refresh_ctl.nodes()[1].pending_kv_bytes, 600);
+        // Late completion from pre-refresh epoch must not subtract the newer reservation.
         refresh_ctl.complete_request(&held, None).unwrap();
+        assert_eq!(refresh_ctl.nodes()[0].pending_kv_bytes, 600);
+        assert_eq!(refresh_ctl.nodes()[1].pending_kv_bytes, 600);
+        assert!(
+            refresh_ctl
+                .route_request(&PdRequestProfile::new(None, 600, 100))
+                .is_err()
+        );
+        refresh_ctl.complete_request(&recovered, None).unwrap();
+        assert_eq!(refresh_ctl.nodes()[0].pending_kv_bytes, 0);
+        assert_eq!(refresh_ctl.nodes()[1].pending_kv_bytes, 0);
     }
 
     #[test]

@@ -137,7 +137,8 @@ pub(crate) fn validate_ar_ring_len(len: usize) -> Result<()> {
 
 /// Validate an external DMA-BUF/FD backing before registration. `usb4-rdma-core`
 /// maps the entire backing FD, so the actual file size must cover the requested
-/// slice without exceeding the coherent AR MR cap.
+/// slice without exceeding the coherent AR MR cap. Accepts regular files (e.g.
+/// `memfd`) and anonymous DMA-BUF inodes (`st_mode & S_IFMT == 0`).
 fn validate_backing_fd_size(fd: &OwnedFd, requested_len: usize) -> std::result::Result<(), String> {
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `fd` is a live descriptor and `stat` points to valid writable memory.
@@ -147,9 +148,10 @@ fn validate_backing_fd_size(fd: &OwnedFd, requested_len: usize) -> std::result::
     }
     // SAFETY: `fstat` returned 0 and initialized `stat`.
     let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+    let file_type = stat.st_mode & libc::S_IFMT;
+    if file_type != libc::S_IFREG && file_type != 0 {
         return Err(format!(
-            "backing fd is not a regular file (mode={:#o})",
+            "backing fd is not a regular file or anonymous dma-buf inode (mode={:#o})",
             stat.st_mode
         ));
     }
@@ -252,9 +254,9 @@ fn resolve_ar_dmabuf_fd_from_env() -> std::result::Result<Option<OwnedFd>, Strin
 /// Allocate a coherent `<= 2 MiB` AR staging MR with an explicit fallback chain:
 /// `reg_mr_dmabuf(external OwnedFd)` -> `reg_mr_fd(memfd)` -> `pd.alloc_mr`.
 ///
-/// External DMA-BUF/FD backings are validated with `fstat` to be regular files no
-/// larger than the 2 MiB cap and at least the requested length, since the backend
-/// maps the whole FD. External callers own the backing contents; zero-initialization
+/// External DMA-BUF/FD backings are validated with `fstat` to be regular files or
+/// anonymous DMA-BUF inodes no larger than the 2 MiB cap and at least the requested
+/// length, since the backend maps the whole FD. External callers own the backing contents; zero-initialization
 /// is not assumed or provided. Every fallback logs an explicit reason at info/debug
 /// level and is recorded in `ArMrAllocation::fallback_reason`; no fallback is silent.
 /// Sizes `0` or above the 2 MiB coherent cap are rejected before touching the backend.
