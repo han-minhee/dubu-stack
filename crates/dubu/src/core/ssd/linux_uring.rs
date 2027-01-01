@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use super::{AsyncBlockStoreBackend, KV_BLOCK_ALIGN_BYTES};
 
@@ -31,6 +34,124 @@ const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 0x01;
 const MAP_FAILED: *mut c_void = (-1isize) as *mut c_void;
+
+use super::cold_tier::{DEFAULT_POLL_BUDGET_US, DEFAULT_SQ_THREAD_IDLE_MS};
+
+const MIN_SQ_THREAD_IDLE_MS: u32 = 1;
+const MAX_SQ_THREAD_IDLE_MS: u32 = 1_000;
+const MAX_POLL_BUDGET_US: u32 = 10_000;
+
+/// Configuration for the kernel SQPOLL idle window and the bounded completion busy-poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IoUringConfig {
+    /// `io_uring_params.sq_thread_idle` in kernel milliseconds (`1` ms minimum non-zero).
+    pub sq_thread_idle_ms: u32,
+    /// Maximum user-space busy-poll window (microseconds) before blocking in
+    /// `IORING_ENTER_GETEVENTS` so the host thread yields instead of starving APU PPT.
+    pub poll_budget_us: u32,
+}
+
+impl Default for IoUringConfig {
+    fn default() -> Self {
+        Self {
+            sq_thread_idle_ms: DEFAULT_SQ_THREAD_IDLE_MS,
+            poll_budget_us: DEFAULT_POLL_BUDGET_US,
+        }
+    }
+}
+
+impl IoUringConfig {
+    /// Clamp to kernel-supported bounds: `sq_thread_idle_ms` is non-zero milliseconds in
+    /// `1..=1000` (never `0`, which would let the kernel pick its 1000 ms default) and
+    /// `poll_budget_us` never exceeds 10 ms.
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            sq_thread_idle_ms: self
+                .sq_thread_idle_ms
+                .clamp(MIN_SQ_THREAD_IDLE_MS, MAX_SQ_THREAD_IDLE_MS),
+            poll_budget_us: self.poll_budget_us.min(MAX_POLL_BUDGET_US),
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        (MIN_SQ_THREAD_IDLE_MS..=MAX_SQ_THREAD_IDLE_MS).contains(&self.sq_thread_idle_ms)
+            && self.poll_budget_us <= MAX_POLL_BUDGET_US
+    }
+}
+
+/// Returns true when `path` resolves to a Linux block device backed by `dm-crypt`, either
+/// directly or through a stacked device-mapper slave chain. dm-crypt queues do not implement
+/// polling, so callers must drop `IORING_SETUP_IOPOLL` while keeping `O_DIRECT` +
+/// `IORING_REGISTER_BUFFERS` (`READ_FIXED`).
+pub(crate) fn path_backed_by_dm_crypt(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    use std::os::unix::fs::MetadataExt;
+    let dev = meta.dev();
+    // glibc/Linux 64-bit dev_t encoding (same as `gnu_dev_major` / `gnu_dev_minor`).
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    dm_crypt_from_sysfs(major as u32, minor as u32, Path::new("/sys"))
+}
+
+/// Testable sysfs-backed `dm-crypt` probe for a block device `major:minor`.
+///
+/// Walks `/sys/dev/block/<major>:<minor>`, checking `dm/uuid` for the `CRYPT-` prefix and
+/// `/sys/block/<name>/dm/name` / `dm/name` as fallbacks, then recursively explores
+/// `slaves/*` with a visited set so stacked device-mapper cycles cannot loop.
+pub(crate) fn dm_crypt_from_sysfs(major: u32, minor: u32, sysfs_root: &Path) -> bool {
+    let start = sysfs_root
+        .join("dev")
+        .join("block")
+        .join(format!("{major}:{minor}"));
+    if !start.exists() {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    dm_crypt_walk(&start, sysfs_root, &mut visited, 0)
+}
+
+fn dm_crypt_walk(
+    dev_dir: &Path,
+    sysfs_root: &Path,
+    visited: &mut HashSet<PathBuf>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let canonical = std::fs::canonicalize(dev_dir).unwrap_or_else(|_| dev_dir.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        return false;
+    }
+    if let Ok(uuid) = std::fs::read_to_string(canonical.join("dm").join("uuid"))
+        && uuid.trim_start().starts_with("CRYPT-")
+    {
+        return true;
+    }
+    if let Some(name) = canonical.file_name().and_then(|n| n.to_str()) {
+        let block_dm_name = sysfs_root.join("block").join(name).join("dm").join("name");
+        if let Ok(dm_name) = std::fs::read_to_string(&block_dm_name)
+            && dm_name.to_ascii_lowercase().contains("crypt")
+        {
+            return true;
+        }
+        if let Ok(dm_name) = std::fs::read_to_string(canonical.join("dm").join("name"))
+            && dm_name.to_ascii_lowercase().contains("crypt")
+        {
+            return true;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(canonical.join("slaves")) {
+        for entry in entries.flatten() {
+            if dm_crypt_walk(&entry.path(), sysfs_root, visited, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 unsafe extern "C" {
     fn syscall(number: isize, ...) -> isize;
@@ -200,6 +321,7 @@ pub(crate) struct IoUringContext {
     entries: u32,
     iovec_specs: Vec<(usize, usize)>,
     backend_code: std::sync::atomic::AtomicU8,
+    config: IoUringConfig,
     broken: AtomicBool,
 }
 
@@ -209,6 +331,17 @@ impl IoUringContext {
         iovec_specs: &[(usize, usize)],
         allow_iopoll: bool,
     ) -> Option<Self> {
+        Self::new_with_config(entries, iovec_specs, allow_iopoll, IoUringConfig::default())
+    }
+
+    pub(crate) fn new_with_config(
+        entries: u32,
+        iovec_specs: &[(usize, usize)],
+        allow_iopoll: bool,
+        config: IoUringConfig,
+    ) -> Option<Self> {
+        let config = config.sanitized();
+        debug_assert!(config.is_valid());
         let mut candidates = Vec::new();
         if allow_iopoll {
             candidates.push((
@@ -223,12 +356,13 @@ impl IoUringContext {
         candidates.push((0u32, AsyncBlockStoreBackend::LinuxIoUring));
 
         for (flags, backend) in candidates {
-            if let Some(state) = Self::try_init(entries, flags, iovec_specs) {
+            if let Some(state) = Self::try_init(entries, flags, iovec_specs, config) {
                 return Some(Self {
                     ring: Mutex::new(state),
                     entries,
                     iovec_specs: iovec_specs.to_vec(),
                     backend_code: std::sync::atomic::AtomicU8::new(encode_backend(backend)),
+                    config,
                     broken: AtomicBool::new(false),
                 });
             }
@@ -237,7 +371,8 @@ impl IoUringContext {
     }
 
     pub(crate) fn new_plain(entries: u32) -> Option<Self> {
-        let state = Self::try_init(entries, 0u32, &[])?;
+        let config = IoUringConfig::default();
+        let state = Self::try_init(entries, 0u32, &[], config)?;
         Some(Self {
             ring: Mutex::new(state),
             entries,
@@ -245,15 +380,27 @@ impl IoUringContext {
             backend_code: std::sync::atomic::AtomicU8::new(encode_backend(
                 AsyncBlockStoreBackend::LinuxIoUring,
             )),
+            config,
             broken: AtomicBool::new(false),
         })
     }
 
-    fn try_init(entries: u32, flags: u32, iovec_specs: &[(usize, usize)]) -> Option<RingState> {
+    pub(crate) fn config(&self) -> IoUringConfig {
+        self.config
+    }
+
+    fn try_init(
+        entries: u32,
+        flags: u32,
+        iovec_specs: &[(usize, usize)],
+        config: IoUringConfig,
+    ) -> Option<RingState> {
         let mut params = IoUringParams {
             flags,
+            // Kernel unit is milliseconds. 1 ms is the minimum non-zero value; 0 would
+            // select the kernel default of 1000 ms (burning an extra core on APU PPT).
             sq_thread_idle: if (flags & IORING_SETUP_SQPOLL) != 0 {
-                200
+                config.sq_thread_idle_ms.max(MIN_SQ_THREAD_IDLE_MS)
             } else {
                 0
             },
@@ -396,6 +543,40 @@ impl IoUringContext {
         guard.buffers_registered
     }
 
+    pub(crate) fn registered_buffers_count(&self) -> usize {
+        let guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.buffers_registered {
+            guard.n_registered
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn iopoll_enabled(&self) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.setup_flags & IORING_SETUP_IOPOLL) != 0
+    }
+
+    pub(crate) fn sqpoll_enabled(&self) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard.setup_flags & IORING_SETUP_SQPOLL) != 0
+    }
+
     pub(crate) fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
     }
@@ -408,14 +589,32 @@ impl IoUringContext {
         direct_fd: Option<i32>,
         reqs: &[(usize, u64, usize, *mut u8, usize)],
     ) -> io::Result<()> {
+        let (res, _safe_to_release) = self.submit_reads_fixed_checked(buffered_fd, direct_fd, reqs);
+        res
+    }
+
+    /// Execute a batch of fixed-buffer reads, returning `(result, safe_to_release_buffers)`.
+    ///
+    /// When `safe_to_release_buffers` is `false`, at least one submitted SQE could not be
+    /// drained from the CQ ring after an unrecoverable error; callers MUST keep those buffers
+    /// pinned/quarantined so the kernel cannot DMA into recycled pool slots.
+    pub(crate) fn submit_reads_fixed_checked(
+        &self,
+        buffered_fd: i32,
+        direct_fd: Option<i32>,
+        reqs: &[(usize, u64, usize, *mut u8, usize)],
+    ) -> (io::Result<()>, bool) {
         if reqs.is_empty() {
-            return Ok(());
+            return (Ok(()), true);
         }
         if self.broken.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "io_uring disabled after filesystem rejection",
-            ));
+            return (
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "io_uring disabled after filesystem rejection",
+                )),
+                true,
+            );
         }
 
         let mut guard = self
@@ -423,9 +622,19 @@ impl IoUringContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        match Self::submit_with_state(&guard, buffered_fd, direct_fd, reqs) {
-            Ok(()) => Ok(()),
-            Err(err) => {
+        match Self::submit_with_state(
+            &guard,
+            buffered_fd,
+            direct_fd,
+            reqs,
+            self.config.poll_budget_us,
+        ) {
+            (Ok(()), safe) => (Ok(()), safe),
+            (Err(err), safe_first) => {
+                if !safe_first {
+                    self.broken.store(true, Ordering::Release);
+                    return (Err(err), false);
+                }
                 let is_unsup = err.kind() == io::ErrorKind::Unsupported
                     || matches!(err.raw_os_error(), Some(22) | Some(95));
                 // Real NVMe/Linux filesystems without hardware poll queues often reject IOPOLL
@@ -439,29 +648,35 @@ impl IoUringContext {
                         (0u32, AsyncBlockStoreBackend::LinuxIoUring),
                     ] {
                         if let Some(new_state) =
-                            Self::try_init(self.entries, flags, &self.iovec_specs)
+                            Self::try_init(self.entries, flags, &self.iovec_specs, self.config)
                         {
                             *guard = new_state;
                             self.backend_code
                                 .store(encode_backend(backend), Ordering::Relaxed);
-                            match Self::submit_with_state(&guard, buffered_fd, direct_fd, reqs) {
-                                Ok(()) => return Ok(()),
-                                Err(err2) => {
+                            match Self::submit_with_state(
+                                &guard,
+                                buffered_fd,
+                                direct_fd,
+                                reqs,
+                                self.config.poll_budget_us,
+                            ) {
+                                (Ok(()), safe2) => return (Ok(()), safe2),
+                                (Err(err2), safe2) => {
                                     let is_unsup2 = err2.kind() == io::ErrorKind::Unsupported
                                         || matches!(err2.raw_os_error(), Some(22) | Some(95));
-                                    if is_unsup2 {
-                                        self.broken.store(true, Ordering::Relaxed);
+                                    if !safe2 || is_unsup2 {
+                                        self.broken.store(true, Ordering::Release);
                                     }
-                                    return Err(err2);
+                                    return (Err(err2), safe2);
                                 }
                             }
                         }
                     }
                 }
                 if is_unsup {
-                    self.broken.store(true, Ordering::Relaxed);
+                    self.broken.store(true, Ordering::Release);
                 }
-                Err(err)
+                (Err(err), true)
             }
         }
     }
@@ -471,7 +686,8 @@ impl IoUringContext {
         buffered_fd: i32,
         direct_fd: Option<i32>,
         reqs: &[(usize, u64, usize, *mut u8, usize)],
-    ) -> io::Result<()> {
+        poll_budget_us: u32,
+    ) -> (io::Result<()>, bool) {
         let is_iopoll = (guard.setup_flags & IORING_SETUP_IOPOLL) != 0;
         let sq_head_ptr =
             unsafe { guard.sq_ptr.add(guard.sq_off.head as usize) as *const AtomicU32 };
@@ -487,9 +703,11 @@ impl IoUringContext {
             unsafe { guard.cq_ptr.add(guard.cq_off.tail as usize) as *const AtomicU32 };
         let cqes_ptr = unsafe { guard.cq_ptr.add(guard.cq_off.cqes as usize) as *const IoUringCqe };
 
+        let is_sqpoll = (guard.setup_flags & IORING_SETUP_SQPOLL) != 0;
         let max_batch = guard.sq_entries.max(1);
         for chunk in reqs.chunks(max_batch) {
             let mut tail = unsafe { (*sq_tail_ptr).load(Ordering::Relaxed) };
+            let mut submitted_count = 0u32;
             for (i, &(slot_idx, offset, byte_len, slot_ptr, slot_cap)) in chunk.iter().enumerate() {
                 if byte_len == 0 {
                     continue;
@@ -507,11 +725,14 @@ impl IoUringContext {
                 let fd = if use_direct {
                     direct_fd.unwrap_or(buffered_fd)
                 } else if is_iopoll {
-                    // IOPOLL strictly requires an O_DIRECT fd; allow downgrade/fallback.
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "IORING_SETUP_IOPOLL requires 4KiB-aligned O_DIRECT file",
-                    ));
+                    // IOPOLL strictly requires an O_DIRECT fd; nothing was published yet.
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "IORING_SETUP_IOPOLL requires 4KiB-aligned O_DIRECT file",
+                        )),
+                        true,
+                    );
                 } else {
                     buffered_fd
                 };
@@ -545,9 +766,9 @@ impl IoUringContext {
                     *sq_array_ptr.add(idx) = idx as u32;
                 }
                 tail = tail.wrapping_add(1);
+                submitted_count += 1;
             }
 
-            let submitted_count = chunk.iter().filter(|r| r.2 > 0).count() as u32;
             if submitted_count == 0 {
                 continue;
             }
@@ -558,23 +779,33 @@ impl IoUringContext {
             let mut to_submit = submitted_count;
             let mut completed = 0u32;
             let mut first_err: Option<io::Error> = None;
+            let poll_deadline = if poll_budget_us > 0 {
+                Some(Instant::now() + Duration::from_micros(poll_budget_us as u64))
+            } else {
+                None
+            };
+            let mut busy_poll = poll_deadline.is_some();
             while completed < submitted_count {
                 let sq_flags = unsafe { (*sq_flags_ptr).load(Ordering::Acquire) };
-                let need_wakeup = (guard.setup_flags & IORING_SETUP_SQPOLL) != 0
-                    && (sq_flags & IORING_SQ_NEED_WAKEUP) != 0;
-                let enter_flags = IORING_ENTER_GETEVENTS
-                    | if need_wakeup {
-                        IORING_ENTER_SQ_WAKEUP
-                    } else {
-                        0
-                    };
+                let need_wakeup = is_sqpoll && (sq_flags & IORING_SQ_NEED_WAKEUP) != 0;
+                let wake_flag = if need_wakeup {
+                    IORING_ENTER_SQ_WAKEUP
+                } else {
+                    0
+                };
                 let rem = submitted_count - completed;
+                // Bounded user-space poll peeks completions with `min_complete = 0` so
+                // contend-free paths avoid an immediate blocking sleep. Once the
+                // `poll_budget_us` window expires, block in GETEVENTS with `min_complete = rem`
+                // so the host yields instead of spinning forever and starving APU PPT.
+                let min_complete = if busy_poll { 0u32 } else { rem };
+                let enter_flags = IORING_ENTER_GETEVENTS | wake_flag;
                 let rc = unsafe {
                     syscall(
                         SYS_IO_URING_ENTER,
                         guard.ring_fd,
                         to_submit,
-                        rem,
+                        min_complete,
                         enter_flags,
                         null_mut::<c_void>(),
                         0usize,
@@ -583,12 +814,50 @@ impl IoUringContext {
                 if rc < 0 {
                     let os_err = io::Error::last_os_error();
                     if os_err.raw_os_error() == Some(4) {
-                        // EINTR: retry
+                        // EINTR: retry preserving `to_submit`.
                         continue;
                     }
-                    return Err(os_err);
+                    // Drain any already-submitted CQEs before declaring buffer safety.
+                    let outstanding = submitted_count.saturating_sub(to_submit + completed);
+                    let mut drained_ok = outstanding == 0;
+                    if outstanding > 0 {
+                        let mut drain_rem = outstanding;
+                        let mut drain_head = unsafe { (*cq_head_ptr).load(Ordering::Relaxed) };
+                        for _ in 0..8 {
+                            let drc = unsafe {
+                                syscall(
+                                    SYS_IO_URING_ENTER,
+                                    guard.ring_fd,
+                                    0u32,
+                                    drain_rem,
+                                    IORING_ENTER_GETEVENTS,
+                                    null_mut::<c_void>(),
+                                    0usize,
+                                )
+                            };
+                            if drc < 0 {
+                                if io::Error::last_os_error().raw_os_error() == Some(4) {
+                                    continue;
+                                }
+                                break;
+                            }
+                            let cq_tail = unsafe { (*cq_tail_ptr).load(Ordering::Acquire) };
+                            while drain_head != cq_tail {
+                                drain_head = drain_head.wrapping_add(1);
+                                drain_rem = drain_rem.saturating_sub(1);
+                            }
+                            unsafe {
+                                (*cq_head_ptr).store(drain_head, Ordering::Release);
+                            }
+                            if drain_rem == 0 {
+                                drained_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    return (Err(os_err), drained_ok);
                 }
-                to_submit = 0;
+                to_submit = to_submit.saturating_sub(rc as u32);
 
                 let mut cq_head = unsafe { (*cq_head_ptr).load(Ordering::Relaxed) };
                 let cq_tail = unsafe { (*cq_tail_ptr).load(Ordering::Acquire) };
@@ -618,12 +887,21 @@ impl IoUringContext {
                 unsafe {
                     (*cq_head_ptr).store(cq_head, Ordering::Release);
                 }
+                if completed >= submitted_count {
+                    break;
+                }
+                if busy_poll {
+                    match poll_deadline {
+                        Some(deadline) if Instant::now() < deadline => std::hint::spin_loop(),
+                        _ => busy_poll = false,
+                    }
+                }
             }
             if let Some(err) = first_err {
-                return Err(err);
+                return (Err(err), true);
             }
         }
-        Ok(())
+        (Ok(()), true)
     }
 
     /// Sliding-window pipelined `IORING_OP_READ` batch using up to `qd = sq_entries.min(256)`
@@ -685,10 +963,11 @@ impl IoUringContext {
         let mut slot_meta: Vec<(usize, usize, usize, usize)> = vec![(0, 0, 0, 0); qd];
         let mut next_span = 0usize;
         let mut in_flight = 0usize;
+        let mut pending_submit = 0u32;
         let mut sq_tail = unsafe { (*sq_tail_ptr).load(Ordering::Relaxed) };
 
         while (next_span < spans.len() && !saw_einval && first_err.is_none()) || in_flight > 0 {
-            let mut to_submit = 0u32;
+            let mut newly_enqueued = 0u32;
             while next_span < spans.len() && !saw_einval && first_err.is_none() && in_flight < qd {
                 let sp_idx = next_span;
                 next_span += 1;
@@ -749,11 +1028,12 @@ impl IoUringContext {
                 }
                 slot_meta[slot] = (sp_idx, head_pad, len, req_len);
                 sq_tail = sq_tail.wrapping_add(1);
-                to_submit += 1;
+                newly_enqueued += 1;
+                pending_submit = pending_submit.saturating_add(1);
                 in_flight += 1;
             }
 
-            if to_submit > 0 {
+            if newly_enqueued > 0 {
                 unsafe {
                     (*sq_tail_ptr).store(sq_tail, Ordering::Release);
                 }
@@ -780,12 +1060,12 @@ impl IoUringContext {
             } else {
                 0
             };
-            if to_submit > 0 || min_complete > 0 || need_wakeup {
+            if pending_submit > 0 || min_complete > 0 || need_wakeup {
                 let rc = unsafe {
                     syscall(
                         SYS_IO_URING_ENTER,
                         guard.ring_fd,
-                        to_submit,
+                        pending_submit,
                         min_complete,
                         enter_flags,
                         null_mut::<c_void>(),
@@ -795,20 +1075,75 @@ impl IoUringContext {
                 if rc < 0 {
                     let os_err = io::Error::last_os_error();
                     if os_err.raw_os_error() == Some(4) {
+                        // EINTR: keep `pending_submit` intact and retry on next loop pass.
                         continue;
+                    }
+                    // Drain any already-in-flight CQEs before exiting.
+                    let mut rem = in_flight.saturating_sub(pending_submit as usize);
+                    if rem > 0 {
+                        let mut dhead = unsafe { (*cq_head_ptr).load(Ordering::Relaxed) };
+                        for _ in 0..8 {
+                            let drc = unsafe {
+                                syscall(
+                                    SYS_IO_URING_ENTER,
+                                    guard.ring_fd,
+                                    0u32,
+                                    rem as u32,
+                                    IORING_ENTER_GETEVENTS,
+                                    null_mut::<c_void>(),
+                                    0usize,
+                                )
+                            };
+                            if drc < 0 {
+                                if io::Error::last_os_error().raw_os_error() == Some(4) {
+                                    continue;
+                                }
+                                self.broken.store(true, Ordering::Release);
+                                break;
+                            }
+                            let dtail = unsafe { (*cq_tail_ptr).load(Ordering::Acquire) };
+                            while dhead != dtail {
+                                dhead = dhead.wrapping_add(1);
+                                rem = rem.saturating_sub(1);
+                            }
+                            unsafe {
+                                (*cq_head_ptr).store(dhead, Ordering::Release);
+                            }
+                            if rem == 0 {
+                                break;
+                            }
+                        }
+                        if rem > 0 {
+                            self.broken.store(true, Ordering::Release);
+                        }
                     }
                     if first_err.is_none() {
                         first_err = Some(os_err);
                     }
                     break;
                 }
+                pending_submit = pending_submit.saturating_sub(rc as u32);
             }
 
-            let mut cq_head = unsafe { (*cq_head_ptr).load(Ordering::Relaxed) };
+            // Guard CQ head publication so a panicking `on_span` callback never leaks CQ entries.
+            struct CqHeadGuard {
+                ptr: *const AtomicU32,
+                head: u32,
+            }
+            impl Drop for CqHeadGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `cq_head_ptr` lives for the entire `RingState` lock guard.
+                    unsafe { (*self.ptr).store(self.head, Ordering::Release) };
+                }
+            }
+            let mut cq_guard = CqHeadGuard {
+                ptr: cq_head_ptr,
+                head: unsafe { (*cq_head_ptr).load(Ordering::Relaxed) },
+            };
             let cq_tail = unsafe { (*cq_tail_ptr).load(Ordering::Acquire) };
-            while cq_head != cq_tail {
-                let cqe = unsafe { *cqes_ptr.add((cq_head & guard.cq_mask) as usize) };
-                cq_head = cq_head.wrapping_add(1);
+            while cq_guard.head != cq_tail {
+                let cqe = unsafe { *cqes_ptr.add((cq_guard.head & guard.cq_mask) as usize) };
+                cq_guard.head = cq_guard.head.wrapping_add(1);
                 let slot = (cqe.user_data as usize).saturating_sub(1);
                 if slot >= qd {
                     continue;
@@ -842,9 +1177,7 @@ impl IoUringContext {
                 }
                 free_slots.push(slot);
             }
-            unsafe {
-                (*cq_head_ptr).store(cq_head, Ordering::Release);
-            }
+            drop(cq_guard);
         }
 
         if let Some(err) = first_err {
@@ -854,5 +1187,107 @@ impl IoUringContext {
             skipped.extend(next_span..spans.len());
         }
         Ok((skipped, saw_einval))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dubu_linux_uring_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn dm_crypt_sysfs_detection_handles_uuid_slaves_cycles_and_name_fallback() {
+        let root = unique_temp_dir("dmcrypt");
+        let dev_block = root.join("dev").join("block");
+
+        // Direct dm-crypt UUID prefix.
+        let crypt_dir = dev_block.join("259:0").join("dm");
+        fs::create_dir_all(&crypt_dir).unwrap();
+        fs::write(crypt_dir.join("uuid"), "CRYPT-LUKS2-deadbeef\n").unwrap();
+        assert!(dm_crypt_from_sysfs(259, 0, &root));
+
+        // Non-crypt device-mapper UUID prefix.
+        let lvm_dir = dev_block.join("253:0").join("dm");
+        fs::create_dir_all(&lvm_dir).unwrap();
+        fs::write(lvm_dir.join("uuid"), "LVM-abcdef\n").unwrap();
+        assert!(!dm_crypt_from_sysfs(253, 0, &root));
+
+        // Recursive slave walk finds stacked dm-crypt underneath.
+        let top = dev_block.join("253:1").join("slaves").join("dm-0");
+        fs::create_dir_all(top.join("dm")).unwrap();
+        fs::write(top.join("dm").join("uuid"), "CRYPT-PLAIN-ok\n").unwrap();
+        assert!(dm_crypt_from_sysfs(253, 1, &root));
+
+        // Cycle-safe: symlinked slave loop must terminate and return false.
+        let cyc = dev_block.join("253:2");
+        fs::create_dir_all(cyc.join("slaves")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&cyc, cyc.join("slaves").join("loop")).unwrap();
+        assert!(!dm_crypt_from_sysfs(253, 2, &root));
+
+        // `/sys/block/<name>/dm/name` fallback.
+        let named_dev = dev_block.join("253:3").join("dm");
+        fs::create_dir_all(&named_dev).unwrap();
+        fs::write(named_dev.join("name"), "cryptroot\n").unwrap();
+        let block_fallback = root.join("block").join("253:3").join("dm");
+        fs::create_dir_all(&block_fallback).unwrap();
+        fs::write(block_fallback.join("name"), "cryptroot\n").unwrap();
+        assert!(dm_crypt_from_sysfs(253, 3, &root));
+
+        // Missing sysfs entry is a clean false.
+        assert!(!dm_crypt_from_sysfs(8, 99, &root));
+        // Real path probe over an ordinary temp file must not panic (non block device).
+        let file = root.join("fake.bin");
+        fs::write(&file, b"x").unwrap();
+        let _ = path_backed_by_dm_crypt(&file);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sq_thread_idle_and_poll_budget_bounds_are_millisecond_accurate() {
+        let default = IoUringConfig::default();
+        assert_eq!(default.sq_thread_idle_ms, 1);
+        assert!((100..=200).contains(&default.poll_budget_us));
+        assert!(default.is_valid());
+
+        // Zero would select the kernel 1000 ms default; sanitize must clamp to 1 ms.
+        let clamped = IoUringConfig {
+            sq_thread_idle_ms: 0,
+            poll_budget_us: u32::MAX,
+        }
+        .sanitized();
+        assert_eq!(clamped.sq_thread_idle_ms, 1);
+        assert_eq!(clamped.poll_budget_us, MAX_POLL_BUDGET_US);
+
+        let huge = IoUringConfig {
+            sq_thread_idle_ms: u32::MAX,
+            poll_budget_us: 0,
+        }
+        .sanitized();
+        assert_eq!(huge.sq_thread_idle_ms, MAX_SQ_THREAD_IDLE_MS);
+        assert_eq!(huge.poll_budget_us, 0);
+        assert!(huge.is_valid());
+
+        assert!(
+            !IoUringConfig {
+                sq_thread_idle_ms: 0,
+                poll_budget_us: 150,
+            }
+            .is_valid()
+        );
     }
 }

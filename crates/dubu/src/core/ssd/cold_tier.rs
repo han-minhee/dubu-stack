@@ -10,6 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::direct_io::*;
 use super::pool_cache::*;
 
+/// Kernel `io_uring_params.sq_thread_idle` is expressed in **milliseconds**.
+/// `1` ms is the minimum non-zero value; `0` selects the kernel's 1000 ms default,
+/// which keeps an SQPOLL core awake longer and hurts APU PPT budgets.
+pub(crate) const DEFAULT_SQ_THREAD_IDLE_MS: u32 = 1;
+/// Maximum user-space busy-poll window before blocking in `IORING_ENTER_GETEVENTS`.
+pub(crate) const DEFAULT_POLL_BUDGET_US: u32 = 150;
+
 /// Platform storage backend classification for UMA zero-copy SSD streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AsyncBlockStoreBackend {
@@ -63,7 +70,10 @@ impl AsyncBlockStore {
         let (uring, backend) = {
             let iovecs = pool.registered_iovecs();
             let qd = (num_slots.max(8) * 2).min(256) as u32;
-            if let Some(ctx) = linux_uring::IoUringContext::new(qd, &iovecs, file.is_direct_io()) {
+            // dm-crypt device-mapper queues cannot service IOPOLL; keep O_DIRECT + fixed
+            // registered buffers (READ_FIXED) and drop IOPOLL proactively.
+            let allow_iopoll = file.is_direct_io() && !file.is_dm_crypt();
+            if let Some(ctx) = linux_uring::IoUringContext::new(qd, &iovecs, allow_iopoll) {
                 let b = ctx.backend();
                 (Some(Arc::new(ctx)), b)
             } else {
@@ -102,6 +112,60 @@ impl AsyncBlockStore {
             return !u.is_broken() && u.buffers_registered();
         }
         false
+    }
+
+    /// Whether the backing file sits on Linux `dm-crypt`.
+    pub fn is_dm_crypt(&self) -> bool {
+        self.file.is_dm_crypt()
+    }
+
+    /// Whether `O_DIRECT` (Linux) or `F_NOCACHE` (macOS) direct I/O is active.
+    pub fn direct_io_active(&self) -> bool {
+        self.file.is_direct_io()
+    }
+
+    pub fn io_uring_iopoll_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring {
+            return u.iopoll_enabled();
+        }
+        false
+    }
+
+    pub fn io_uring_sqpoll_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring {
+            return u.sqpoll_enabled();
+        }
+        false
+    }
+
+    pub fn registered_buffer_count(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring {
+            return if u.is_broken() {
+                0
+            } else {
+                u.registered_buffers_count()
+            };
+        }
+        0
+    }
+
+    pub fn sq_thread_idle_ms(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring {
+            return u.config().sq_thread_idle_ms;
+        }
+        DEFAULT_SQ_THREAD_IDLE_MS
+    }
+
+    pub fn poll_budget_us(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &self.uring {
+            return u.config().poll_budget_us;
+        }
+        DEFAULT_POLL_BUDGET_US
     }
 
     pub fn pool(&self) -> &Arc<FixedBufferPool> {
@@ -175,70 +239,125 @@ impl AsyncBlockStore {
         let bytes_read = Arc::clone(&self.bytes_read);
         let owned_ops = ops.to_vec();
         self.io.spawn_job(move || {
-            #[cfg(target_os = "linux")]
-            if let Some(u) = uring.as_ref()
-                && !u.is_broken()
-                && !owned_ops.is_empty()
-            {
-                let mut leases = Vec::with_capacity(owned_ops.len());
-                let mut reqs = Vec::with_capacity(owned_ops.len());
-                let mut all_acquired = true;
-                for op in &owned_ops {
-                    match pool.acquire(op.byte_len) {
-                        Ok(lease) => match pool.slot_ptr_for_lease(&lease) {
-                            Ok(ptr) => {
-                                reqs.push((
-                                    lease.slot,
-                                    op.offset,
-                                    op.byte_len,
-                                    ptr,
-                                    pool.slot_bytes(),
-                                ));
-                                leases.push(lease);
-                            }
-                            Err(_) => {
-                                let _ = pool.release(lease);
-                                all_acquired = false;
-                                break;
-                            }
-                        },
-                        Err(_) => {
-                            all_acquired = false;
-                            break;
-                        }
-                    }
-                }
-                if all_acquired {
-                    let (bfd, dfd) = file.raw_fds();
-                    if u.submit_reads_fixed(bfd, dfd, &reqs).is_ok() {
-                        let total_bytes: u64 = owned_ops.iter().map(|o| o.byte_len as u64).sum();
-                        reads_completed.fetch_add(owned_ops.len() as u64, Ordering::Relaxed);
-                        bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
-                        return leases.into_iter().map(Ok).collect();
-                    }
-                }
-                for lease in leases {
-                    let _ = pool.release(lease);
-                }
-            }
-
-            owned_ops
-                .into_iter()
-                .map(|op| {
-                    let lease = pool.acquire(op.byte_len)?;
-                    if let Err(err) =
-                        pool.fill_lease(&lease, |dst| file.read_block_at(op.offset, dst))?
-                    {
-                        let _ = pool.release(lease);
-                        return Err(CoreError::CacheError(err.to_string()));
-                    }
-                    reads_completed.fetch_add(1, Ordering::Relaxed);
-                    bytes_read.fetch_add(op.byte_len as u64, Ordering::Relaxed);
-                    Ok(lease)
-                })
-                .collect()
+            execute_batch_reads(
+                &file,
+                #[cfg(target_os = "linux")]
+                uring.as_ref(),
+                &pool,
+                &reads_completed,
+                &bytes_read,
+                &owned_ops,
+            )
+            .0
         })
     }
+
+    /// Synchronous batch read into [`FixedBufferPool`] leases on the caller thread,
+    /// returning `(results, used_io_uring)` so callers report the actual I/O path used.
+    pub fn read_batch_into_leases_with_path(
+        &self,
+        ops: &[BlockReadOp],
+    ) -> (Vec<Result<BufferLease>>, bool) {
+        execute_batch_reads(
+            &self.file,
+            #[cfg(target_os = "linux")]
+            self.uring.as_ref(),
+            &self.pool,
+            &self.reads_completed,
+            &self.bytes_read,
+            ops,
+        )
+    }
+
+    /// Synchronous batch read into [`FixedBufferPool`] leases on the caller thread.
+    ///
+    /// On Linux this issues `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED` (zero-copy into
+    /// 4 KiB-aligned pool slabs) and falls back to positional direct/buffered reads on failure.
+    /// On macOS it uses the `F_NOCACHE` aligned path. Exposed for the HAL cold-tier reader.
+    pub fn read_batch_into_leases(&self, ops: &[BlockReadOp]) -> Vec<Result<BufferLease>> {
+        self.read_batch_into_leases_with_path(ops).0
+    }
+}
+
+fn execute_batch_reads(
+    file: &Arc<DirectBlockFile>,
+    #[cfg(target_os = "linux")] uring: Option<&Arc<linux_uring::IoUringContext>>,
+    pool: &Arc<FixedBufferPool>,
+    reads_completed: &Arc<AtomicU64>,
+    bytes_read: &Arc<AtomicU64>,
+    owned_ops: &[BlockReadOp],
+) -> (Vec<Result<BufferLease>>, bool) {
+    #[cfg(target_os = "linux")]
+    if let Some(u) = uring
+        && !u.is_broken()
+        && !owned_ops.is_empty()
+    {
+        let mut leases = Vec::with_capacity(owned_ops.len());
+        let mut reqs = Vec::with_capacity(owned_ops.len());
+        let mut all_acquired = true;
+        for op in owned_ops {
+            match pool.acquire(op.byte_len) {
+                Ok(lease) => match pool.slot_ptr_for_lease(&lease) {
+                    Ok(ptr) => {
+                        reqs.push((lease.slot, op.offset, op.byte_len, ptr, pool.slot_bytes()));
+                        leases.push(lease);
+                    }
+                    Err(_) => {
+                        let _ = pool.release(lease);
+                        all_acquired = false;
+                        break;
+                    }
+                },
+                Err(_) => {
+                    all_acquired = false;
+                    break;
+                }
+            }
+        }
+        if all_acquired {
+            let (bfd, dfd) = file.raw_fds();
+            let (res, safe_to_release) = u.submit_reads_fixed_checked(bfd, dfd, &reqs);
+            if res.is_ok() {
+                let total_bytes: u64 = owned_ops.iter().map(|o| o.byte_len as u64).sum();
+                reads_completed.fetch_add(owned_ops.len() as u64, Ordering::Relaxed);
+                bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
+                return (leases.into_iter().map(Ok).collect(), true);
+            }
+            if !safe_to_release {
+                // Kernel may still hold in-flight DMA references to these slab slots; keep them
+                // quarantined (unreleased) so the pool cannot recycle them underneath the kernel.
+                let err_msg = res
+                    .err()
+                    .map_or_else(|| "io_uring undrained error".to_owned(), |e| e.to_string());
+                std::mem::forget(leases);
+                return (
+                    owned_ops
+                        .iter()
+                        .map(|_| Err(CoreError::CacheError(err_msg.clone())))
+                        .collect(),
+                    false,
+                );
+            }
+        }
+        for lease in leases {
+            let _ = pool.release(lease);
+        }
+    }
+
+    let results = owned_ops
+        .iter()
+        .map(|op| {
+            let lease = pool.acquire(op.byte_len)?;
+            if let Err(err) = pool.fill_lease(&lease, |dst| file.read_block_at(op.offset, dst))? {
+                let _ = pool.release(lease);
+                return Err(CoreError::CacheError(err.to_string()));
+            }
+            reads_completed.fetch_add(1, Ordering::Relaxed);
+            bytes_read.fetch_add(op.byte_len as u64, Ordering::Relaxed);
+            Ok(lease)
+        })
+        .collect();
+    (results, false)
 }
 
 /// Compact linear router predictor (`d_model x n_experts`) evaluated on layer `l-1` hidden states
