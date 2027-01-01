@@ -103,6 +103,18 @@ impl ModelFamilyRegistry {
             ),
             ("muse_glimmer", &["muse-glimmer"], "Muse Glimmer", llm),
             ("ling3", &["ling-3", "ling-3-3-flash"], "Ling 3", llm),
+            (
+                "llada3_live",
+                &["llada3-live", "llada_live", "llada3_live_text"],
+                "LLaDA 3.0 Live",
+                ModelCapabilityFlags { audio: true, ..llm },
+            ),
+            (
+                "fish_omni",
+                &["drama3", "drama-3", "fish_omni_text"],
+                "Fish Omni / Drama 3",
+                ModelCapabilityFlags { audio: true, ..llm },
+            ),
         ];
         for &(id, aliases, name, caps) in builtins_llm {
             reg.register(ModelFamilySpec {
@@ -122,12 +134,36 @@ impl ModelFamilyRegistry {
             ("krea2_turbo", &["krea2"][..], "Krea 2 Turbo"),
             ("magi2", &["magi-2"][..], "MAGI-2"),
             ("minimax_h3", &["minimax-h3"][..], "MiniMax H3"),
+            (
+                "dreamlite2",
+                &["dreamlite-2", "dreamlite2-mobile"][..],
+                "DreamLite2",
+            ),
         ] {
             reg.register(ModelFamilySpec {
                 canonical_id: id.to_owned(),
                 aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
                 display_name: name.to_owned(),
                 capabilities: diff,
+            });
+        }
+        let audio = ModelCapabilityFlags {
+            audio: true,
+            ..ModelCapabilityFlags::default()
+        };
+        for &(id, aliases, name) in &[
+            ("tinyasr", &["tiny-asr"][..], "TinyASR"),
+            (
+                "groova_music",
+                &["groova", "groova-music"][..],
+                "GroovaMusic",
+            ),
+        ] {
+            reg.register(ModelFamilySpec {
+                canonical_id: id.to_owned(),
+                aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+                display_name: name.to_owned(),
+                capabilities: audio,
             });
         }
         reg
@@ -176,6 +212,26 @@ mod tests {
         let h3 = reg.find_by_alias("minimax-h3").expect("minimax-h3 alias");
         assert!(h3.capabilities.diffusion);
         assert!(!h3.capabilities.prefix_cache);
+
+        let dl2 = reg.find_by_alias("dreamlite-2").expect("dreamlite2 alias");
+        assert!(dl2.capabilities.diffusion);
+        let ll = reg.find_by_alias("llada3-live").expect("llada3-live alias");
+        assert!(ll.capabilities.audio);
+        let d3 = reg.find_by_alias("drama3").expect("drama3 alias");
+        assert_eq!(d3.canonical_id, "fish_omni");
+        assert!(d3.capabilities.audio);
+        assert!(
+            reg.find_by_alias("tinyasr")
+                .expect("tinyasr")
+                .capabilities
+                .audio
+        );
+        assert!(
+            reg.find_by_alias("groova-music")
+                .expect("groova")
+                .capabilities
+                .audio
+        );
 
         reg.register(ModelFamilySpec {
             canonical_id: "future_arch_v1".into(),

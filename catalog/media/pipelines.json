@@ -1,11 +1,16 @@
 {
   "cohere_transcribe_2": ["cohere-transcribe-2.0", "speech-to-text"],
   "cohere_transcribe_2_nano": ["cohere-transcribe-2.0-nano", "speech-to-text"],
+  "drama_3_tts": ["drama-3", "text-to-speech"],
+  "dreamlite2_base": ["dreamlite2-base", "text-to-image", "image-to-image"],
+  "dreamlite2_mobile": ["dreamlite2-mobile", "text-to-image", "image-to-image"],
   "flux3_klein": ["flux-3-image-klein", "text-to-image", "image-to-image"],
   "flux3_klein_uncensored": ["flux-3-image-klein-uncensored", "text-to-image", "image-to-image"],
+  "groova_music": ["groova-music", "text-to-audio"],
   "krea2": ["krea-2-turbo-bf16", "text-to-image"],
   "krea2_uncensored": ["krea-2-turbo-uncensored", "text-to-image"],
   "libra_tts": ["libra-tts", "text-to-speech"],
+  "llada3_live": ["llada3-live", "text-to-speech", "speech-to-speech"],
   "ltx25_distilled": ["ltx-2.5-distilled", "text-to-video", "image-to-video"],
   "ltx25_distilled_uncensored": ["ltx-2.5-distilled-uncensored", "text-to-video", "image-to-video"],
   "magi2": ["magi-2", "text-to-video", "image-to-video"],
@@ -20,6 +25,7 @@
   "moss_image_sft_uncensored": ["moss-image-sft-uncensored", "text-to-image", "image-to-image"],
   "qwen_image_2_1_turbo": ["qwen-image-2.1-turbo", "text-to-image", "image-to-image"],
   "qwen_image_2_1_uncensored": ["qwen-image-2.1-uncensored", "text-to-image", "image-to-image"],
+  "tinyasr": ["tinyasr-en-ru-uk", "speech-to-text"],
   "wan22_ti2v_5b": ["wan2.2-ti2v-5b", "text-to-video", "image-to-video"],
   "zonos3_mini_tts": ["zonos3-mini", "text-to-speech"]
 }

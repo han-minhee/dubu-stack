@@ -1189,3 +1189,99 @@ async fn minimax_h3_multi_ref_and_fl2va_turntable() {
 
     service.shutdown();
 }
+
+#[test]
+fn multimodal_5models_workflows_and_validation() {
+    let workflows = catalog_media_dir().join("workflows");
+    let catalog = dubu_server::media::voices_catalog();
+    assert!(catalog["tts_models"].get("drama-3").is_some());
+    assert!(catalog["tts_models"].get("llada3-live").is_some());
+    assert!(catalog["stt_models"].get("tinyasr-en-ru-uk").is_some());
+    assert!(catalog["music_models"].get("groova-music").is_some());
+
+    let tts_drama = dubu_server::media::build_tts_workflow(
+        &workflows,
+        "drama-3",
+        "<|speaker:0|> [sighs] Hello!",
+        "speaker:0",
+        "en",
+        1.0,
+        None,
+        42,
+        None,
+        "dubu/tts/drama3_test",
+    )
+    .unwrap();
+    assert_eq!(
+        tts_drama["synth"]["class_type"],
+        json!("DubuDrama3Synthesize")
+    );
+
+    let tts_llada = dubu_server::media::build_tts_workflow(
+        &workflows,
+        "llada3-live",
+        "你好",
+        "llada_female",
+        "zh",
+        1.0,
+        None,
+        43,
+        None,
+        "dubu/tts/llada_test",
+    )
+    .unwrap();
+    assert_eq!(
+        tts_llada["synth"]["class_type"],
+        json!("DubuLLaDA3LiveSynthesize")
+    );
+
+    let stt_tiny = dubu_server::media::build_stt_workflow(
+        &workflows,
+        "tinyasr-en-ru-uk",
+        "sample.wav",
+        "en",
+        "transcribe",
+        "clean",
+        true,
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        stt_tiny["asr"]["class_type"],
+        json!("DubuTinyASRTranscribe")
+    );
+
+    let music = dubu_server::media::build_groova_music_workflow(
+        &workflows,
+        "acoustic folk ballad",
+        "[verse]\nHello world",
+        true,
+        42,
+        16,
+        2.0,
+        "dubu/music/test",
+    )
+    .unwrap();
+    assert_eq!(music["synth"]["inputs"]["cot"], json!(true));
+
+    let dl2 = dubu_server::media::build_dreamlite2_workflow(
+        &workflows,
+        "dreamlite2-mobile",
+        "a corgi astronaut",
+        "",
+        1024,
+        1024,
+        42,
+        4,
+        1.0,
+        1.0,
+        Some("ref.png"),
+        "dubu/dl2/test",
+    )
+    .unwrap();
+    assert_eq!(dl2["sampler"]["inputs"]["steps"], json!(4));
+    assert_eq!(
+        dl2["sampler"]["inputs"]["latent_image"],
+        json!(["ref_encode", 0])
+    );
+}

@@ -1386,6 +1386,366 @@
           "sha256": "7b20458a071231aaf32613b6fbc7945f28f34dbba4f295bb49bad56f5f66b57e"
         }
       ]
+    },
+    "tinyasr-en-ru-uk": {
+      "name": "TinyASR en-ru-uk INT4 Zipformer",
+      "modality": "stt",
+      "repo": "TelegramMessenger/TinyASR",
+      "revision": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "asr",
+          "repo": "TelegramMessenger/TinyASR",
+          "revision": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "path": "models/en-ru-uk.tzf.gz",
+          "target": "asr/tinyasr/en-ru-uk.tzf.gz",
+          "size": 33400935,
+          "sha256": "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53"
+        },
+        {
+          "role": "lid",
+          "repo": "TelegramMessenger/TinyASR",
+          "revision": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "path": "models/tinylid.bin.gz",
+          "target": "asr/tinyasr/tinylid.bin.gz",
+          "size": 3877996,
+          "sha256": "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876"
+        },
+        {
+          "role": "paragrapher",
+          "repo": "TelegramMessenger/TinyASR",
+          "revision": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "path": "models/tinypar.tpar.gz",
+          "target": "asr/tinyasr/tinypar.tpar.gz",
+          "size": 714826,
+          "sha256": "cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50"
+        },
+        {
+          "role": "vad",
+          "repo": "TelegramMessenger/TinyASR",
+          "revision": "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239",
+          "path": "models/silero_vad.onnx.gz",
+          "target": "asr/tinyasr/silero_vad.onnx.gz",
+          "size": 1936861,
+          "sha256": "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+        }
+      ]
+    },
+    "groova-music": {
+      "name": "GroovaMusic 48 kHz Song Producer",
+      "modality": "tts",
+      "repo": "inclusionAI/GroovaMusic",
+      "revision": "51f5abf61b1aacc19c25e210f2d915931224c577",
+      "license": "groovamusic-academic-research-license",
+      "files": [
+        {
+          "role": "backbone",
+          "repo": "inclusionAI/GroovaMusic",
+          "revision": "51f5abf61b1aacc19c25e210f2d915931224c577",
+          "path": "groova/model.safetensors",
+          "target": "audio/groova-music/groova/model.safetensors",
+          "size": 11926718704,
+          "sha256": "c324494bf8e9df856544b7a02f56df593c6d57677fc422bd0db09bacfb38acd6"
+        },
+        {
+          "role": "tokenizer",
+          "repo": "inclusionAI/GroovaMusic",
+          "revision": "51f5abf61b1aacc19c25e210f2d915931224c577",
+          "path": "groova/tokenizer.json",
+          "target": "audio/groova-music/groova/tokenizer.json",
+          "size": 11425601,
+          "sha256": "f74c773082ca10b1a3de414f50491886b7f380f4b9557c84ef6d777e09a252fe"
+        },
+        {
+          "role": "codec",
+          "repo": "inclusionAI/GroovaMusic",
+          "revision": "51f5abf61b1aacc19c25e210f2d915931224c577",
+          "path": "msvae/model.safetensors",
+          "target": "audio/groova-music/msvae/model.safetensors",
+          "size": 454412752,
+          "sha256": "4bed0c26ff52d8c0262a8988946e2b2bcb0fc574ad5464a3c329be9f694cc9de"
+        }
+      ]
+    },
+    "llada3-live": {
+      "name": "LLaDA3.0-Live Full-Duplex Speech-to-Speech",
+      "modality": "tts",
+      "repo": "inclusionAI/LLaDA3.0-Live",
+      "revision": "b084919936022d849b9405ed1f2bdbe54efb313f",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "role": "backbone",
+          "repo": "inclusionAI/LLaDA3.0-Live",
+          "revision": "b084919936022d849b9405ed1f2bdbe54efb313f",
+          "path": "thinker/model.safetensors",
+          "target": "tts/llada3-live/thinker/model.safetensors",
+          "size": 17084573056,
+          "sha256": "9d5763673ca1294a3f8bef503757e187ac946c5349253afe876206a76d9aff9e"
+        },
+        {
+          "role": "tokenizer",
+          "repo": "inclusionAI/LLaDA3.0-Live",
+          "revision": "b084919936022d849b9405ed1f2bdbe54efb313f",
+          "path": "thinker/tokenizer.json",
+          "target": "tts/llada3-live/thinker/tokenizer.json",
+          "size": 12217437,
+          "sha256": "2f2f3861f200979d6b857e2b1d98014e4905ac7fc0b320443ed3fe76a1cfb052"
+        },
+        {
+          "role": "codec",
+          "repo": "inclusionAI/LLaDA3.0-Live",
+          "revision": "b084919936022d849b9405ed1f2bdbe54efb313f",
+          "path": "talker/model.safetensors",
+          "target": "tts/llada3-live/talker/model.safetensors",
+          "size": 4974588948,
+          "sha256": "a26e94305c53343ce392ff1a4c4ed78a232a9c9fe5b0a2fe528d59bd98e3fc6d"
+        },
+        {
+          "role": "talker_tokenizer",
+          "repo": "inclusionAI/LLaDA3.0-Live",
+          "revision": "b084919936022d849b9405ed1f2bdbe54efb313f",
+          "path": "talker/tokenizer.json",
+          "target": "tts/llada3-live/talker/tokenizer.json",
+          "size": 11426530,
+          "sha256": "43a86d2f145e0dc888fc6d07fc8eca6734286e07e37f22bc000d4615113465e2"
+        }
+      ]
+    },
+    "drama-3": {
+      "name": "Fish Audio Drama 3 35B-A3B Multi-Speaker TTS",
+      "modality": "tts",
+      "repo": "fishaudio/drama-3",
+      "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+      "license": "fish-audio-community-license",
+      "files": [
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00001-of-00015.safetensors",
+          "target": "tts/drama-3/model-00001-of-00015.safetensors",
+          "size": 2862881576,
+          "sha256": "a1b7af15210d2eda2d75a2cf976295f80e345855b745b109aa3ce49d26a44497"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00002-of-00015.safetensors",
+          "target": "tts/drama-3/model-00002-of-00015.safetensors",
+          "size": 2628610248,
+          "sha256": "a95e113c6f32f8fcb23ecb618cd4384fad6358f3c0ac31cfbf352daf5370db94"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00003-of-00015.safetensors",
+          "target": "tts/drama-3/model-00003-of-00015.safetensors",
+          "size": 2628610224,
+          "sha256": "a34d0952d6369f5c73e6ae06138ef96bc6a3af9bb259c4e41425a33706cf5b68"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00004-of-00015.safetensors",
+          "target": "tts/drama-3/model-00004-of-00015.safetensors",
+          "size": 2628611792,
+          "sha256": "13ac368d87441a18752e424e485b711a115ea1084e3a18ab13276e73eedef8b4"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00005-of-00015.safetensors",
+          "target": "tts/drama-3/model-00005-of-00015.safetensors",
+          "size": 2641525264,
+          "sha256": "c432fa0dac97471f0d625bc67eb94fe084ca2e5ecd8865f457b751479b50e363"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00006-of-00015.safetensors",
+          "target": "tts/drama-3/model-00006-of-00015.safetensors",
+          "size": 2628614896,
+          "sha256": "661a31433747fa9d029632a61350ea9eb105bf7276d013ff0901b6a939fb2dcb"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00007-of-00015.safetensors",
+          "target": "tts/drama-3/model-00007-of-00015.safetensors",
+          "size": 2628614880,
+          "sha256": "4a7574b5c238f424b37aa945a736da1994a26bd38b86bf3ec4abf524c0969cc8"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00008-of-00015.safetensors",
+          "target": "tts/drama-3/model-00008-of-00015.safetensors",
+          "size": 2628614888,
+          "sha256": "7fac6d1e899939eb03c9cf28a33b0bfd9c7a599298662f26d9a59d64c96d007f"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00009-of-00015.safetensors",
+          "target": "tts/drama-3/model-00009-of-00015.safetensors",
+          "size": 2641525264,
+          "sha256": "fcf1313744ea5978e363b2bb49c3b66748d886d79f3ec102f4346a462385de4b"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00010-of-00015.safetensors",
+          "target": "tts/drama-3/model-00010-of-00015.safetensors",
+          "size": 2628614896,
+          "sha256": "6db3f7cd9d49806ae4f17b6f6d17a0c8dd9686aee57728da1b50ec0c6139a629"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00011-of-00015.safetensors",
+          "target": "tts/drama-3/model-00011-of-00015.safetensors",
+          "size": 2628614880,
+          "sha256": "a9027ef4db30bb1875bd2bc93b80bae785c5943807efe63bf09834b66e49fc16"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00012-of-00015.safetensors",
+          "target": "tts/drama-3/model-00012-of-00015.safetensors",
+          "size": 2628614888,
+          "sha256": "c16fea955e973010064ff7bc907a6fa67821956e0de23f74807c31fb48339f3a"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00013-of-00015.safetensors",
+          "target": "tts/drama-3/model-00013-of-00015.safetensors",
+          "size": 2641525264,
+          "sha256": "64861c8e1ee13a0cbb5ec9431f402cee33edcbcbc744ff63091fe3a997f0da19"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00014-of-00015.safetensors",
+          "target": "tts/drama-3/model-00014-of-00015.safetensors",
+          "size": 3749111392,
+          "sha256": "ba5319475a6258984143b69af8380f166df8179af90378f2f4e02694cad87baf"
+        },
+        {
+          "role": "backbone",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "model-00015-of-00015.safetensors",
+          "target": "tts/drama-3/model-00015-of-00015.safetensors",
+          "size": 1409461016,
+          "sha256": "1e2ddf01c1be73fb19f3022c28e90d24e730c1bc759e5de78083afb39aab3fb7"
+        },
+        {
+          "role": "codec",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "codec.pth",
+          "target": "tts/drama-3/codec.pth",
+          "size": 1871099728,
+          "sha256": "74fc41c5a7151c6f350af8bd7e5d6e3accfcc7f3dfbfac23afd35af07052bb2f"
+        },
+        {
+          "role": "tokenizer",
+          "repo": "fishaudio/drama-3",
+          "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
+          "path": "tokenizer.json",
+          "target": "tts/drama-3/tokenizer.json",
+          "size": 20791070,
+          "sha256": "0e9b9db76b2f0389b04b6ef057a2ac3b89100b7e96f2dd7034d19580a09654d6"
+        }
+      ]
+    },
+    "dreamlite2-base": {
+      "name": "ByteDance DreamLite2 Base",
+      "modality": "image",
+      "repo": "ByteDance/DreamLite2",
+      "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+      "license": "CC-BY-NC-4.0",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "ByteDance/DreamLite2",
+          "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+          "path": "DreamLite2-base/transformer/diffusion_pytorch_model.safetensors",
+          "target": "diffusion_models/dreamlite2_base_transformer.safetensors",
+          "size": 1548610752,
+          "sha256": "61c29353a0789cee962cc7f5c8acc0d0420269f8f234eb456225fa635377cbc5"
+        },
+        {
+          "role": "clip",
+          "repo": "ByteDance/DreamLite2",
+          "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+          "path": "DreamLite2-base/text_encoder/model.safetensors",
+          "target": "text_encoders/dreamlite2_qwen35_text_encoder.safetensors",
+          "size": 1746942600,
+          "sha256": "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"
+        },
+        {
+          "role": "vae",
+          "repo": "ByteDance/DreamLite2",
+          "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+          "path": "DreamLite2-base/vae/diffusion_pytorch_model.safetensors",
+          "target": "vae/dreamlite2_taef2.safetensors",
+          "size": 10723524,
+          "sha256": "701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a"
+        }
+      ]
+    },
+    "dreamlite2-mobile": {
+      "name": "ByteDance DreamLite2 Mobile (4-step CFG-free)",
+      "modality": "image",
+      "repo": "ByteDance/DreamLite2",
+      "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+      "license": "CC-BY-NC-4.0",
+      "files": [
+        {
+          "role": "diffusion",
+          "repo": "ByteDance/DreamLite2",
+          "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+          "path": "DreamLite2-mobile/transformer/diffusion_pytorch_model.safetensors",
+          "target": "diffusion_models/dreamlite2_mobile_transformer.safetensors",
+          "size": 774338672,
+          "sha256": "f6c937379abffbf966cef8a56665aa27aa4d34a76ea6916d72f3aa2072e109c7"
+        },
+        {
+          "role": "clip",
+          "repo": "ByteDance/DreamLite2",
+          "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+          "path": "DreamLite2-mobile/text_encoder/model.safetensors",
+          "target": "text_encoders/dreamlite2_qwen35_text_encoder.safetensors",
+          "size": 1746942600,
+          "sha256": "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"
+        },
+        {
+          "role": "vae",
+          "repo": "ByteDance/DreamLite2",
+          "revision": "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+          "path": "DreamLite2-mobile/vae/diffusion_pytorch_model.safetensors",
+          "target": "vae/dreamlite2_taef2.safetensors",
+          "size": 10723524,
+          "sha256": "701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a"
+        }
+      ]
     }
   }
 }

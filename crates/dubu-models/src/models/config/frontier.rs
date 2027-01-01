@@ -358,6 +358,98 @@ pub struct FrontierConfig {
     pub ernie55: Ernie55Config,
     pub nemochonk: NemoChonkConfig,
     pub ling3: Ling3Config,
+    pub llada3_live: Llada3LiveConfig,
+    pub fish_omni: FishOmniConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Llada3LiveConfig {
+    pub layer_group_size: usize,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub short_conv_kernel_size: usize,
+    pub kda_lower_bound: f32,
+    pub no_kda_lora: bool,
+    pub kda_safe_gate: bool,
+    pub n_group: usize,
+    pub topk_group: usize,
+    pub routed_scaling_factor: f32,
+    pub first_k_dense_replace: usize,
+    pub mask_token_id: u32,
+    pub self_spec_block_size: usize,
+    pub bidirectional_preview: bool,
+}
+
+impl Default for Llada3LiveConfig {
+    fn default() -> Self {
+        Self {
+            layer_group_size: 4,
+            q_lora_rank: 256,
+            kv_lora_rank: 512,
+            qk_nope_head_dim: 128,
+            qk_rope_head_dim: 64,
+            v_head_dim: 128,
+            short_conv_kernel_size: 4,
+            kda_lower_bound: -5.0,
+            no_kda_lora: true,
+            kda_safe_gate: true,
+            n_group: 8,
+            topk_group: 4,
+            routed_scaling_factor: 2.5,
+            first_k_dense_replace: 1,
+            mask_token_id: 156894,
+            self_spec_block_size: 8,
+            bidirectional_preview: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FishOmniConfig {
+    pub linear_conv_kernel_dim: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_value_head_dim: usize,
+    pub layernorm_zero_centered_gamma: bool,
+    pub attn_output_gate: bool,
+    pub partial_rotary_factor: f32,
+    pub shared_expert_gate: bool,
+    pub fp8_block_size: [usize; 2],
+    pub semantic_start_token_id: u32,
+    pub semantic_end_token_id: u32,
+    pub audio_pad_token_id: u32,
+    pub num_codebooks: usize,
+    pub shared_enrichment_layers: usize,
+    pub codebook_vocab_size: usize,
+}
+
+impl Default for FishOmniConfig {
+    fn default() -> Self {
+        Self {
+            linear_conv_kernel_dim: 4,
+            linear_key_head_dim: 128,
+            linear_num_key_heads: 16,
+            linear_num_value_heads: 32,
+            linear_value_head_dim: 128,
+            layernorm_zero_centered_gamma: true,
+            attn_output_gate: true,
+            partial_rotary_factor: 0.25,
+            shared_expert_gate: true,
+            fp8_block_size: [128, 128],
+            semantic_start_token_id: 248099,
+            semantic_end_token_id: 252194,
+            audio_pad_token_id: 248076,
+            num_codebooks: 10,
+            shared_enrichment_layers: 4,
+            codebook_vocab_size: 4096,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

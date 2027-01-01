@@ -248,6 +248,16 @@ impl ModelConfig {
                 model_type.to_ascii_lowercase().as_str(),
                 "bailing_moe_v3_vl" | "bailing_moe_v3" | "bailing_hybrid" | "ling3"
             );
+        let is_llada3_live = arch_name.to_ascii_lowercase().contains("llada3live")
+            || matches!(
+                model_type.to_ascii_lowercase().as_str(),
+                "llada3_live" | "llada3_live_thinker" | "llada3_live_text" | "llada_live"
+            );
+        let is_fish_omni = arch_name.to_ascii_lowercase().contains("fishomni")
+            || matches!(
+                model_type.to_ascii_lowercase().as_str(),
+                "fish_omni" | "fish_omni_text" | "drama3" | "drama-3"
+            );
         let is_minimax = arch_name.to_ascii_lowercase().contains("minimaxm3")
             || tc.get("sparse_attention_config").is_some();
         if !is_minimax
@@ -257,6 +267,8 @@ impl ModelConfig {
             && !is_deepseek41
             && !is_hy4_flash
             && !is_ling3
+            && !is_llada3_live
+            && !is_fish_omni
         {
             return Err(ModelError::Unsupported(format!(
                 "HF config.json architecture '{arch_name}' (model_type '{model_type}') is not supported by from_hf_dir"
@@ -278,6 +290,183 @@ impl ModelConfig {
         let b = |key: &str, default: bool| -> bool {
             tc.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
         };
+
+        if is_llada3_live {
+            let tc_eff = root
+                .get("thinker_config")
+                .and_then(|t| t.get("text_config"))
+                .unwrap_or(tc);
+            let lu = |key: &str, default: usize| -> usize {
+                tc_eff
+                    .get(key)
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(default)
+            };
+            let lf = |key: &str, default: f32| -> f32 {
+                tc_eff
+                    .get(key)
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(default)
+            };
+            let lb = |key: &str, default: bool| -> bool {
+                tc_eff.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+            };
+            let self_spec = tc_eff.get("self_spec_config");
+            let qk_rope = lu("qk_rope_head_dim", 64);
+            let moe_inter = lu("moe_intermediate_size", 512);
+            return Ok(Self {
+                arch: ModelArch::Llada3Live,
+                n_layers: lu("num_hidden_layers", 24),
+                hidden_size: lu("hidden_size", 1536),
+                intermediate_size: lu("intermediate_size", 4608),
+                expert_intermediate_size: moe_inter,
+                n_heads: lu("num_attention_heads", 16),
+                n_kv_heads: lu("num_key_value_heads", 16),
+                head_dim: lu("head_dim", 128),
+                vocab_size: lu("vocab_size", 157248),
+                max_context_len: lu("max_position_embeddings", 262144),
+                rms_norm_eps: lf("rms_norm_eps", 1e-6),
+                rope_theta: lf("rope_theta", 6_000_000.0),
+                rope_neox: false,
+                tie_word_embeddings: lb("tie_word_embeddings", false),
+                has_qkv_bias: lb("use_qkv_bias", false),
+                has_qk_norm: lb("use_qk_norm", true),
+                n_experts: lu("num_experts", 128),
+                n_experts_used: lu("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim: qk_rope,
+                    n_layer_dense_lead: lu("first_k_dense_replace", 1),
+                    shared_intermediate_size: lu("moe_shared_expert_intermediate_size", moe_inter),
+                    expert_gating_sigmoid: true,
+                    expert_weights_scale: lf("routed_scaling_factor", 2.5),
+                    expert_weights_norm: lb("norm_topk_prob", true),
+                    has_shared_expert: true,
+                    shared_expert_gated: false,
+                    ffn_activation: FfnActivation::SwiGlu,
+                    llada3_live: Llada3LiveConfig {
+                        layer_group_size: lu("layer_group_size", 4),
+                        q_lora_rank: lu("q_lora_rank", 256),
+                        kv_lora_rank: lu("kv_lora_rank", 512),
+                        qk_nope_head_dim: lu("qk_nope_head_dim", 128),
+                        qk_rope_head_dim: qk_rope,
+                        v_head_dim: lu("v_head_dim", 128),
+                        short_conv_kernel_size: lu("short_conv_kernel_size", 4),
+                        kda_lower_bound: lf("kda_lower_bound", -5.0),
+                        no_kda_lora: lb("no_kda_lora", true),
+                        kda_safe_gate: lb("kda_safe_gate", true),
+                        n_group: lu("n_group", 8),
+                        topk_group: lu("topk_group", 4),
+                        routed_scaling_factor: lf("routed_scaling_factor", 2.5),
+                        first_k_dense_replace: lu("first_k_dense_replace", 1),
+                        mask_token_id: lu("mask_token_id", 156894) as u32,
+                        self_spec_block_size: self_spec
+                            .and_then(|s| s.get("block_size"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(8) as usize,
+                        bidirectional_preview: self_spec
+                            .and_then(|s| s.get("bidirectional_preview"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+
+        if is_fish_omni {
+            let ad = root.get("audio_decoder_config");
+            let qcfg = root.get("quantization_config");
+            let head_dim = u("head_dim", 256);
+            let partial_rotary = tc
+                .get("rope_parameters")
+                .and_then(|r| r.get("partial_rotary_factor"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.25) as f32;
+            let rope_theta = tc
+                .get("rope_parameters")
+                .and_then(|r| r.get("rope_theta"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(10_000_000.0) as f32;
+            let fp8_bs = qcfg
+                .and_then(|q| q.get("weight_block_size"))
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    [
+                        a.first().and_then(|x| x.as_u64()).unwrap_or(128) as usize,
+                        a.get(1).and_then(|x| x.as_u64()).unwrap_or(128) as usize,
+                    ]
+                })
+                .unwrap_or([128, 128]);
+            return Ok(Self {
+                arch: ModelArch::FishOmni,
+                n_layers: u("num_hidden_layers", 40),
+                hidden_size: u("hidden_size", 2048),
+                intermediate_size: u("intermediate_size", 512),
+                expert_intermediate_size: u("moe_intermediate_size", 512),
+                n_heads: u("num_attention_heads", 16),
+                n_kv_heads: u("num_key_value_heads", 2),
+                head_dim,
+                vocab_size: u("vocab_size", 252288),
+                max_context_len: u("max_position_embeddings", 262144),
+                rms_norm_eps: f("rms_norm_eps", 1e-6),
+                rope_theta,
+                rope_neox: false,
+                tie_word_embeddings: b("tie_word_embeddings", false),
+                has_qkv_bias: b("attention_bias", false),
+                has_qk_norm: b("use_qk_norm", true),
+                n_experts: u("num_experts", 256),
+                n_experts_used: u("num_experts_per_tok", 8),
+                frontier: FrontierConfig {
+                    rope_dim: ((head_dim as f32) * partial_rotary).round() as usize,
+                    shared_intermediate_size: u("shared_expert_intermediate_size", 512),
+                    has_shared_expert: true,
+                    shared_expert_gated: b("shared_expert_gate", true),
+                    ffn_activation: FfnActivation::SwiGlu,
+                    fish_omni: FishOmniConfig {
+                        linear_conv_kernel_dim: u("linear_conv_kernel_dim", 4),
+                        linear_key_head_dim: u("linear_key_head_dim", 128),
+                        linear_num_key_heads: u("linear_num_key_heads", 16),
+                        linear_num_value_heads: u("linear_num_value_heads", 32),
+                        linear_value_head_dim: u("linear_value_head_dim", 128),
+                        layernorm_zero_centered_gamma: b("layernorm_zero_centered_gamma", true),
+                        attn_output_gate: b("attn_output_gate", true),
+                        partial_rotary_factor: partial_rotary,
+                        shared_expert_gate: b("shared_expert_gate", true),
+                        fp8_block_size: fp8_bs,
+                        semantic_start_token_id: root
+                            .get("semantic_start_token_id")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(248099)
+                            as u32,
+                        semantic_end_token_id: root
+                            .get("semantic_end_token_id")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(252194)
+                            as u32,
+                        audio_pad_token_id: root
+                            .get("audio_pad_token_id")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(248076) as u32,
+                        num_codebooks: ad
+                            .and_then(|a| a.get("num_codebooks"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(10) as usize,
+                        shared_enrichment_layers: ad
+                            .and_then(|a| a.get("shared_enrichment_layers"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(4)
+                            as usize,
+                        codebook_vocab_size: ad
+                            .and_then(|a| a.get("vocab_size"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(4096) as usize,
+                    },
+                    ..Default::default()
+                },
+            });
+        }
 
         if is_ling3 {
             let n_layers = u("num_hidden_layers", 72);
