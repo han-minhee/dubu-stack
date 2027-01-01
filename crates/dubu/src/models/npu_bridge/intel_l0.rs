@@ -378,7 +378,7 @@ mod tests {
         );
 
         let mut list = valid_command_list();
-        list.usm_address = u64::MAX & !0xfff;
+        list.usm_address = !0xfff;
         assert_eq!(
             plan_intel_l0_direct_graph(5376, 4096, &list, &valid_fence(), true).unwrap_err(),
             IntelL0FallbackReason::UsmOverflow

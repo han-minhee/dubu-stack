@@ -1871,7 +1871,7 @@ fn gpu_w2_5_dit_benchmark() {
             query_norm: dref.create_f32(&vec![1.0; cfg.head_dim]),
             key_norm: dref.create_f32(&vec![1.0; cfg.head_dim]),
         };
-        let single_pool = vec![make_blk(0xA1_0000), make_blk(0xA2_0000)];
+        let single_pool = [make_blk(0xA1_0000), make_blk(0xA2_0000)];
         let gemm = GpuGemmScratch::new(dref, total, d.max(mlp), 2 * mlp);
         let joint_init = dref.create_f32(&vec![0.05; total * d]);
         let joint = dref.create_f32(&vec![0.05; total * d]);
