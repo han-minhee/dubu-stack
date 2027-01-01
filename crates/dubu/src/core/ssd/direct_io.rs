@@ -609,6 +609,10 @@ impl DirectFileReader {
                         self.disable_direct();
                     }
                     if !safe_to_reuse {
+                        // Quarantine the slab so dropping the reader cannot free memory
+                        // still targeted by outstanding kernel O_DIRECT reads.
+                        let leaked = std::mem::replace(slab, AlignedBuf::new(0));
+                        std::mem::forget(leaked);
                         return Err(err);
                     }
                     // Fall back cleanly to buffered positional reads for every uncompleted span.

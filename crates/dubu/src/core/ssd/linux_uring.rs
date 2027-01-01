@@ -853,7 +853,14 @@ impl IoUringContext {
                         continue;
                     }
                     // Drain any already-submitted CQEs before declaring buffer safety.
-                    let outstanding = submitted_count.saturating_sub(to_submit + completed);
+                    // Under SQPOLL the kernel thread can consume published SQEs
+                    // independently of `io_uring_enter`, so do not subtract `to_submit`
+                    // on syscall failure.
+                    let outstanding = if is_sqpoll {
+                        submitted_count.saturating_sub(completed)
+                    } else {
+                        submitted_count.saturating_sub(to_submit + completed)
+                    };
                     let mut drained_ok = outstanding == 0;
                     if outstanding > 0 {
                         let mut drain_rem = outstanding;
