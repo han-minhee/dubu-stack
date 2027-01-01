@@ -8,6 +8,7 @@ pub mod error;
 pub mod lane;
 pub mod onnx_proto;
 pub mod plugin;
+pub mod power_governor;
 pub mod probe;
 pub mod registry;
 pub mod subgraph;
@@ -44,6 +45,13 @@ pub use plugin::{
     DubuAccelV1Info, DubuAccelV1Ops, DynamicPluginExecutor, DynamicPluginProvider,
     default_plugin_dir, discover_plugin_paths, load_discovered_plugins, validate_v1_info,
     validate_v1_ops,
+};
+pub use power_governor::{
+    AdaptiveBackoff, BackoffTier, LinuxSysfsAmdReader, PPT_SAMPLE_INTERVAL_DEFAULT_MS,
+    PPT_SAMPLE_INTERVAL_MAX_MS, PPT_SAMPLE_INTERVAL_MIN_MS, PptGovernor, PptGovernorConfig,
+    PptGovernorState, PptTelemetrySample, PptThrottleDecision, TIER0_MAX_WAIT, TIER1_MAX_WAIT,
+    TelemetryReader, WaitPkgCaps, adaptive_wait_step, parse_amd_dpm_clock_mhz,
+    parse_amd_smi_metrics, wait_until,
 };
 pub use probe::{
     classify_amd_xdna_hint, classify_amd_xdna_pci_id, classify_intel_npu_hint,
