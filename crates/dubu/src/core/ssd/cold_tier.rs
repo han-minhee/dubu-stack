@@ -248,15 +248,16 @@ impl AsyncBlockStore {
                 &bytes_read,
                 &owned_ops,
             )
+            .0
         })
     }
 
-    /// Synchronous batch read into [`FixedBufferPool`] leases on the caller thread.
-    ///
-    /// On Linux this issues `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED` (zero-copy into
-    /// 4 KiB-aligned pool slabs) and falls back to positional direct/buffered reads on failure.
-    /// On macOS it uses the `F_NOCACHE` aligned path. Exposed for the HAL cold-tier reader.
-    pub fn read_batch_into_leases(&self, ops: &[BlockReadOp]) -> Vec<Result<BufferLease>> {
+    /// Synchronous batch read into [`FixedBufferPool`] leases on the caller thread,
+    /// returning `(results, used_io_uring)` so callers report the actual I/O path used.
+    pub fn read_batch_into_leases_with_path(
+        &self,
+        ops: &[BlockReadOp],
+    ) -> (Vec<Result<BufferLease>>, bool) {
         execute_batch_reads(
             &self.file,
             #[cfg(target_os = "linux")]
@@ -267,6 +268,15 @@ impl AsyncBlockStore {
             ops,
         )
     }
+
+    /// Synchronous batch read into [`FixedBufferPool`] leases on the caller thread.
+    ///
+    /// On Linux this issues `IORING_REGISTER_BUFFERS` + `IORING_OP_READ_FIXED` (zero-copy into
+    /// 4 KiB-aligned pool slabs) and falls back to positional direct/buffered reads on failure.
+    /// On macOS it uses the `F_NOCACHE` aligned path. Exposed for the HAL cold-tier reader.
+    pub fn read_batch_into_leases(&self, ops: &[BlockReadOp]) -> Vec<Result<BufferLease>> {
+        self.read_batch_into_leases_with_path(ops).0
+    }
 }
 
 fn execute_batch_reads(
@@ -276,7 +286,7 @@ fn execute_batch_reads(
     reads_completed: &Arc<AtomicU64>,
     bytes_read: &Arc<AtomicU64>,
     owned_ops: &[BlockReadOp],
-) -> Vec<Result<BufferLease>> {
+) -> (Vec<Result<BufferLease>>, bool) {
     #[cfg(target_os = "linux")]
     if let Some(u) = uring
         && !u.is_broken()
@@ -306,11 +316,27 @@ fn execute_batch_reads(
         }
         if all_acquired {
             let (bfd, dfd) = file.raw_fds();
-            if u.submit_reads_fixed(bfd, dfd, &reqs).is_ok() {
+            let (res, safe_to_release) = u.submit_reads_fixed_checked(bfd, dfd, &reqs);
+            if res.is_ok() {
                 let total_bytes: u64 = owned_ops.iter().map(|o| o.byte_len as u64).sum();
                 reads_completed.fetch_add(owned_ops.len() as u64, Ordering::Relaxed);
                 bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
-                return leases.into_iter().map(Ok).collect();
+                return (leases.into_iter().map(Ok).collect(), true);
+            }
+            if !safe_to_release {
+                // Kernel may still hold in-flight DMA references to these slab slots; keep them
+                // quarantined (unreleased) so the pool cannot recycle them underneath the kernel.
+                let err_msg = res
+                    .err()
+                    .map_or_else(|| "io_uring undrained error".to_owned(), |e| e.to_string());
+                std::mem::forget(leases);
+                return (
+                    owned_ops
+                        .iter()
+                        .map(|_| Err(CoreError::CacheError(err_msg.clone())))
+                        .collect(),
+                    false,
+                );
             }
         }
         for lease in leases {
@@ -318,7 +344,7 @@ fn execute_batch_reads(
         }
     }
 
-    owned_ops
+    let results = owned_ops
         .iter()
         .map(|op| {
             let lease = pool.acquire(op.byte_len)?;
@@ -330,7 +356,8 @@ fn execute_batch_reads(
             bytes_read.fetch_add(op.byte_len as u64, Ordering::Relaxed);
             Ok(lease)
         })
-        .collect()
+        .collect();
+    (results, false)
 }
 
 /// Compact linear router predictor (`d_model x n_experts`) evaluated on layer `l-1` hidden states

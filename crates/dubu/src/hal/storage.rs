@@ -286,25 +286,42 @@ impl ColdTierDirectReader {
         ops: &[BlockReadOp],
     ) -> Result<(Vec<BufferLease>, StoragePathKind), HalError> {
         self.validate_batch(ops)?;
-        let results = self.store.read_batch_into_leases(ops);
+        let (results, used_io_uring) = self.store.read_batch_into_leases_with_path(ops);
         let mut leases = Vec::with_capacity(results.len());
         let mut total_bytes = 0u64;
+        let mut first_err: Option<HalError> = None;
         for res in results {
             match res {
                 Ok(lease) => {
-                    total_bytes = total_bytes.saturating_add(lease.len as u64);
-                    leases.push(lease);
+                    if first_err.is_some() {
+                        let _ = self.store.pool().release(lease);
+                    } else {
+                        total_bytes = total_bytes.saturating_add(lease.len as u64);
+                        leases.push(lease);
+                    }
                 }
                 Err(err) => {
-                    for lease in leases {
-                        let _ = self.store.pool().release(lease);
+                    if first_err.is_none() {
+                        first_err = Some(HalError::Io(err.to_string()));
                     }
-                    return Err(HalError::Io(err.to_string()));
                 }
             }
         }
+        if let Some(err) = first_err {
+            for lease in leases {
+                let _ = self.store.pool().release(lease);
+            }
+            return Err(err);
+        }
         self.bytes_read.fetch_add(total_bytes, Ordering::Relaxed);
-        Ok((leases, self.active_path_kind()))
+        let path_used = if used_io_uring {
+            StoragePathKind::LinuxIoUringFixed
+        } else if self.store.direct_io_active() {
+            StoragePathKind::DirectIo
+        } else {
+            StoragePathKind::BufferedPageCache
+        };
+        Ok((leases, path_used))
     }
 
     /// Read a batch of 4 KiB blocks at `offsets`, using `io_uring` `READ_FIXED` into
@@ -757,7 +774,7 @@ mod tests {
             FILE_BYTES,
             ITERS,
             WARMUP_ITERS,
-            reader.probe_report().iopoll_enabled,
+            path_kind,
             path_kind,
             probe.dm_crypt_detected,
             probe.iopoll_enabled,

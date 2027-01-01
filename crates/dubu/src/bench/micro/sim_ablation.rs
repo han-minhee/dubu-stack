@@ -13,7 +13,17 @@ pub fn run_sim_ablations(seed: u64, json: bool) -> Result<AblationReport> {
     }
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let cache_policy = run_cache_policy_ablation(seed);
+        if !cache_policy.provenance.is_simulated() {
+            bail!("cache-policy report lost ProvenanceTag::Simulated quarantine marker");
+        }
+        let payload = serde_json::json!({
+            "seed": report.seed,
+            "provenance": report.provenance,
+            "results": report.results,
+            "cache_policy": cache_policy,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         println!(
             "[SIMULATED seed={} — quarantined from physical planner]",

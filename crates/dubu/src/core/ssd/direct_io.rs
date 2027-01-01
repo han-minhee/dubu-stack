@@ -7,7 +7,7 @@ use super::linux_uring;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::core::dtype::align_up;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::alloc::{Layout, dealloc, handle_alloc_error};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -45,7 +45,8 @@ impl AlignedBuf {
         }
         let layout = Layout::from_size_align(cap, DIRECT_ALIGN_BYTES).expect("valid 4KiB layout");
         // SAFETY: `cap > 0` and alignment is a power of two (`DIRECT_ALIGN_BYTES`).
-        let raw = unsafe { alloc(layout) };
+        // `alloc_zeroed` guarantees all bytes are initialized before `as_mut_slice` exposes them.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
@@ -74,7 +75,11 @@ impl Drop for AlignedBuf {
 /// Cross-platform positional exact read (`pread` / `SeekRead`).
 pub fn pread_exact(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
     while !dst.is_empty() {
-        let n = pread_once(file, offset, dst)?;
+        let n = match pread_once(file, offset, dst) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -90,7 +95,11 @@ pub fn pread_exact(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::Resu
 /// Cross-platform positional exact write (`pwrite` / `SeekWrite`).
 pub fn pwrite_all(file: &File, mut offset: u64, mut src: &[u8]) -> io::Result<()> {
     while !src.is_empty() {
-        let n = pwrite_once(file, offset, src)?;
+        let n = match pwrite_once(file, offset, src) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -682,7 +691,11 @@ pub(super) fn read_direct_aligned_file(
     let buf = scratch.as_mut_slice();
     let mut filled = 0usize;
     while filled < needed_end {
-        let n = file.read_at(&mut buf[filled..], aligned_off + filled as u64)?;
+        let n = match file.read_at(&mut buf[filled..], aligned_off + filled as u64) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -823,17 +836,16 @@ impl DirectBlockFile {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.direct_active.load(Ordering::Relaxed)
             && offset.is_multiple_of(DIRECT_ALIGN_BYTES as u64)
+            && src.len().is_multiple_of(DIRECT_ALIGN_BYTES)
         {
             #[cfg(target_os = "linux")]
             let direct_file = self.direct.as_deref();
             #[cfg(target_os = "macos")]
             let direct_file = Some(self.buffered.as_ref());
             if let Some(direct_file) = direct_file {
-                let aligned_len = align_up(src.len(), DIRECT_ALIGN_BYTES);
-                let mut scratch = AlignedBuf::new(aligned_len);
+                let mut scratch = AlignedBuf::new(src.len());
                 let buf = scratch.as_mut_slice();
-                buf[..src.len()].copy_from_slice(src);
-                buf[src.len()..].fill(0);
+                buf.copy_from_slice(src);
                 match pwrite_all(direct_file, offset, buf) {
                     Ok(()) => return Ok(()),
                     Err(err) if err.raw_os_error() == Some(22) => {

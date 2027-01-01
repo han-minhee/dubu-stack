@@ -395,8 +395,9 @@ impl S3FifoPolicy {
             self.stats.protected_skips += 1;
             return None;
         }
-        let attempts = self.small.len();
-        for _ in 0..attempts {
+        let mut attempts = self.small.len();
+        while attempts > 0 {
+            attempts -= 1;
             let key = self.small.pop_front()?;
             let Some(entry) = self.entries.get(&key).copied() else {
                 continue;
@@ -411,19 +412,22 @@ impl S3FifoPolicy {
                 self.entries.remove(&key);
                 let mut promoted = entry;
                 promoted.freq = 0;
-                if self.main.len() >= self.main_cap {
-                    let _ = self.evict_from_main();
-                }
+                let main_victim = if self.main.len() >= self.main_cap {
+                    self.evict_from_main()
+                } else {
+                    None
+                };
                 if self.main.len() < self.main_cap {
                     self.entries.insert(key, promoted);
                     self.main.push_back(key);
                     self.stats.small_promotions += 1;
-                    return Some(S3FifoEviction {
-                        key,
-                        from_main: false,
-                        promoted_to_main: true,
-                        inserted_into_ghost: false,
-                    });
+                    // Never report a promoted (still-resident) key as evicted.
+                    // If Main evicted a victim to make room, return that actual victim;
+                    // otherwise Main had free capacity, so continue until a slot is freed.
+                    if let Some(ev) = main_victim {
+                        return Some(ev);
+                    }
+                    continue;
                 }
                 // Main could not free a slot (all protected): evict permanently below.
             } else {
@@ -677,5 +681,37 @@ mod tests {
         assert!(!policy.contains(5));
         assert_eq!(policy.stats().rejected_inserts, 1);
         assert_eq!(policy.len(), 4);
+    }
+
+    #[test]
+    fn s3fifo_evict_one_never_reports_promoted_key_as_evicted() {
+        // Free Main capacity: Small entry 1 (freq=1) promotes to Main, Small entry 2 is evicted.
+        let mut policy = S3FifoPolicy::with_config(4, 0.5, false, 0);
+        policy.access(1, S3FifoMetaFlags::NONE);
+        policy.access(1, S3FifoMetaFlags::NONE); // freq=1 -> promotes
+        policy.access(2, S3FifoMetaFlags::NONE); // freq=0 -> actual victim
+        let ev = policy
+            .evict_one()
+            .expect("should evict a real victim after promoting key 1");
+        assert!(!policy.contains(ev.key), "evicted key must not be resident");
+        assert!(policy.contains(1), "promoted key 1 must remain resident");
+        assert_eq!(ev.key, 2);
+        assert!(!ev.promoted_to_main);
+
+        // Full Main capacity: promoting key 3 into full Main returns the actual Main victim.
+        let mut full = S3FifoPolicy::with_config(4, 0.5, false, 0);
+        full.access(10, S3FifoMetaFlags::NONE);
+        full.access(10, S3FifoMetaFlags::NONE);
+        full.access(11, S3FifoMetaFlags::NONE);
+        full.access(11, S3FifoMetaFlags::NONE);
+        full.access(12, S3FifoMetaFlags::NONE); // triggers promote 10 -> Main
+        full.access(13, S3FifoMetaFlags::NONE); // triggers promote 11 -> Main
+        full.access(12, S3FifoMetaFlags::NONE); // freq=1 -> promotes on next evict
+        let ev_full = full
+            .evict_one()
+            .expect("should return actual Main victim when promoting into full Main");
+        assert!(!full.contains(ev_full.key), "returned victim must be gone");
+        assert!(full.contains(12), "promoted key 12 must remain resident");
+        assert!(ev_full.from_main);
     }
 }
