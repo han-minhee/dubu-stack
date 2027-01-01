@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use dubu::serving::KvDType;
-use dubu::serving::{
+use crate::serving::KvDType;
+use crate::serving::{
     AdmissionDecision, ComputePlan, DubuConfig, NpuOffloadConfig, SsdOffloadConfig, SsdOffloadMode,
 };
-use dubu::serving::{Cache, Model};
+use crate::serving::{Cache, Model};
+use anyhow::{Context, Result, ensure};
 
 use crate::state::{CatalogModel, ModelRole};
 
@@ -170,7 +170,7 @@ pub fn run_compose(root: &Path, extra_args: &[std::ffi::OsString]) -> Result<()>
 
     #[cfg(target_os = "linux")]
     let has_distinct = {
-        use dubu::serving::{device_group, render_path};
+        use crate::serving::{device_group, render_path};
         let render_dev = std::env::var("RENDER_DEVICE")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn native_model_clamps_batch_and_enables_ssd_for_lazy_table() -> Result<()> {
-        let manifest = dubu::tooling::catalog::Manifest::parse(
+        let manifest = dubu_catalog::catalog::Manifest::parse(
             include_bytes!("../../../catalog/profiles/28gb.json"),
             1,
             true,

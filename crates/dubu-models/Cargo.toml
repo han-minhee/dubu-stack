@@ -1,0 +1,43 @@
+[package]
+name = "dubu-models"
+description = "Transformer and native diffusion architectures, loaders, LoRA hooks, and ModelFamilyRegistry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["cubecl/wgpu", "dubu-kernels/wgpu", "dubu-dist/wgpu", "dubu-kv/wgpu", "dubu-npu/wgpu"]
+vulkan = ["wgpu", "cubecl/vulkan", "dubu-kernels/vulkan", "dubu-dist/vulkan", "dubu-kv/vulkan", "dubu-npu/vulkan"]
+metal = ["wgpu", "cubecl/wgpu-msl", "dubu-kernels/metal", "dubu-dist/metal", "dubu-kv/metal", "dubu-npu/metal"]
+metal-native = ["cubecl/metal", "dubu-kernels/metal-native", "dubu-dist/metal-native", "dubu-kv/metal-native", "dubu-npu/metal-native"]
+hip = ["cubecl/hip", "cubecl/hip-rocwmma", "dubu-kernels/hip", "dubu-dist/hip", "dubu-kv/hip", "dubu-npu/hip"]
+cuda = ["cubecl/cuda", "dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "dubu-npu/cuda"]
+cpu = ["cubecl/cpu", "dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-npu/cpu"]
+usb4-rdma = ["dubu-dist/usb4-rdma"]
+
+[dependencies]
+dubu-core.workspace = true
+dubu-kernels.workspace = true
+dubu-dist.workspace = true
+dubu-kv.workspace = true
+dubu-npu.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+cubecl.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

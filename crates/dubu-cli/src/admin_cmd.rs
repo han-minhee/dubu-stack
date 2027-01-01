@@ -15,6 +15,22 @@ pub(crate) enum AdminAction {
         #[arg(long)]
         admin_key: Option<String>,
     },
+    /// Load a registered model slot on the live server
+    Load {
+        /// Model ID registered on the server
+        model: String,
+        /// Optional admin bearer key override
+        #[arg(long)]
+        admin_key: Option<String>,
+    },
+    /// Unload a loaded model slot on the live server
+    Unload {
+        /// Model ID registered on the server
+        model: String,
+        /// Optional admin bearer key override
+        #[arg(long)]
+        admin_key: Option<String>,
+    },
     /// Put a loaded model slot to sleep (Level 1 hibernate or Level 2 discard)
     Sleep {
         /// Model ID registered on the server
@@ -172,7 +188,19 @@ pub(crate) async fn execute_admin_action(
         AdminAction::Status { .. } => {
             let (status, body) = client.admin_get_json("/admin/v1/status").await?;
             ensure_ok("GET /admin/v1/status", status, &body)?;
-            print_result(&body, json_out, "Server Admin Status")
+            print_result(&body, json_out, "Server Status")
+        }
+        AdminAction::Load { model, .. } => {
+            let path = format!("/admin/v1/models/{model}/load");
+            let (status, body) = client.admin_post_json(&path, &json!({})).await?;
+            ensure_ok(&format!("POST {path}"), status, &body)?;
+            print_result(&body, json_out, &format!("Model '{model}' loaded."))
+        }
+        AdminAction::Unload { model, .. } => {
+            let path = format!("/admin/v1/models/{model}/unload");
+            let (status, body) = client.admin_post_json(&path, &json!({})).await?;
+            ensure_ok(&format!("POST {path}"), status, &body)?;
+            print_result(&body, json_out, &format!("Model '{model}' unloaded."))
         }
         AdminAction::Sleep { model, level, .. } => {
             anyhow::ensure!(matches!(level, 1 | 2), "sleep level must be 1 or 2");
@@ -343,6 +371,8 @@ pub(crate) async fn execute_admin_action(
 fn admin_key_of(action: &AdminAction) -> Option<&str> {
     match action {
         AdminAction::Status { admin_key }
+        | AdminAction::Load { admin_key, .. }
+        | AdminAction::Unload { admin_key, .. }
         | AdminAction::Sleep { admin_key, .. }
         | AdminAction::Wake { admin_key, .. } => admin_key.as_deref(),
         AdminAction::Loras { action } => match action {

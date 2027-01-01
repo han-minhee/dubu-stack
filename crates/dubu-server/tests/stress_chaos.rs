@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dubu::tooling::core::DubuConfig;
-use dubu::tooling::gguf::test_support::{
+use dubu_core::core::DubuConfig;
+use dubu_core::gguf::test_support::{
     TempGgufGuard as TempModelGuard, write_synthetic_qwen3_gguf as write_shared_qwen3_gguf,
 };
-use dubu::tooling::kernels::{BackendPreference, Device};
-use dubu::tooling::kv::KvDType;
+use dubu_kernels::kernels::{BackendPreference, Device};
+use dubu_kv::kv::KvDType;
 use dubu_server::{CatalogModel, ModelRole, ServerState, SsdOffloadConfig, build_router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};

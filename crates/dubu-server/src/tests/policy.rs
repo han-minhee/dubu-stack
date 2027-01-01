@@ -2,10 +2,9 @@ use super::*;
 
 #[test]
 fn batcher_suffix_route_gating_and_server_state_flag() {
+    use crate::serving::{GenerateParams, KvCompactionMode, KvCompactionParams, SpeculativeConfig};
     use crate::state::{batcher_eligible_for_params, suffix_batcher_for_stack};
-    use dubu::serving::{
-        DraftStrategyKind, GenerateParams, KvCompactionMode, KvCompactionParams, SpeculativeConfig,
-    };
+    use dubu_core::core::DraftStrategyKind;
 
     let spec_params = |strategy: DraftStrategyKind| GenerateParams {
         speculative: SpeculativeConfig {
@@ -45,7 +44,7 @@ fn batcher_suffix_route_gating_and_server_state_flag() {
     };
     assert!(!batcher_eligible_for_params(&compacting, true));
 
-    let expected_default = dubu::serving::suffix_batcher_requested(false);
+    let expected_default = crate::serving::suffix_batcher_requested(false);
     assert_eq!(
         suffix_batcher_for_stack(&DubuConfig::default()),
         expected_default
@@ -227,7 +226,7 @@ async fn admission_queue_wait_absorbs_bursts_and_enforces_cap_and_drain() {
 #[test]
 fn batcher_config_decouples_prefill_chunk_from_http_concurrency() {
     assert_eq!(
-        dubu::serving::DubuConfig::default()
+        crate::serving::DubuConfig::default()
             .server
             .max_concurrent_requests,
         16

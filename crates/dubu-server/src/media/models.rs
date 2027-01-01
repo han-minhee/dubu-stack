@@ -3,10 +3,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-pub use dubu::serving::{
+pub use crate::serving::{
     DEFAULT_LOCK_PATH, LockedArtifact, LockedFile, LoraSpec, ModelLock, ModelLockEntry,
 };
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -18,7 +18,7 @@ pub fn load_lock(path: &Path) -> Result<ModelLock> {
             .context("parse embedded media-defaults.json models.json lock")?;
         return Ok(lock);
     }
-    dubu::serving::load_lock(path).map_err(Into::into)
+    crate::serving::load_lock(path).map_err(Into::into)
 }
 
 #[derive(Debug, Clone, Serialize)]

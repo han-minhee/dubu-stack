@@ -1,0 +1,45 @@
+[package]
+name = "dubu-kernels"
+description = "CubeCL GPU/CPU kernels and HIPRTC runtime for dubu-stack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["cubecl/wgpu"]
+vulkan = ["wgpu", "cubecl/vulkan"]
+metal = ["wgpu", "cubecl/wgpu-msl"]
+metal-native = ["cubecl/metal"]
+hip = ["cubecl/hip", "cubecl/hip-rocwmma"]
+cuda = ["cubecl/cuda"]
+cpu = ["cubecl/cpu"]
+
+[dependencies]
+dubu-core.workspace = true
+bytemuck.workspace = true
+bytes.workspace = true
+cubecl.workspace = true
+half.workspace = true
+hex.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

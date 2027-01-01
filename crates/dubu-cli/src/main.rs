@@ -3,13 +3,11 @@
 mod admin_cmd;
 mod args;
 mod bench_media_cmd;
-mod chat_cmd;
 mod eval;
 mod fit;
 mod info_cmd;
 mod onboarding;
 mod output;
-mod profile_cmd;
 mod run_cmd;
 mod serve_cmd;
 mod server_client;
@@ -257,7 +255,7 @@ static ALLOC: macos_alloc::MmapLargeAlloc = macos_alloc::MmapLargeAlloc;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
-use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu_kernels::kernels::{BackendPreference, Device};
 use dubu_server::ServerDefaults;
 
 use args::{
@@ -361,7 +359,8 @@ fn main() {
 
 async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
     let cli = Cli::parse();
-    let _ = dubu::tooling::npu::ensure_memlock_limit();
+    let _ = dubu_npu::npu::ensure_memlock_limit();
+    dubu_npu::npu::register_topo_probe();
     let is_tui =
         cli.command.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !is_tui {
@@ -392,7 +391,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let cfg_path = cli
                 .config
                 .clone()
-                .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
+                .unwrap_or_else(|| dubu_catalog::catalog::Paths::resolve().config_path);
             let first = onboarding::first_run_tui(&cfg_path).await?;
             let eff_backend = info_cmd::peek_backend_preference(
                 cli.config.as_deref(),
@@ -441,6 +440,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             args,
             model,
             prompt,
+            interactive,
             max_tokens,
             temperature,
             ctx,
@@ -449,14 +449,20 @@ async fn dispatch(cli: Cli) -> Result<()> {
             power,
             lora,
         } => {
-            let effective_model = model.or_else(|| {
-                power
-                    .profile
-                    .as_deref()
-                    .and_then(|name| profile_cmd::load_profile(name).ok())
-                    .and_then(|p| p.model.map(PathBuf::from))
-            });
-            let (model, prompt) = setup_cmd::resolve_run_target(effective_model, prompt, args)?;
+            if interactive {
+                return run_cmd::cmd_run_interactive(
+                    cli.url.as_deref(),
+                    cli.config.as_deref(),
+                    &cli.sets,
+                    model,
+                    args,
+                    max_tokens,
+                    temperature,
+                    &power,
+                )
+                .await;
+            }
+            let (model, prompt) = setup_cmd::resolve_run_target(model, prompt, args)?;
             let dev = init_device(&backend_pref)?;
             let (mut stack, _, _) = resolve_stack_config(
                 &dev,
@@ -494,9 +500,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 cli.json,
                 cli.quiet,
             )
-        }
-        Commands::Chat(args) => {
-            chat_cmd::run_chat(args, cli.url.as_deref(), cli.config.as_deref(), &cli.sets).await
         }
         Commands::Serve {
             model,
@@ -604,7 +607,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         } => {
             let parsed_size = size
                 .as_deref()
-                .map(dubu::tooling::core::parse_size_spec_gib)
+                .map(dubu_core::core::parse_size_spec_gib)
                 .transpose()?;
             let eff_tp = resolve_quantize_tp(tp, parsed_size);
             let eff_budget_gb = parsed_size.map(|(gib, _)| gib);
@@ -613,7 +616,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 output.unwrap_or_else(|| default_quantize_output(&input, size.as_deref()));
             let auto_cal =
                 if auto_calibrate || calibrate_out.is_some() || !calibration_corpus.is_empty() {
-                    Some(dubu::tooling::quant::AutoCalibrateConfig {
+                    Some(dubu_quant::quant::AutoCalibrateConfig {
                         enabled: auto_calibrate,
                         out_dir: calibrate_out,
                         chunks: calibrate_chunks,
@@ -622,8 +625,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 } else {
                     None
                 };
-            dubu::tooling::quant::run_quantize_with_calibration(
-                dubu::tooling::quant::QuantizeOptions {
+            dubu_quant::quant::run_quantize_with_calibration(
+                dubu_quant::quant::QuantizeOptions {
                     input,
                     imatrix,
                     tp: eff_tp,
@@ -685,16 +688,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     )?;
                     (s, p)
                 } else {
-                    let mut cfg = dubu::tooling::core::DubuConfig::default();
-                    let mut prov = dubu::tooling::core::ConfigProvenance::default();
-                    let default_cfg = dubu::tooling::catalog::Paths::resolve().config_path;
+                    let mut cfg = dubu_core::core::DubuConfig::default();
+                    let mut prov = dubu_core::core::ConfigProvenance::default();
+                    let default_cfg = dubu_catalog::catalog::Paths::resolve().config_path;
                     let cfg_file = cli
                         .config
                         .as_deref()
                         .or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
                     if let Some(path) = cfg_file {
                         cfg.merge_partial(
-                            dubu::tooling::core::DubuConfig::load_toml_patch(path)?,
+                            dubu_core::core::DubuConfig::load_toml_patch(path)?,
                             Some(&mut prov),
                         );
                     }
@@ -704,7 +707,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     }
                     if let Some(b) = cli.backend.as_deref() {
                         cfg.runtime.backend = b.to_owned();
-                        prov.record("runtime.backend", dubu::tooling::core::ConfigSource::Cli);
+                        prov.record("runtime.backend", dubu_core::core::ConfigSource::Cli);
                     }
                     cfg.validate()?;
                     (cfg, prov)
@@ -745,7 +748,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let dev = BackendPreference::parse(&backend_pref)
                 .and_then(Device::init)
                 .ok();
-            let npu = dubu::tooling::npu::probe_npu();
+            let npu = dubu_npu::npu::probe_npu();
             info_cmd::cmd_doctor(
                 dev.as_ref(),
                 Some(&npu),
@@ -763,7 +766,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Admin { action } => {
+        Commands::Server { action } => {
             admin_cmd::run_admin(
                 action,
                 cli.url.as_deref(),
@@ -773,7 +776,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Profile { action } => profile_cmd::run_profile(action, cli.json),
         Commands::Cluster { action } => match action {
             ClusterAction::Gateway { nodes } => {
                 serve_cmd::gateway(&nodes, cli.config.as_deref(), &cli.sets).await
@@ -828,17 +830,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     )?
                     .0
                 } else {
-                    let mut cfg = dubu::tooling::core::DubuConfig::default();
-                    let default_cfg = dubu::tooling::catalog::Paths::resolve().config_path;
+                    let mut cfg = dubu_core::core::DubuConfig::default();
+                    let default_cfg = dubu_catalog::catalog::Paths::resolve().config_path;
                     let cfg_file = cli
                         .config
                         .as_deref()
                         .or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
                     if let Some(p) = cfg_file {
-                        cfg.merge_partial(
-                            dubu::tooling::core::DubuConfig::load_toml_patch(p)?,
-                            None,
-                        );
+                        cfg.merge_partial(dubu_core::core::DubuConfig::load_toml_patch(p)?, None);
                     }
                     cfg.apply_env()?;
                     for expr in &cli.sets {
@@ -880,17 +879,17 @@ async fn dispatch_bench(
             save_calibration,
         } => {
             if matches!(suite, HardwareSuiteArg::Sim) {
-                return dubu::tooling::bench::micro::run_sim_ablations(seed, json).map(|_| ());
+                return dubu_bench::bench::micro::run_sim_ablations(seed, json).map(|_| ());
             }
             let dev = init_device(backend_pref)?;
             let (stack, _, npu_probe) =
                 resolve_stack_config(&dev, config_path, sets, backend_override)?;
             let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
             if matches!(suite, HardwareSuiteArg::Rdma) {
-                return dubu::tooling::bench::micro::run_rdma_bench(iters, dist_cfg);
+                return dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg);
             }
             if matches!(suite, HardwareSuiteArg::Autotune) {
-                return dubu::tooling::bench::micro::run_hardware_autotune(
+                return dubu_bench::bench::micro::run_hardware_autotune(
                     &dev,
                     save_calibration,
                     &stack.npu,
@@ -898,11 +897,11 @@ async fn dispatch_bench(
                 .map(|_| ());
             }
             let all = matches!(suite, HardwareSuiteArg::All);
-            dubu::tooling::bench::micro::run_hardware_bench(
+            dubu_bench::bench::micro::run_hardware_bench(
                 &dev,
                 &stack,
                 &npu_probe,
-                &dubu::tooling::bench::micro::HardwareBenchRequest {
+                &dubu_bench::bench::micro::HardwareBenchRequest {
                     synthetic: all || matches!(suite, HardwareSuiteArg::Synthetic),
                     run_npu: all || matches!(suite, HardwareSuiteArg::Npu),
                     quant_lab: all || matches!(suite, HardwareSuiteArg::QuantLab),
@@ -911,7 +910,7 @@ async fn dispatch_bench(
                 },
             )?;
             if all {
-                dubu::tooling::bench::micro::run_rdma_bench(iters, dist_cfg)?;
+                dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg)?;
             }
             Ok(())
         }
@@ -934,8 +933,8 @@ async fn dispatch_bench(
         } => {
             let model = setup_cmd::resolve_model_input(&model);
             match (lora, synth) {
-                (None, Some(output)) => dubu::tooling::bench::micro::generate_synthetic_lora(
-                    &dubu::tooling::bench::micro::SynthLoraRequest {
+                (None, Some(output)) => dubu_bench::bench::micro::generate_synthetic_lora(
+                    &dubu_bench::bench::micro::SynthLoraRequest {
                         model,
                         output,
                         rank,
@@ -961,9 +960,9 @@ async fn dispatch_bench(
                         dev.profile.prefer_q8_kv,
                     )?;
                     let ssd_offload = stack.ssd.mode.as_str().to_owned();
-                    dubu::tooling::bench::micro::run_lora_bench(
+                    dubu_bench::bench::micro::run_lora_bench(
                         dev,
-                        &dubu::tooling::bench::micro::LoraBenchRequest {
+                        &dubu_bench::bench::micro::LoraBenchRequest {
                             model,
                             lora: lora_path,
                             modes,
@@ -1026,7 +1025,6 @@ async fn dispatch_bench(
         }
         BenchAction::Compare(args) => eval::cmd_compare(args),
         BenchAction::Frontier(args) => eval::cmd_frontier(args),
-        BenchAction::Ingest(args) => eval::cmd_ingest(args),
     }
 }
 

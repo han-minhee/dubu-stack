@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crate::serving::{ChatMessage, ContinuousBatcher, Engine, GenerateParams, TokenEvent};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use dubu::serving::{ChatMessage, ContinuousBatcher, Engine, GenerateParams, TokenEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
@@ -57,7 +57,7 @@ pub(crate) struct ChatCompletionReq {
     #[serde(default)]
     pub(super) lora_adapter: Option<String>,
     #[serde(default)]
-    pub(super) kv_compaction: Option<dubu::serving::KvCompactionParams>,
+    pub(super) kv_compaction: Option<crate::serving::KvCompactionParams>,
     #[serde(default)]
     pub(super) reasoning_effort: Option<String>,
     #[serde(default)]

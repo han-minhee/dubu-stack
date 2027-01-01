@@ -1,0 +1,44 @@
+[package]
+name = "dubu-quant"
+description = "Row-Quad quantization, auto-calibration, and LoRA folding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["dubu-kernels/wgpu", "dubu-dist/wgpu", "dubu-kv/wgpu", "dubu-models/wgpu", "dubu-engine/wgpu", "dubu-bench/wgpu"]
+vulkan = ["wgpu", "dubu-kernels/vulkan", "dubu-dist/vulkan", "dubu-kv/vulkan", "dubu-models/vulkan", "dubu-engine/vulkan", "dubu-bench/vulkan"]
+metal = ["wgpu", "dubu-kernels/metal", "dubu-dist/metal", "dubu-kv/metal", "dubu-models/metal", "dubu-engine/metal", "dubu-bench/metal"]
+metal-native = ["dubu-kernels/metal-native", "dubu-dist/metal-native", "dubu-kv/metal-native", "dubu-models/metal-native", "dubu-engine/metal-native", "dubu-bench/metal-native"]
+hip = ["dubu-kernels/hip", "dubu-dist/hip", "dubu-kv/hip", "dubu-models/hip", "dubu-engine/hip", "dubu-bench/hip"]
+cuda = ["dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "dubu-models/cuda", "dubu-engine/cuda", "dubu-bench/cuda"]
+cpu = ["dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-models/cpu", "dubu-engine/cpu", "dubu-bench/cpu"]
+usb4-rdma = ["dubu-dist/usb4-rdma", "dubu-models/usb4-rdma", "dubu-engine/usb4-rdma", "dubu-bench/usb4-rdma"]
+
+[dependencies]
+dubu-core.workspace = true
+dubu-tokenizer.workspace = true
+dubu-kernels.workspace = true
+dubu-dist.workspace = true
+dubu-kv.workspace = true
+dubu-models.workspace = true
+dubu-engine.workspace = true
+dubu-bench.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tracing.workspace = true

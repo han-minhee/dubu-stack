@@ -1,6 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/dubu", "crates/dubu-cli", "crates/dubu-server", "xtask"]
+members = [
+    "crates/dubu-core",
+    "crates/dubu-tokenizer",
+    "crates/dubu-catalog",
+    "crates/dubu-kernels",
+    "crates/dubu-dist",
+    "crates/dubu-kv",
+    "crates/dubu-npu",
+    "crates/dubu-models",
+    "crates/dubu-engine",
+    "crates/dubu-bench",
+    "crates/dubu-quant",
+    "crates/dubu",
+    "crates/dubu-server",
+    "crates/dubu-cli",
+    "xtask",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +49,7 @@ clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.6"
 crossterm = "0.29"
 cubecl = { package = "dubu-cubecl", git = "https://github.com/han-minhee/cubecl.git", branch = "dubu", version = "=0.12.0-pre.4.dubu.2" }
+fs2 = "0.4.3"
 futures-core = "0.3"
 futures-util = "0.3"
 half = { version = "2.5", features = ["bytemuck", "serde"] }
@@ -60,6 +77,17 @@ usb4-rdma-core = "0.1.2"
 uuid = { version = "1", features = ["v4", "v5"] }
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
+dubu-core = { path = "crates/dubu-core", version = "0.1.0" }
+dubu-tokenizer = { path = "crates/dubu-tokenizer", version = "0.1.0" }
+dubu-catalog = { path = "crates/dubu-catalog", version = "0.1.0" }
+dubu-kernels = { path = "crates/dubu-kernels", version = "0.1.0", default-features = false }
+dubu-dist = { path = "crates/dubu-dist", version = "0.1.0", default-features = false }
+dubu-kv = { path = "crates/dubu-kv", version = "0.1.0", default-features = false }
+dubu-npu = { path = "crates/dubu-npu", version = "0.1.0", default-features = false }
+dubu-models = { path = "crates/dubu-models", version = "0.1.0", default-features = false }
+dubu-engine = { path = "crates/dubu-engine", version = "0.1.0", default-features = false }
+dubu-bench = { path = "crates/dubu-bench", version = "0.1.0", default-features = false }
+dubu-quant = { path = "crates/dubu-quant", version = "0.1.0", default-features = false }
 dubu = { path = "crates/dubu", version = "0.1.0", default-features = false }
 dubu-server = { path = "crates/dubu-server", version = "0.1.0", default-features = false }
 

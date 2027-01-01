@@ -2,13 +2,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use dubu::tooling::catalog::{
+use dubu_catalog::catalog::{
     ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
     HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, Paths, PullOptions, format_bytes,
     hub::discover_catalog, init_appliance, init_local, pull_model, recommend_model,
 };
-use dubu::tooling::core::{DubuConfig, MemoryBudget, MemoryTopology};
-use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu_core::core::{DubuConfig, MemoryBudget, MemoryTopology};
+use dubu_kernels::kernels::{BackendPreference, Device};
 
 use crate::fit::{self, FitVerdict};
 use crate::output::{self, BadgeLevel, TableColumn};
@@ -105,6 +105,8 @@ pub struct PullArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ModelsAction {
+    /// Download and verify a model from Hugging Face or the catalog
+    Pull(PullArgs),
     /// List locally installed models (pass --all for catalog LLMs or --media for media lock)
     List {
         /// Include known catalog models alongside installed ones
@@ -234,12 +236,14 @@ pub fn resolve_run_target(
                 std::io::stdin().read_to_string(&mut buf)?;
                 let trimmed = buf.trim().to_owned();
                 if trimmed.is_empty() {
-                    bail!("missing prompt. Try:\n  dubu run \"Hello!\"\n  dubu chat");
+                    bail!(
+                        "missing prompt. Try:\n  dubu run \"Hello!\"\n  dubu run -i\n  dubu-kimchi"
+                    );
                 }
                 trimmed
             } else {
                 bail!(
-                    "missing prompt. Try:\n  dubu run \"Hello!\"\n  dubu run <model> \"Hello!\"\n  dubu chat"
+                    "missing prompt. Try:\n  dubu run \"Hello!\"\n  dubu run <model> \"Hello!\"\n  dubu run -i\n  dubu-kimchi"
                 );
             }
         }
@@ -362,9 +366,9 @@ pub fn run_init(
 
     let (adapter_name, backend_name, stack) = probe_stack_best_effort(backend_arg, &topo);
     let allow_auto = !args.no_auto_deps && stack.runtime.auto_deps;
-    dubu::tooling::npu::set_auto_deps_enabled(allow_auto);
+    dubu_npu::npu::set_auto_deps_enabled(allow_auto);
     let npu_fix = if args.setup_npu {
-        match dubu::tooling::npu::apply_npu_fixes(&dubu::tooling::npu::NpuFixOptions::default()) {
+        match dubu_npu::npu::apply_npu_fixes(&dubu_npu::npu::NpuFixOptions::default()) {
             Ok(rep) => Some(rep),
             Err(err) => {
                 if !quiet && !json {
@@ -377,15 +381,15 @@ pub fn run_init(
         None
     };
     let auto_deps = if !args.setup_npu && allow_auto {
-        Some(dubu::tooling::npu::ensure_stack_runtime_deps_auto(
+        Some(dubu_npu::npu::ensure_stack_runtime_deps_auto(
             stack.npu.preferred_vendor,
         ))
     } else {
         None
     };
-    let npu_deps = dubu::tooling::npu::check_npu_dependencies();
+    let npu_deps = dubu_npu::npu::check_npu_dependencies();
     let mut catalog = discover_catalog(&paths, None, &hub).entries;
-    catalog.push(dubu::tooling::catalog::hub::built_in_starter_entry());
+    catalog.push(dubu_catalog::catalog::hub::built_in_starter_entry());
     let rec = recommend_model(alloc_gib, &catalog);
 
     let selected_spec_str = args.model.clone().unwrap_or_else(|| rec.starter.clone());
@@ -480,7 +484,7 @@ pub fn run_init(
         }
     );
     for check in &npu_deps.checks {
-        if !matches!(check.status, dubu::tooling::npu::DepStatus::Ok) {
+        if !matches!(check.status, dubu_npu::npu::DepStatus::Ok) {
             println!(
                 "                  [{}] {}: {}",
                 check.status.as_str(),
@@ -516,7 +520,7 @@ pub(crate) fn probe_stack_best_effort(
     let cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    let npu = dubu::tooling::npu::probe_npu();
+    let npu = dubu_npu::npu::probe_npu();
     if let Ok(pref) = BackendPreference::parse(backend_arg)
         && let Ok(dev) = Device::init(pref)
     {
@@ -598,7 +602,7 @@ pub async fn run_models(
     config_path: Option<&Path>,
     sets: &[String],
     json: bool,
-    _quiet: bool,
+    quiet: bool,
 ) -> Result<()> {
     let paths = Paths::resolve();
     match action.unwrap_or(ModelsAction::List {
@@ -606,6 +610,22 @@ pub async fn run_models(
         media: false,
         modality: None,
     }) {
+        ModelsAction::Pull(args) => {
+            let config_owned = config_path.map(Path::to_path_buf);
+            let sets_owned = sets.to_vec();
+            let catalog_dir_owned = catalog_dir.map(Path::to_path_buf);
+            tokio::task::spawn_blocking(move || {
+                run_pull(
+                    args,
+                    config_owned,
+                    &sets_owned,
+                    catalog_dir_owned,
+                    json,
+                    quiet,
+                )
+            })
+            .await?
+        }
         ModelsAction::List {
             all,
             media,
@@ -983,7 +1003,7 @@ pub async fn run_models(
                 }
                 return Ok(());
             }
-            let report = dubu::tooling::catalog::verify_catalog(&root)?;
+            let report = dubu_catalog::catalog::verify_catalog(&root)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else if report.ok {
@@ -1009,7 +1029,7 @@ pub async fn run_models(
             Ok(())
         }
         ModelsAction::Build { output, root } => {
-            dubu::tooling::catalog::hub::bundle::publish_files(&root, &output)
+            dubu_catalog::catalog::hub::bundle::publish_files(&root, &output)
         }
         ModelsAction::Resolve {
             pipeline,
@@ -1018,10 +1038,10 @@ pub async fn run_models(
             install,
         } => {
             tokio::task::spawn_blocking(move || -> Result<()> {
-                use dubu::tooling::catalog::hub::bundle::Registry;
+                use dubu_catalog::catalog::hub::bundle::Registry;
                 let bundle = match registry {
                     Some(path) => Registry::open(&path)?,
-                    None => Registry::fetch(&dubu::tooling::catalog::HubConfig::from_env(
+                    None => Registry::fetch(&dubu_catalog::catalog::HubConfig::from_env(
                         None, None, None, None,
                     )?)?,
                 };

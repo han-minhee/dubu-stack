@@ -58,17 +58,18 @@ If a download fails, re-run the same command to resume (servers without range su
 ## Quick commands
 
 ```sh
-dubu                                            # interactive TUI
+dubu                                            # interactive Ops TUI (Ctrl+K palette)
 dubu doctor                                     # hardware, runtime, and server check
 dubu doctor --fix deps                          # raise limits & install verified runtimes
 dubu doctor --fix npu                           # install verified NPU runtimes
 dubu init --setup-npu                           # headless setup with NPU runtimes
 dubu models fit                                 # rank models by UMA/SSD fit
-dubu pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
+dubu models pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
 dubu pull dubu-stack/gemma-4-31b-it-DUBU --quant 20gb
 dubu models show gemma-4-31b                    # placement and memory breakdown
-dubu serve                                      # Router Mode on 127.0.0.1:13828
-dubu chat                                       # streaming chat client
+dubu serve                                      # headless Router Mode on 127.0.0.1:13828
+dubu server status                              # inspect/control live server (load/unload/sleep/wake)
+dubu run -i                                     # lightweight streaming REPL against running server
 dubu run "Hello!"                               # one-shot prompt
 dubu config completions powershell              # bash, zsh, fish, powershell
 ```

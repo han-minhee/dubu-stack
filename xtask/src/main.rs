@@ -9,7 +9,17 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
-const GPU_CRATES: &[&str] = &["dubu"];
+const GPU_CRATES: &[&str] = &[
+    "dubu-kernels",
+    "dubu-dist",
+    "dubu-kv",
+    "dubu-npu",
+    "dubu-models",
+    "dubu-engine",
+    "dubu-bench",
+    "dubu-quant",
+    "dubu",
+];
 
 #[derive(Parser)]
 #[command(
@@ -120,14 +130,17 @@ fn cmd_test(root: &Path, tier: TestTier, package: Option<&str>) -> Result<()> {
     match tier {
         TestTier::Host => {
             for args in [
+                &["-p", "dubu-core", "--lib"][..],
+                &["-p", "dubu-tokenizer", "--lib"][..],
                 &[
                     "-p",
-                    "dubu",
+                    "dubu-catalog",
                     "--lib",
                     "--",
-                    "catalog::hub::tests::",
-                    "catalog::setup::tests::",
+                    "hub::tests::",
+                    "setup::tests::",
                 ][..],
+                &["-p", "dubu-catalog", "--test", "catalog_ops_tests"][..],
                 &[
                     "-p",
                     "dubu-cli",
@@ -137,6 +150,7 @@ fn cmd_test(root: &Path, tier: TestTier, package: Option<&str>) -> Result<()> {
                     "launch_tests::",
                     "onboarding::tests::",
                     "server_client::tests::",
+                    "tui::",
                 ],
                 &[
                     "-p",
@@ -162,37 +176,36 @@ fn cmd_test(root: &Path, tier: TestTier, package: Option<&str>) -> Result<()> {
             Ok(())
         }
         TestTier::Fast => {
+            for pkg in [
+                "dubu-core",
+                "dubu-tokenizer",
+                "dubu-catalog",
+                "dubu-server",
+                "dubu-cli",
+                "xtask",
+            ] {
+                run_cargo(
+                    root,
+                    &["test", "--locked", "-p", pkg],
+                    &format!("{pkg} host tests"),
+                )?;
+            }
             run_cargo(
                 root,
-                &["test", "--locked", "--workspace", "--exclude", "dubu"],
-                "server, CLI and tooling tests",
+                &[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "dubu-bench",
+                    "--test",
+                    "bench_pipeline_tests",
+                    "--test",
+                    "host_safety_invariants",
+                    "--test",
+                    "parity_invariants",
+                ],
+                "dubu-bench host tests",
             )?;
-            // Integration binaries don't include the source module in their test names.
-            let mut tests = Vec::new();
-            for entry in fs::read_dir(root.join("crates/dubu/tests"))? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "rs")
-                    && let Some(name) = path.file_stem().and_then(|s| s.to_str())
-                    && !name.starts_with("engine_")
-                {
-                    tests.push(name.to_owned());
-                }
-            }
-            tests.sort();
-            let mut args = vec!["test", "--locked", "-p", "dubu", "--lib"];
-            for name in &tests {
-                args.extend(["--test", name.as_str()]);
-            }
-            args.extend([
-                "--",
-                "--skip",
-                "kernels::",
-                "--skip",
-                "engine::",
-                "--skip",
-                "models::",
-            ]);
-            run_cargo(root, &args, "runtime host tests")?;
             run_cargo(
                 root,
                 &["test", "--locked", "-p", "dubu", "--doc"],
@@ -238,12 +251,14 @@ fn cmd_check(root: &Path, tier: TestTier) -> Result<()> {
                 "check",
                 "--locked",
                 "-p",
+                "dubu-dist",
+                "-p",
                 "dubu",
                 "--features",
                 "usb4-rdma",
                 "--all-targets",
             ],
-            "dubu usb4-rdma check",
+            "dubu-dist and dubu usb4-rdma check",
         )?;
     }
     cmd_test(root, tier, None)?;

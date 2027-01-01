@@ -1,10 +1,10 @@
 //! First-run setup is scoped to the selected configuration, including read-only deployments.
 use anyhow::{Context, Result, bail, ensure};
-use dubu::tooling::catalog::{
+use dubu_catalog::catalog::{
     ModelRegistry, ModelSpec, Paths, PullOptions, hub::discover_catalog, pull_model,
     recommend_model, resolve_selected_hub,
 };
-use dubu::tooling::core::{DubuConfig, MemoryBudget, MemoryTopology};
+use dubu_core::core::{DubuConfig, MemoryBudget, MemoryTopology};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -127,10 +127,10 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
     if let Some(patch) = saved {
         cfg.merge_partial(patch, None);
     }
-    dubu::tooling::npu::set_auto_deps_enabled(cfg.runtime.auto_deps);
+    dubu_npu::npu::set_auto_deps_enabled(cfg.runtime.auto_deps);
     if cfg.runtime.auto_deps {
-        let auto = dubu::tooling::npu::ensure_stack_runtime_deps_auto(cfg.npu.preferred_vendor);
-        if let dubu::tooling::npu::MemlockAdjustResult::Raised {
+        let auto = dubu_npu::npu::ensure_stack_runtime_deps_auto(cfg.npu.preferred_vendor);
+        if let dubu_npu::npu::MemlockAdjustResult::Raised {
             from_bytes,
             to_bytes,
         } = auto.memlock
@@ -156,10 +156,10 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
     let hub = resolve_selected_hub(&paths, None, None)?;
     let snapshot = discover_catalog(&paths, None, &hub);
     let mut entries = snapshot.entries;
-    let starter = dubu::tooling::catalog::hub::built_in_starter_entry();
+    let starter = dubu_catalog::catalog::hub::built_in_starter_entry();
     entries.retain(|e| e.id != starter.id);
     entries.push(starter);
-    let docs = dubu::tooling::catalog::load_embedded_model_docs();
+    let docs = dubu_catalog::catalog::load_embedded_model_docs();
     for entry in &mut entries {
         let Some(doc) = docs.get(&entry.id) else {
             continue;
@@ -181,7 +181,7 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
             .map_or(0.0, |(n, bytes)| {
                 bytes as f64 * (cfg.engine.ctx as f64 / n as f64).max(1.0)
             });
-        let resident_table = if cfg.ssd.mode == dubu::tooling::core::SsdOffloadMode::Off {
+        let resident_table = if cfg.ssd.mode == dubu_core::core::SsdOffloadMode::Off {
             variant.lazy_table_bytes.unwrap_or_default()
         } else {
             0

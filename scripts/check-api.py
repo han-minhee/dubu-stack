@@ -12,10 +12,12 @@ os.environ.setdefault("CARGO_TARGET_DIR", str(root / "target"))
 
 def check(features="", forbidden=None, source=None):
     (project / "src/lib.rs").write_text(
-        forbidden or source or "pub use dubu::{Model, GenerateParams, TokenEvent, GenerationStats};",
+        forbidden
+        or source
+        or "pub use dubu::{Model, ModelBuilder, GenerateParams, TokenEvent, GenerationStats};",
         encoding="utf-8",
     )
-    cmd = ["cargo", "check", "--manifest-path", str(project / "Cargo.toml"),
+    cmd = ["cargo", "check", "--offline", "--manifest-path", str(project / "Cargo.toml"),
            "--message-format=short"]
     if features:
         cmd += ["--features", features]

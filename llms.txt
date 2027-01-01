@@ -9,11 +9,12 @@ dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac
 - [Host checks](docs/release.md#host-checks) use `cargo test-host`. [Appliances](docs/deployment.md#two-node-appliance) require a separate admin key and an explicit distributed model.
 - [Multi-node gateway](docs/serving.md#one-gateway-for-multiple-inference-nodes) routes model IDs across replicas and shares a [media queue](docs/media/pipeline.md#multiple-comfyui-workers) across ComfyUI workers.
 - [MiniMax H3 integration](docs/media/minimax-h3-native.md) covers multi-ref `edit`/`multiview`, closed-loop FL2VA turntables (`768x768`/`1024x1024`), the native `crates/dubu/src/models/diffusion/minimax_h3.rs` scaffold, and integration with `dubu-kimchi` (`dubu-kimchi 3d` / 3D Studio).
-- Unified WebUI: `dubu-server`'s embedded `/` console is a minimal standalone smoke/admin fallback; [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`) hosts the full Agent, Media (dubu/ComfyUI/A1111/OpenAI-compat), Realtime Voice, 3D Studio, and Stack WebUI.
+- Unified WebUI: `dubu-server` is strictly headless (returns a JSON service descriptor at `/`); [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`) hosts the full Agent, Media, Realtime Voice, 3D Studio, and Stack WebUI.
 - [Model & profile catalog](catalog/models/) (`catalog/profiles/` thin tier refs, `catalog/media/models.json` media lock) governs local listings and Hub indexes.
 - [Rust API](crates/README.md) covers model loading, generation, research features and HTTP embedding. First interactive launch of bare `dubu` opens setup; CLI commands, `--help`, and `--version` run immediately with hardware defaults.
 - `dubu models` shows installed models (`--all` includes Hub metadata with offline fallback, `--media` lists locked media models, `build`/`resolve`/`verify` manage catalog bundles).
-- [Setup & Hugging Face](docs/setup.md) covers the `dubu` CLI (bare `dubu` launches the TUI; 11 commands: `init`, `pull`, `run`, `chat`, `serve`, `quantize`, `models`, `bench`, `config`, `doctor`, `cluster`), minimal sparse `dubu.toml` (`-c`, `-s`, `DUBU_<SECTION>__<KEY>`, `ssd.offload=auto|always|off` with `auto` default), and `dubu-stack/catalog`.
+- [Setup & Hugging Face](docs/setup.md) covers the `dubu` CLI (bare `dubu` launches the Ops TUI with `Status`/`Models`/`Console`/`System` tabs and `Ctrl+K` command palette; 11 commands: `init`, `pull`, `run` [with `-i` streaming REPL], `serve`, `quantize`, `models` [incl. `pull`], `bench`, `config` [incl. `completions`], `doctor`, `server` [`status`/`load`/`unload`/`sleep`/`wake`/`loras`/`kv`], `cluster`), minimal sparse `dubu.toml` (`-c`, `-s`, `-q`, `-v`, `--json`, `DUBU_<SECTION>__<KEY>`, `ssd.offload=auto|always|off` with `auto` default), and `dubu-stack/catalog`.
+- [Extending dubu-stack](docs/extending.md) documents the 7-layer workspace DAG and extension seams (`OptimizationRegistry`, `KernelSpecializationKey`, `AcceleratorDescriptor`, `QuantCodecSpec`, `ModelFamilyRegistry`).
 - [Serve models](docs/serving.md) covers chat reasoning controls and serving Qwen4-35B-A3B, Gemma 4 31B, NemoChonk Nano 95B A7B Preview, NemoChonk Flash 422B A24B Preview, Muse Glimmer 1.5, DeepSeek V4.1 Flash, and Ling-3.3-flash locally, over USB4, and via Docker Compose.
 - [Formats & .dubu files](docs/formats.md) lists supported GGUF/native quantizations, KV formats, and `.dubu` file roles (`model.dubu`, `rank<r>-of-<w>.dubu`, `engram.dubu`).
 - [Tested systems](docs/systems.md) lists verified hardware (AMD Strix Halo & Gorgon Halo, Radeon 890M, Apple M4, NVIDIA L4, Intel Core Ultra, Snapdragon X Series, Snapdragon 8 Elite Android cross-build).
@@ -41,33 +42,24 @@ dubu-stack — topology-aware, multi-tier AI inference built for Strix Halo, Mac
 
 [CubeCL release checks](docs/release.md#registry-rehearsal) compare the locked `dubu` branch with extracted archives or crates.io. Use `python scripts/stage-registry.py --help` for the local fork and archive options.
 
-Use `dubu::Model` for inference and `dubu_server::router` for embedding HTTP. The `research` feature adds `Model::research` and `dubu::research`. The `_server` and `_tooling` features are internal. [Standalone examples](crates/README.md) cover supported imports. The table below uses internal paths.
+Use `dubu::{Model, ModelBuilder}` for inference and `dubu_server::router` for embedding headless HTTP. The `research` feature adds `Model::research` and `dubu::research`. Internal subsystems live in their own workspace crates (`dubu-core`, `dubu-tokenizer`, `dubu-catalog`, `dubu-kernels`, `dubu-dist`, `dubu-kv`, `dubu-npu`, `dubu-models`, `dubu-engine`, `dubu-bench`, `dubu-quant`). [Standalone examples](crates/README.md) cover supported imports.
 
 [Native weights](catalog/native-weights.json) limit the public catalog to nine downloadable files and link them to four [model cards](catalog/cards/). Run `python scripts/prepare-hub.py` to validate the mirrors and cards. See [release preparation](docs/release.md) for local staging.
 
-| Package or module | Purpose |
-| --- | --- |
-| `crate::core` | Shared dtypes, quantization formats, `DubuConfig`, memory budgets, `.dubu` shards, SSD offload, media lock |
-| `crate::topo` | Topology `ResourceGraph`, `BackingGroup` alias dedup, `ContentionGroup` hyperedges, `ProvenanceTag`, and OS/TOML probes |
-| `crate::ledger` | Dual-quota `BudgetLedger`, atomic reservations, cgroup v2 page-cache controller, NVMe TBW guard, and host admission |
-| `crate::objects` | Logical object store (`ObjectKey`, `PlacementUnit`, `Refines`, `KvState` CoW machine, `Lease`, `FenceToken`) |
-| `crate::hal` | Hardware/storage/transport traits, `CompiledSubgraph` contract, dual-path storage backend, and `.dubu` `ShardBacking` adapter |
-| `crate::residency` | Unified `ResidencyEngine`, aligned `PoolAllocator`, two-phase `RetireQueue`, stale-CQE guard, and freq/recency cache |
-| `crate::plan` | Analytical cost/crossover models, contention water-filling, `PlacementPlanner`, and immutable `ExecutionTemplate` compiler |
-| `crate::sched` | Zero-alloc decode `ExecutionScheduler`, row-grouped prefill, split-submit NPU execution, and speculative rollback |
-| `crate::sim` | Quarantined deterministic `VirtualTopologyBackend`, Belady MIN oracle, fault injection, and 6-ablation harness |
-| `crate::gguf` | GGUF v3 header inspector, mmap reader, writer, and imatrix parser |
-| `crate::tokenizer` | Byte-level BPE and SentencePiece tokenizer with chat templates |
-| `crate::kernels` | CubeCL GPU/CPU kernels (GEMM/GEMV, attention, RoPE, MoE, norms, quant) |
-| `crate::kv` | Paged KV cache (`f16`, `q8`, `q4`, `k4v3`, `k4v2`) and compaction |
-| `crate::npu` | NPU probe, calibration, and hybrid prefill/draft backends |
-| `crate::dist` | Distributed TP/PP transport (`auto`, `usb4-ip`, `usb4-rdma`) and hetero split planning |
-| `crate::models` | Transformer architectures, loaders, LoRA/Heretic hooks, and `ExecutionScratch` |
-| `crate::engine` | Inference engine lifecycle, scheduler, admission, and inspection |
-| `crate::quant` | Budget-guided Row-Quad quantization and LoRA folding |
-| `crate::catalog` | Model/profile catalog verification, Hub pulls, hardware fit, and lock handling |
-| `dubu_server::media` | ComfyUI-only media gateway, workflow templating, and model verification |
-| `dubu-server` | OpenAI-compatible HTTP/SSE/realtime router and admin server |
-| `crate::bench` | Roofline, micro, layer, parity, and external benchmark harnesses |
-| `dubu-cli` | `dubu` CLI and interactive TUI |
-| `xtask` | Workspace check, test tiers, crate packaging, Compose, site, and release verifier |
+| Layer | Crate | Purpose |
+| --- | --- | --- |
+| 0 | `dubu-core` | Host-only dtypes, quant math, `DubuConfig`, `topo`, `ledger`, `objects`, `hal`, `residency`, `plan`, `sched`, `sim`, `gguf`, `core::ext` registries |
+| 1 | `dubu-tokenizer` | Host-only byte-level BPE and SentencePiece tokenizer with chat templates |
+| 1 | `dubu-catalog` | Host-only model/profile catalog verification, Hub pulls, hardware fit, and lock handling |
+| 1 | `dubu-kernels` | CubeCL GPU/CPU kernels (GEMM/GEMV, attention, RoPE, MoE, norms, quant) |
+| 2 | `dubu-dist` | Distributed TP/PP transport (`auto`, `usb4-ip`, `usb4-rdma`) and HIPRTC RDMA exchange |
+| 2 | `dubu-kv` | Paged KV cache (`f16`, `q8`, `q4`, `k4v3`, `k4v2`) and compaction |
+| 2 | `dubu-npu` | NPU probe, calibration, and hybrid prefill/draft backends |
+| 3 | `dubu-models` | Transformer & diffusion architectures, loaders, LoRA/Heretic hooks, `models::registry` |
+| 4 | `dubu-engine` | Inference engine lifecycle, scheduler, admission, speculative decoding, grammars |
+| 5 | `dubu-bench` | Roofline, micro, layer, parity, and pipeline benchmark harnesses |
+| 6 | `dubu-quant` | Budget-guided Row-Quad quantization, auto-calibration, and LoRA folding |
+| 7 | `dubu` | Thin SDK facade (`Model`, `ModelBuilder`, `GenerateParams`, optional `research`) |
+| 7 | `dubu-server` | Headless OpenAI/Responses/Realtime HTTP router, admin server, and ComfyUI media gateway |
+| 7 | `dubu-cli` | `dubu` CLI and interactive Ops TUI (`Status`, `Models`, `Console`, `System`, `Ctrl+K`) |
+| tool | `xtask` | Host-only workspace check, test tiers, crate packaging, Compose, site, and release verifier |

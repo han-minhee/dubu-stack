@@ -106,7 +106,7 @@ pub struct MediaService {
     stop_flag: Arc<AtomicBool>,
 }
 
-pub use dubu::serving::is_hex64;
+pub use crate::serving::is_hex64;
 
 fn parse_bounded_u32(
     val: Option<&Value>,
@@ -236,7 +236,7 @@ impl MediaService {
             None
         };
         std::fs::create_dir_all(&config.state_dir)?;
-        let lock_data = dubu::serving::load_lock(&config.lock_path)?;
+        let lock_data = crate::serving::load_lock(&config.lock_path)?;
         let speed_quants_candidate = config.speed_quants_path.clone().unwrap_or_else(|| {
             config
                 .lock_path

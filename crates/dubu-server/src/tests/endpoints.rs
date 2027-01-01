@@ -127,14 +127,14 @@ async fn server_appliance_and_openai_endpoints_work() {
     assert!(emb_resp.contains("\"embedding\":"), "emb_resp={emb_resp}");
 
     let lora_path = std::env::temp_dir().join("dubu_server_test_lora.gguf");
-    dubu::tooling::models::generate_synthetic_lora_gguf(
+    dubu_models::models::generate_synthetic_lora_gguf(
         Some(&gguf_path),
         None,
         &lora_path,
         4,
         8.0,
         LoraDtype::F16,
-        dubu::tooling::models::LoraTargetPreset::Attn,
+        dubu_models::models::LoraTargetPreset::Attn,
         0.05,
         7,
         None,

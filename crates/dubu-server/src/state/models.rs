@@ -99,7 +99,7 @@ impl ServerState {
             ));
         }
         if let Some(ref hook) = self.admission_hook
-            && let dubu::serving::AdmissionDecision::Denied { code, reason, .. } = hook()
+            && let crate::serving::AdmissionDecision::Denied { code, reason, .. } = hook()
         {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,

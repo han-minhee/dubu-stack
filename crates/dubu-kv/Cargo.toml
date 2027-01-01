@@ -1,0 +1,39 @@
+[package]
+name = "dubu-kv"
+description = "Paged KV cache, radix prefix reuse, compaction, and NVMe SSD spill"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["dubu-kernels/wgpu"]
+vulkan = ["wgpu", "dubu-kernels/vulkan"]
+metal = ["wgpu", "dubu-kernels/metal"]
+metal-native = ["dubu-kernels/metal-native"]
+hip = ["dubu-kernels/hip"]
+cuda = ["dubu-kernels/cuda"]
+cpu = ["dubu-kernels/cpu"]
+
+[dependencies]
+dubu-core.workspace = true
+dubu-kernels.workspace = true
+half.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
