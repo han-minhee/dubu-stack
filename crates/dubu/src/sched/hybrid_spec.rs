@@ -89,9 +89,11 @@ impl HybridSpecController {
         let proposal = self.drafter.propose(context, request.max(1));
         let drafter_gate_active = proposal.gate_active;
         let draft_tokens = proposal.emitted;
+        let max_verify_routes = draft_tokens.len().min(optimal_len.saturating_add(1));
+        let bounded_routes = &draft_routes[..draft_routes.len().min(max_verify_routes)];
         let boundary_plan = self
             .router_verifier
-            .plan(draft_routes, active_experts, optimal_len);
+            .plan(bounded_routes, active_experts, optimal_len);
         let verify_len = boundary_plan.kept_len;
         let (n_heads, key_dim, val_dim) = self.gdn_shape;
         let gdn_plan = GdnStateRebuildPlanner::plan(
@@ -190,11 +192,17 @@ mod tests {
         let plan = controller.plan_verify_step(&[1, 2, 3], &routes, &active, 10, 4);
         assert!(plan.drafter_gate_active);
         assert_eq!(plan.draft_tokens, vec![4, 1, 2, 3]);
-        assert_eq!(plan.boundary_plan.kept_len, 4);
+        // Verification routes are bounded to `L* + 1` (with default alpha=0.5, L*=2 -> 3).
+        let expected_bound = plan
+            .draft_tokens
+            .len()
+            .min(plan.verify_len_decision.optimal_len + 1);
+        assert_eq!(expected_bound, 3);
+        assert_eq!(plan.boundary_plan.kept_len, 3);
         assert_eq!(plan.boundary_plan.pruned_len, 0);
         assert_eq!(plan.gdn_plan.seq_len_before, 10);
-        assert_eq!(plan.gdn_plan.verify_len, 4);
-        assert_eq!(plan.gdn_plan.chunk_ranges, vec![0..2, 2..4]);
+        assert_eq!(plan.gdn_plan.verify_len, 3);
+        assert_eq!(plan.gdn_plan.chunk_ranges, vec![0..2, 2..3]);
         assert_eq!(plan.gdn_plan.planned_verify_state_writes, 0);
         assert!(plan.verify_len_decision.estimated_tok_per_s.is_finite());
 
@@ -215,6 +223,8 @@ mod tests {
         let suppressed = controller.plan_verify_step(&[1, 2, 3], &routes, &active, 10, 4);
         assert!(!suppressed.drafter_gate_active);
         assert!(suppressed.draft_tokens.is_empty());
+        assert_eq!(suppressed.boundary_plan.kept_len, 0);
+        assert_eq!(suppressed.gdn_plan.verify_len, 0);
 
         controller.shadow_record_step(4, 4);
         assert!(controller.drafter.gate_active);

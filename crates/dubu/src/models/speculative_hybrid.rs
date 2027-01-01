@@ -177,10 +177,14 @@ impl DynamicVerifyLengthSelector {
 
         // Conditional survival update: positions 1..=accepted succeeded, position
         // accepted+1 was reached and failed; positions beyond were not reached.
+        let max_draft = self
+            .cost
+            .max_draft
+            .min(self.p_accept.len().saturating_sub(1));
         let upper = accepted_clamped
             .saturating_add(1)
             .min(proposed_clamped)
-            .min(self.cost.max_draft);
+            .min(max_draft);
         if upper >= 1 {
             for (offset, slot) in self.p_accept[1..=upper].iter_mut().enumerate() {
                 let k = offset + 1;
@@ -222,13 +226,17 @@ impl DynamicVerifyLengthSelector {
         if (1.0 - a).abs() <= 1e-12 {
             return 1.0 + len as f64;
         }
-        let l = len.min(64) as i32;
-        1.0 + (a - a.powi(l + 1)) / (1.0 - a)
+        let exp = len as f64 + 1.0;
+        1.0 + (a - a.powf(exp)) / (1.0 - a)
     }
 
     /// Expected accepted tokens for verification length `len` under the tracked position curve.
     pub fn expected_accepted(&self, len: usize) -> f64 {
-        let l = len.min(self.cost.max_draft);
+        let max_draft = self
+            .cost
+            .max_draft
+            .min(self.p_accept.len().saturating_sub(1));
+        let l = len.min(max_draft);
         let mut sum = 0.0;
         let mut survival = 1.0;
         for k in 1..=l {
@@ -245,11 +253,16 @@ impl DynamicVerifyLengthSelector {
         let cold = sanitize_nonneg_finite(self.cost.expected_cold_miss_ms_per_token);
         let draft = sanitize_nonneg_finite(self.cost.draft_step_ms);
         let l = len as f64;
-        base + (l + 1.0) * marginal + l * cold + l * draft
+        let total = base + (l + 1.0) * marginal + l * cold + l * draft;
+        if total.is_finite() { total } else { f64::MAX }
     }
 
     /// Select `L* in 0..=max_draft` maximizing expected accepted tokens per millisecond.
     pub fn select(&self) -> VerifyLengthDecision {
+        let max_draft = self
+            .cost
+            .max_draft
+            .min(self.p_accept.len().saturating_sub(1));
         let baseline_ms = self.total_step_ms(0);
         let baseline_eff_ms = baseline_ms.max(MIN_STEP_MS);
         let baseline_expected = self.expected_accepted(0);
@@ -260,7 +273,7 @@ impl DynamicVerifyLengthSelector {
         let mut best_ms = baseline_ms;
         let mut best_efficiency = baseline_expected / baseline_eff_ms;
 
-        for len in 1..=self.cost.max_draft {
+        for len in 1..=max_draft {
             let expected = self.expected_accepted(len);
             let total_ms = self.total_step_ms(len);
             let efficiency = expected / total_ms.max(MIN_STEP_MS);
@@ -456,7 +469,7 @@ impl GdnStateRebuildPlanner {
         let mut chunk_ranges = Vec::new();
         let mut start = 0usize;
         while start < verify_len {
-            let end = (start + chunk_size).min(verify_len);
+            let end = start.saturating_add(chunk_size).min(verify_len);
             chunk_ranges.push(start..end);
             start = end;
         }
@@ -782,13 +795,11 @@ impl GdnState {
                     let out_slice = &mut outputs[t][h * vd..(h + 1) * vd];
                     for i in 0..kd {
                         let qi = q_slice[i];
-                        if qi == 0.0 {
-                            continue;
-                        }
                         let srow = head_off + i * vd;
                         let rrow = i * vd;
+                        let ptq_i = p_t_q[i];
                         for j in 0..vd {
-                            out_slice[j] += state_start[srow + j] * p_t_q[i] + r[rrow + j] * qi;
+                            out_slice[j] += state_start[srow + j] * ptq_i + r[rrow + j] * qi;
                         }
                     }
                 }
@@ -1156,8 +1167,12 @@ impl IncrementalSuffixAutomaton {
     pub fn new(config: SuffixAutomatonConfig) -> Self {
         let window_size = config.window_size.max(1);
         let min_match_len = config.min_match_len.max(1);
-        let max_history_tokens = config.max_history_tokens.max(min_match_len + 1);
-        let max_states = config.max_states.max(8);
+        let max_history_tokens = config
+            .max_history_tokens
+            .max(min_match_len.saturating_add(1));
+        let max_states = config
+            .max_states
+            .max(min_match_len.saturating_mul(2).max(8));
         let max_draft = config.max_draft.max(1);
         let activation_threshold = if config.activation_threshold.is_finite() {
             config.activation_threshold.clamp(0.0, 1.0)
@@ -1328,21 +1343,20 @@ impl IncrementalSuffixAutomaton {
             return (Vec::new(), matched_len, None);
         }
 
-        // Avoid self-overlap when the matched suffix already lives at the history tail:
-        // draft tokens must come strictly before the query occurrence.
-        let tail_matches_suffix = self.history.len() >= matched_len
-            && context.len() >= matched_len
-            && self.history[self.history.len() - matched_len..]
-                == context[context.len() - matched_len..];
-        let guard = if tail_matches_suffix {
-            self.history.len().saturating_sub(matched_len)
-        } else {
-            self.history.len()
-        };
-
         let mut candidate = state;
         let mut candidate_len = matched_len;
         loop {
+            // Recompute overlap guard per fallback candidate length so shorter suffix-link
+            // matches on full indexed history are not blocked by the longer match's guard.
+            let tail_matches_suffix = self.history.len() >= candidate_len
+                && context.len() >= candidate_len
+                && self.history[self.history.len() - candidate_len..]
+                    == context[context.len() - candidate_len..];
+            let guard = if tail_matches_suffix {
+                self.history.len().saturating_sub(candidate_len)
+            } else {
+                self.history.len()
+            };
             let st = &self.index.states[candidate as usize];
             let end = st.end_pos as usize;
             let start = end.saturating_add(1);
@@ -1412,13 +1426,16 @@ impl IncrementalSuffixAutomaton {
         actual_continuation: &[u32],
     ) -> (usize, usize) {
         let raw = self.propose_raw(context, max_draft);
-        let accepted = raw
+        // Score only over tokens actually observed so unobserved tail positions do not
+        // depress shadow hit rate and block re-activation.
+        let observed = raw.len().min(actual_continuation.len());
+        let accepted = raw[..observed]
             .iter()
-            .zip(actual_continuation.iter())
+            .zip(actual_continuation[..observed].iter())
             .take_while(|(a, b)| a == b)
             .count();
-        self.shadow_record_step(raw.len(), accepted);
-        (raw.len(), accepted)
+        self.shadow_record_step(observed, accepted);
+        (observed, accepted)
     }
 }
 
@@ -2389,7 +2406,6 @@ mod tests {
                 stats.saw_gate_off = true;
                 stats.gate_suppressed_steps += 1;
                 let target_token = argmax(&state.logits);
-                controller.record_verify_outcome(0, 0, 0.0, 0.0);
                 let _ = controller.check_shadow_hit(&context, raw_request, &[target_token]);
                 stats.emitted.push(target_token);
                 model.step_token(target_token, &mut state, &mut stats.gemms);
@@ -2796,6 +2812,34 @@ mod tests {
         assert!(
             p99 < threshold_us,
             "SAM lookup p99 {p99:.2}us exceeded {threshold_us:.2}us"
+        );
+    }
+
+    #[test]
+    fn gdn_block_parallel_sparse_q_regression() {
+        // Verifier counterexample: S=[0, 1]^T, q=[1, 0], k=[1, 1], decay=beta=1, v=[0].
+        // Autoregressive output is -1.0; skipping qi==0 dropped (P^T q)[1] and yielded 0.0.
+        let mut s_ref = GdnState::from_data(1, 2, 1, vec![0.0, 1.0]);
+        let s_par = s_ref.clone();
+        let step = GdnStepInputs::new(
+            1,
+            2,
+            1,
+            vec![1.0, 0.0],
+            vec![1.0, 1.0],
+            vec![0.0],
+            vec![1.0],
+            vec![1.0],
+        );
+        let y_ref = s_ref.step_autoregressive(&step);
+        let par = s_par.verify_block_parallel(std::slice::from_ref(&step), 1);
+        assert_eq!(par.state_writes, 0);
+        assert!((y_ref[0] - (-1.0)).abs() < 1e-6, "got y_ref={}", y_ref[0]);
+        assert!(
+            (par.outputs[0][0] - y_ref[0]).abs() < 1e-6,
+            "got par={} vs ref={}",
+            par.outputs[0][0],
+            y_ref[0]
         );
     }
 }
