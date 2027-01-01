@@ -6,11 +6,17 @@
 //! - [`dispatch`]: unified GPU||NPU linear dispatch (`M`-split, single GEMM, dual-branch overlap).
 //! - [`ffn`]: concurrent MoE shared-expert execution and fused FFN dispatch.
 //! - [`diffusion`]: unified GPU||NPU linear and FFN dispatch for native diffusion models.
+//! - [`metal_mpp`]: Metal 4 MPP capability probe and versioned FFI descriptor contract.
+//! - [`xdna_iron`]: AMD XDNA 2 `dma-buf`/IRON dispatch contract.
+//! - [`intel_l0`]: Intel Level Zero direct-graph command/fence contract.
 
 pub mod cache;
 pub mod diffusion;
 pub mod dispatch;
 pub mod ffn;
+pub mod intel_l0;
+pub mod metal_mpp;
+pub mod xdna_iron;
 
 pub use cache::{
     dequantize_weight_to_kn_f16, prewarm_layer_weights_bounded, prewarm_layer_weights_bounded_timed,
@@ -27,6 +33,21 @@ pub use dispatch::{
 pub use ffn::{
     FusedFfnOutcome, SharedExpertWeights, prepare_shared_expert_weights, run_shared_expert_host,
     try_ffn_npu_fused, try_ffn_npu_fused_with_act, try_ffn_npu_fused_with_act_ex,
+};
+pub use intel_l0::{
+    INTEL_L0_STATIC_TILE_LARGE, INTEL_L0_STATIC_TILE_SMALL, INTEL_L0_USM_PAGE_ALIGN_BYTES,
+    IntelL0CommandListSpec, IntelL0DirectGraphContract, IntelL0FallbackReason, IntelL0FenceSpec,
+    IntelL0StaticBucket, plan_intel_l0_direct_graph,
+};
+pub use metal_mpp::{
+    METAL_MPP_CONTRACT_VERSION, METAL_MPP_STRIDE_ALIGNMENT_BYTES, MetalMppAvailability,
+    MetalMppCapability, MetalMppContractError, MetalMppFallbackReason, MetalMppFfiContract,
+    probe_metal4_mpp_capability,
+};
+pub use xdna_iron::{
+    XDNA_BFP16_BLOCK, XDNA_DMABUF_ROW_ALIGN_BYTES, XDNA_PAGE_ALIGN_BYTES,
+    XDNA_SUPPORTED_GFX_TARGET, XdnaDmabufDescriptor, XdnaIronContract, XdnaIronFallbackReason,
+    XdnaIronHardware, XdnaTileSpec, validate_xdna_iron_dispatch,
 };
 
 use crate::core::fwht_blocks32;
