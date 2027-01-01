@@ -27,6 +27,10 @@ Split one model across machines linked by USB4 or Thunderbolt using **`usb4-ip`*
 2. Launch with `-s cluster.transport=usb4-rdma` (see [Serve models](serving.md)) or Compose with `DUBU_CLUSTER__TRANSPORT=usb4` and `USB4_SOCKET_DIR`.
 3. Restart both ranks together if a link drops or the split changes.
 
+### Shared-PPT APU & Spin-Budget Tuning (Strix Halo)
+
+On dual Strix Halo APUs (`85W` / `85W`, no OS fan/PWM control), leave CPU `boost=0`, `scaling_governor=powersave`, and GPU `dpm=auto` so RDMA polling does not starve shared-PPT prefill (`mistral-5-flash-200gb` `cold C=1`: `5.5 → 14.2 tok/s`, TTFT `8,725 → 1,541 ms`, `87.0 → 68.2°C`; `ling-3.3-flash-200gb`: `3.4 → 9.3 tok/s`, TTFT `14,148 → 2,282 ms`, `93.5 → 68.2°C`). Setting `DUBU_USB4_SPIN_US=2000` (now the default) avoids sleep backoff inside active collectives (`P2P 8 KiB`: `328.1 → 19.3 µs` `17.0×`, `16 KiB`: `12.0×`, `256 KiB`: `4.04×`, raw bidir `4 MiB`: `+18%`, `AllReduce 3 MiB`: `+11%`) while preserving idle-thermal savings.
+
 See [Device matrix](engine/device-matrix.md#2-multi-node-cluster-support-2-4-and-8-nodes) for 2-, 4-, and 8-node placement.
 
 [Serve models](serving.md) · [Deploy appliance](deployment.md) · [Tested systems](systems.md) · [Install](setup.md)

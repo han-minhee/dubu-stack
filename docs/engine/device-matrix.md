@@ -29,10 +29,12 @@ No mandatory compile-time SDK links are required. Run `dubu bench hardware npu -
 
 | Hardware | NPU | Runtime | Zero-Copy Path | Verified Result |
 | --- | --- | --- | --- | --- |
-| **Apple M4** (24 GiB UMA) | ANE (`38 TOPS`) | CoreML (MILSpec v7) | `IOSurface` (64 B) | `3.71 TF/s` NPU · **`4.09 TF/s`** concurrent (`18/18` exact) |
-| **AMD Strix / Gorgon Halo** | XDNA 2 (`58 TOPS`) | XRT (`bfp16ebs8`) | `dma-buf` / pinned stage | `19.66 TF/s` pre-packed · `9.70 TF/s` zero-copy · **`10.06 TF/s`** concurrent (`120W`) |
-| **Snapdragon X2 Elite** | Hexagon V81 (`80 TOPS`) | QNN HTP (Dual-HMX) | FastRPC shared mem | `2.49 TF/s` Dual-HMX · **`3.24 TF/s`** concurrent (`24/24` exact) |
-| **Intel Core Ultra 7 356H** | NPU 5000 (`50 TOPS`) | OpenVINO C runtime | Level Zero USM / `dma-buf` | **`1.03 TF/s`** (`256×4096²`) · `1.24×` (`256×5376²`, zero `DEVICE_LOST`) |
+| **Apple M4** (24 GiB UMA) | ANE (`38 TOPS`) | CoreML (MILSpec v7) | `IOSurface` (64 B) | `3.64–3.71 TF/s` NPU · **`3.78–4.09 TF/s`** concurrent (`18/18` exact) |
+| **AMD Strix / Gorgon Halo** | XDNA 2 (`58 TOPS`) | XRT (`bfp16ebs8`) | `dma-buf` / pinned stage | `19.66 TF/s` pre-packed · `9.70` (`120W`) / `9.25` (`85W`) zero-copy · **`10.06`** (`120W`) / `7.92 TF/s` (`85W`) concurrent |
+| **Snapdragon X2 Elite** | Hexagon V81 (`80 TOPS`) | QNN HTP (Dual-HMX) | FastRPC shared mem | `2.87 TF/s` Dual-HMX · **`3.43 TF/s`** concurrent (`eta=0.90×`, `24/24` exact) |
+| **Intel Core Ultra 7 356H** | NPU 5000 (`50 TOPS`) | OpenVINO C runtime | Level Zero USM / `dma-buf` | **`1.03 TF/s`** (`256×4096²`) · **`0.97 TF/s`** (`256×5376²`, **`3.17×`** w/ `5376` direct, zero `DEVICE_LOST`) |
+
+*Note:* `DUBU_Q4K_COMPACT=1` (`148 B/blk` vs `160 B/blk`) speeds up large MLP/prefill across L4 (`2.70×` `27B MLP`), `gfx1151` (`2.78×` `Prefill B=64`, `9.99 eff TF/s`), Adreno X2-90 (`+26.9%`), Apple M4 (`103.5 GB/s`), and Intel Xe (`+18.0%` `Prefill B=64`). On Strix Halo shared-PPT APUs (`85W`), `boost=0, powersave, dpm=auto` is recommended for TP2 and GPU-bound 30B+ serving (`docs/systems.md`). On Intel Xe iGPUs, `B=16/32/64` dynamic M-tile sizing in `cmma_xmx` remains a prefill follow-up.
 
 ## 2. Multi-Node Cluster Support (`2`, `4`, and `8` Nodes)
 
