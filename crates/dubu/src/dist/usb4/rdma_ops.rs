@@ -1,10 +1,199 @@
 use super::*;
 
+/// Hard 2 MiB cap mirroring `crates/dubu/src/kernels/hiprtc/rdma.rs::MAX_COHERENT_AR_RING_BYTES`.
+/// Coherent/zero-copy AllReduce staging fast paths only apply to small TP2 payloads
+/// (decode vectors ~10-14 KiB and <= 1 MiB ARs), never weights/KV.
+pub(super) const MAX_COHERENT_AR_RING_BYTES: usize = 2 * 1024 * 1024;
+
+/// Pointer alignment required by the vectorized zero-copy AR pack/unpack kernels.
+pub(super) const TP2_ZERO_COPY_AR_ALIGN: usize = 16;
+
+/// Bounded spin window for small TP2 decode ARs before yielding/sleeping, so wake-ups do
+/// not add jitter to low-latency decode collectives while timeouts remain finite.
+const FAST_AR_POLL_SPIN_BUDGET: Duration = Duration::from_millis(10);
+
+/// Eligibility predicate for the direct zero-copy TP2 AllReduce MR fast path.
+///
+/// Requires `world_size == 2`, a non-empty payload within the explicit 2 MiB coherent AR
+/// cap, power-of-two pointer alignment at `alignment` bytes, and bounds inside both MRs.
+pub(super) fn tp2_zero_copy_ar_eligible(
+    world_size: usize,
+    nbytes: usize,
+    send_ptr: *const u8,
+    send_len: usize,
+    recv_ptr: *const u8,
+    recv_len: usize,
+    alignment: usize,
+) -> bool {
+    if world_size != 2
+        || nbytes == 0
+        || nbytes > MAX_COHERENT_AR_RING_BYTES
+        || nbytes > send_len
+        || nbytes > recv_len
+        || alignment == 0
+        || !alignment.is_power_of_two()
+    {
+        return false;
+    }
+    if send_ptr.is_null() || recv_ptr.is_null() {
+        return false;
+    }
+    let send_addr = send_ptr as usize;
+    let recv_addr = recv_ptr as usize;
+    if send_addr.checked_add(nbytes).is_none() || recv_addr.checked_add(nbytes).is_none() {
+        return false;
+    }
+    send_addr % alignment == 0 && recv_addr % alignment == 0
+}
+
+/// Read-only ABI view of the GPU-published AllReduce timeout sentinel mailbox.
+///
+/// Layout matches `kernels::hiprtc::rdma::HostTimeoutMailbox` and the device offsets in
+/// `13_dist_rdma_fused.hip` (64-byte aligned, 64 bytes): offset 0 status, 4 error_code,
+/// 8 timeout_count, 16 last_seq, 24 last_elapsed_cycles, 32..64 reserved.
+#[repr(C, align(64))]
+#[allow(dead_code)]
+pub(super) struct TimeoutMailboxAbi {
+    status: AtomicU32,
+    error_code: AtomicU32,
+    timeout_count: AtomicU32,
+    _pad0: AtomicU32,
+    last_seq: AtomicU64,
+    last_elapsed_cycles: AtomicU64,
+    _reserved: [AtomicU64; 4],
+}
+
+const MAILBOX_STATUS_IDLE: u32 = 0;
+const MAILBOX_STATUS_WAITING: u32 = 1;
+const MAILBOX_STATUS_TIMEOUT: u32 = 2;
+const MAILBOX_STATUS_ERROR: u32 = 3;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAILBOX_ERR_NONE: u32 = 0;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAILBOX_ERR_WAIT_TIMEOUT: u32 = 1;
+
+impl TimeoutMailboxAbi {
+    #[allow(dead_code)]
+    pub(super) fn new() -> Self {
+        Self {
+            status: AtomicU32::new(MAILBOX_STATUS_IDLE),
+            error_code: AtomicU32::new(MAILBOX_ERR_NONE),
+            timeout_count: AtomicU32::new(0),
+            _pad0: AtomicU32::new(0),
+            last_seq: AtomicU64::new(0),
+            last_elapsed_cycles: AtomicU64::new(0),
+            _reserved: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+
+    /// Acquire-load the terminal mailbox status and map timeout/device errors into `DistError`.
+    /// Payload fields are only read AFTER observing a terminal `status`, matching the GPU's
+    /// `__threadfence_system()` + `status` release store publication order.
+    fn check_error(&self) -> Option<DistError> {
+        let status = self.status.load(Ordering::Acquire);
+        if status == MAILBOX_STATUS_IDLE || status == MAILBOX_STATUS_WAITING {
+            return None;
+        }
+        let error_code = self.error_code.load(Ordering::Acquire);
+        let timeout_count = self.timeout_count.load(Ordering::Acquire);
+        let last_seq = self.last_seq.load(Ordering::Acquire);
+        let last_elapsed_cycles = self.last_elapsed_cycles.load(Ordering::Acquire);
+        if status == MAILBOX_STATUS_TIMEOUT {
+            return Some(DistError::Timeout(format!(
+                "GPU AllReduce wait timeout sentinel fired: seq={last_seq}, elapsed_cycles={last_elapsed_cycles}, timeout_count={timeout_count}, error_code={error_code}"
+            )));
+        }
+        if status == MAILBOX_STATUS_ERROR {
+            return Some(DistError::Protocol(format!(
+                "GPU AllReduce wait sentinel error: status={status}, error_code={error_code}, seq={last_seq}, elapsed_cycles={last_elapsed_cycles}, timeout_count={timeout_count}"
+            )));
+        }
+        Some(DistError::Protocol(format!(
+            "GPU AllReduce wait sentinel returned unknown status {status}"
+        )))
+    }
+}
+
+impl Default for TimeoutMailboxAbi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Usb4Inner {
+    /// True when this endpoint can use the direct zero-copy TP2 AR fast path for
+    /// `send_mr[send_off..] -> peer recv slot`.
+    #[inline]
+    pub(super) fn tp2_zero_copy_ar_mr_eligible(&self, send_off: usize, nbytes: usize) -> bool {
+        if self.world_size != 2 || nbytes == 0 || send_off > self.send_mr.len() {
+            return false;
+        }
+        if !send_off.is_multiple_of(TP2_ZERO_COPY_AR_ALIGN)
+            || !self.tp2_half_cap.is_multiple_of(TP2_ZERO_COPY_AR_ALIGN)
+        {
+            return false;
+        }
+        let send_len = self.send_mr.len() - send_off;
+        let send_ptr = self.send_mr.as_ptr().wrapping_add(send_off);
+        let recv_ptr = self.recv_mr.as_ptr();
+        tp2_zero_copy_ar_eligible(
+            self.world_size,
+            nbytes,
+            send_ptr,
+            send_len,
+            recv_ptr,
+            self.tp2_half_cap,
+            TP2_ZERO_COPY_AR_ALIGN,
+        )
+    }
+
+    #[inline]
+    pub(super) fn poll_send_and_recv_tp2_ar(
+        &self,
+        p: &PeerRdma,
+        nbytes: usize,
+        timeout: Duration,
+    ) -> Result<(WorkCompletion, WorkCompletion)> {
+        if self.tp2_zero_copy_ar_mr_eligible(0, nbytes) {
+            Self::poll_send_and_recv_low_latency(p, timeout)
+        } else {
+            Self::poll_send_and_recv(p, timeout)
+        }
+    }
+
     #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
     #[inline]
     pub(crate) fn exchange_peer_mr_no_refill(&self, nbytes: usize) -> Result<usize> {
-        self.exchange_peer_mr_at_offset(0, nbytes)
+        self.exchange_peer_mr_fast_or_full(0, nbytes)
+    }
+
+    /// Small `<= 2 MiB` TP2 AllReduce payloads use validated direct MR posting with a bounded
+    /// low-latency poll; larger payloads or non-2-rank collectives use the existing full-MR path.
+    #[cfg_attr(not(all(feature = "hip", target_os = "linux")), allow(dead_code))]
+    #[inline]
+    pub(crate) fn exchange_peer_mr_fast_or_full(
+        &self,
+        send_off: usize,
+        nbytes: usize,
+    ) -> Result<usize> {
+        let fast = self.tp2_zero_copy_ar_mr_eligible(send_off, nbytes);
+        self.exchange_peer_mr_inner(send_off, nbytes, fast, false)
+    }
+
+    /// Exchange direct MR range and consume/refill standing recv counters while holding `op_lock`.
+    #[inline]
+    pub(crate) fn exchange_peer_mr_fast_and_refill(
+        &self,
+        send_off: usize,
+        nbytes: usize,
+    ) -> Result<usize> {
+        let fast = self.tp2_zero_copy_ar_mr_eligible(send_off, nbytes);
+        self.exchange_peer_mr_inner(send_off, nbytes, fast, true)
     }
 
     /// Exchange `send_mr[send_off..send_off + nbytes]` into the peer's next ping-pong `recv_mr`
@@ -15,6 +204,16 @@ impl Usb4Inner {
         &self,
         send_off: usize,
         nbytes: usize,
+    ) -> Result<usize> {
+        self.exchange_peer_mr_fast_or_full(send_off, nbytes)
+    }
+
+    fn exchange_peer_mr_inner(
+        &self,
+        send_off: usize,
+        nbytes: usize,
+        fast_zero_copy: bool,
+        refill_imm_recv: bool,
     ) -> Result<usize> {
         if self.world_size != 2 {
             return Err(DistError::Unsupported(
@@ -40,6 +239,8 @@ impl Usb4Inner {
         let remote_off = self.next_pingpong_offset(half_cap);
         let t0 = Instant::now();
         let wr_send = self.alloc_wr();
+        // Direct MR slice posting: `send_mr` is already populated (GPU or host) and the peer
+        // writes straight into our registered `recv_mr` slot without any host bounce copy.
         p.qp.post_rdma_write_imm(
             wr_send,
             &self.send_mr,
@@ -49,13 +250,20 @@ impl Usb4Inner {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Self::poll_send_and_recv(p, Duration::from_secs(600))?;
+        if fast_zero_copy {
+            Self::poll_send_and_recv_low_latency(p, Duration::from_secs(600))?;
+        } else {
+            Self::poll_send_and_recv(p, Duration::from_secs(600))?;
+        }
         self.stats.record(
             true,
             nbytes as u64,
             nbytes as u64,
             t0.elapsed().as_micros() as u64,
         );
+        if refill_imm_recv {
+            self.consume_and_refill_imm_recv(p)?;
+        }
         Ok(remote_off)
     }
 
@@ -211,7 +419,34 @@ impl Usb4Inner {
         p: &PeerRdma,
         timeout: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
-        let spin_budget = resolve_spin_budget();
+        Self::poll_send_and_recv_with_sentinel(p, timeout, None)
+    }
+
+    pub(super) fn poll_send_and_recv_with_sentinel(
+        p: &PeerRdma,
+        timeout: Duration,
+        sentinel: Option<&TimeoutMailboxAbi>,
+    ) -> Result<(WorkCompletion, WorkCompletion)> {
+        Self::poll_send_and_recv_inner(p, timeout, sentinel, resolve_spin_budget())
+    }
+
+    pub(super) fn poll_send_and_recv_low_latency(
+        p: &PeerRdma,
+        timeout: Duration,
+    ) -> Result<(WorkCompletion, WorkCompletion)> {
+        let spin_budget = resolve_spin_budget().min(FAST_AR_POLL_SPIN_BUDGET);
+        Self::poll_send_and_recv_inner(p, timeout, None, spin_budget)
+    }
+
+    fn poll_send_and_recv_inner(
+        p: &PeerRdma,
+        timeout: Duration,
+        sentinel: Option<&TimeoutMailboxAbi>,
+        spin_budget: Duration,
+    ) -> Result<(WorkCompletion, WorkCompletion)> {
+        if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+            return Err(err);
+        }
         let mut s_done: Option<WorkCompletion> = p.pop_overflow_send();
         let mut r_done: Option<WorkCompletion> = p.pop_overflow_recv();
         if let (Some(sw), Some(rw)) = (s_done, r_done) {
@@ -240,12 +475,21 @@ impl Usb4Inner {
                 }
             }
             if let (Some(sw), Some(rw)) = (s_done, r_done) {
+                if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+                    return Err(err);
+                }
                 return Ok((
                     check_wc(sw, "rdma_write_imm send")?,
                     check_wc(rw, "rdma_write_imm recv")?,
                 ));
             }
             spins = spins.wrapping_add(1);
+            // Bounded sentinel check every 16 spins (acquire-loaded coherent mailbox).
+            if (spins & 15) == 0
+                && let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error)
+            {
+                return Err(err);
+            }
             if (spins & 31) == 0 {
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
@@ -269,6 +513,19 @@ impl Usb4Inner {
         timeout: Option<Duration>,
         what: &str,
     ) -> Result<WorkCompletion> {
+        Self::poll_one_blocking_with_sentinel(p, expect_send, timeout, what, None)
+    }
+
+    pub(super) fn poll_one_blocking_with_sentinel(
+        p: &PeerRdma,
+        expect_send: bool,
+        timeout: Option<Duration>,
+        what: &str,
+        sentinel: Option<&TimeoutMailboxAbi>,
+    ) -> Result<WorkCompletion> {
+        if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+            return Err(err);
+        }
         if let Some(wc) = if expect_send {
             p.pop_overflow_send()
         } else {
@@ -292,9 +549,17 @@ impl Usb4Inner {
                 }
             }
             if let Some(wc) = matched {
+                if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+                    return Err(err);
+                }
                 return check_wc(wc, what);
             }
             spins = spins.wrapping_add(1);
+            if (spins & 15) == 0
+                && let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error)
+            {
+                return Err(err);
+            }
             if (spins & 31) == 0 {
                 let elapsed = start.elapsed();
                 if let Some(limit) = timeout
@@ -346,5 +611,147 @@ impl Usb4Inner {
         self.stats
             .record(false, 0, buf.len() as u64, t0.elapsed().as_micros() as u64);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coherent_ar_ring_cap_matches_rdma_side() {
+        assert_eq!(MAX_COHERENT_AR_RING_BYTES, 2 * 1024 * 1024);
+        assert!(MAX_COHERENT_AR_RING_BYTES.is_multiple_of(TP2_ZERO_COPY_AR_ALIGN));
+    }
+
+    #[test]
+    fn tp2_zero_copy_ar_fast_path_eligibility() {
+        let send = 0x1000_0000usize as *const u8;
+        let recv = 0x2000_0000usize as *const u8;
+        let cap = MAX_COHERENT_AR_RING_BYTES;
+
+        for nbytes in [1usize, 10 * 1024, 14 * 1024, 1024 * 1024, cap] {
+            assert!(
+                tp2_zero_copy_ar_eligible(2, nbytes, send, cap, recv, cap, 16),
+                "expected {nbytes} B TP2 payload to be eligible"
+            );
+        }
+        // Reject: non-TP2 world sizes.
+        assert!(!tp2_zero_copy_ar_eligible(1, 8, send, cap, recv, cap, 16));
+        assert!(!tp2_zero_copy_ar_eligible(3, 8, send, cap, recv, cap, 16));
+        // Reject: zero or over-cap payloads.
+        assert!(!tp2_zero_copy_ar_eligible(2, 0, send, cap, recv, cap, 16));
+        assert!(!tp2_zero_copy_ar_eligible(
+            2,
+            cap + 1,
+            send,
+            cap + 1,
+            recv,
+            cap + 1,
+            16
+        ));
+        // Reject: bounds not covered by send/recv MRs.
+        assert!(!tp2_zero_copy_ar_eligible(
+            2, 1024, send, 1023, recv, cap, 16
+        ));
+        assert!(!tp2_zero_copy_ar_eligible(
+            2, 1024, send, cap, recv, 1023, 16
+        ));
+        // Reject: null/misaligned pointers and bad alignment arguments.
+        assert!(!tp2_zero_copy_ar_eligible(
+            2,
+            8,
+            std::ptr::null(),
+            cap,
+            recv,
+            cap,
+            16
+        ));
+        assert!(!tp2_zero_copy_ar_eligible(
+            2,
+            8,
+            send,
+            cap,
+            std::ptr::null(),
+            cap,
+            16
+        ));
+        assert!(!tp2_zero_copy_ar_eligible(2, 8, send, cap, recv, cap, 0));
+        assert!(!tp2_zero_copy_ar_eligible(2, 8, send, cap, recv, cap, 3));
+        assert!(!tp2_zero_copy_ar_eligible(
+            2,
+            8,
+            (0x1000_0001usize) as *const u8,
+            cap,
+            recv,
+            cap,
+            16
+        ));
+        assert!(!tp2_zero_copy_ar_eligible(
+            2,
+            8,
+            send,
+            cap,
+            (0x2000_0004usize) as *const u8,
+            cap,
+            16
+        ));
+        assert!(tp2_zero_copy_ar_eligible(
+            2,
+            8,
+            0x1000_0008usize as *const u8,
+            cap,
+            0x2000_0018usize as *const u8,
+            cap,
+            8
+        ));
+    }
+
+    #[test]
+    fn timeout_mailbox_abi_layout_and_error_mapping() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(align_of::<TimeoutMailboxAbi>(), 64);
+        assert_eq!(size_of::<TimeoutMailboxAbi>(), 64);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, status), 0);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, error_code), 4);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, timeout_count), 8);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, _pad0), 12);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, last_seq), 16);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, last_elapsed_cycles), 24);
+        assert_eq!(offset_of!(TimeoutMailboxAbi, _reserved), 32);
+
+        let mb = TimeoutMailboxAbi::new();
+        assert!(mb.check_error().is_none());
+        mb.status.store(MAILBOX_STATUS_WAITING, Ordering::Release);
+        assert!(mb.check_error().is_none());
+
+        mb.error_code
+            .store(MAILBOX_ERR_WAIT_TIMEOUT, Ordering::Release);
+        // Must NOT trigger before terminal `status` is release-published.
+        assert!(mb.check_error().is_none());
+        mb.last_seq.store(17, Ordering::Release);
+        mb.last_elapsed_cycles.store(5_000_123, Ordering::Release);
+        mb.timeout_count.store(1, Ordering::Release);
+        mb.status.store(MAILBOX_STATUS_TIMEOUT, Ordering::Release);
+        let err = mb.check_error().expect("timeout must map to DistError");
+        assert!(matches!(err, DistError::Timeout(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("seq=17"), "unexpected timeout message: {msg}");
+        assert!(msg.contains("elapsed_cycles=5000123"), "unexpected: {msg}");
+
+        let mb_err = TimeoutMailboxAbi::new();
+        mb_err.status.store(MAILBOX_STATUS_ERROR, Ordering::Release);
+        mb_err.error_code.store(2, Ordering::Release);
+        assert!(matches!(mb_err.check_error(), Some(DistError::Protocol(_))));
+
+        let unknown = TimeoutMailboxAbi::new();
+        unknown.status.store(77, Ordering::Release);
+        assert!(matches!(
+            unknown.check_error(),
+            Some(DistError::Protocol(_))
+        ));
+
+        assert!(FAST_AR_POLL_SPIN_BUDGET >= Duration::from_millis(5));
+        assert!(FAST_AR_POLL_SPIN_BUDGET <= Duration::from_millis(50));
     }
 }

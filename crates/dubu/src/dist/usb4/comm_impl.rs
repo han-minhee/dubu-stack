@@ -71,7 +71,10 @@ impl CommBackend for Usb4Comm {
                 )
                 .map_err(map_rdma_err)?;
 
-                Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
+                // Small `<= 2 MiB` TP2 ARs use the validated direct-MR low-latency poll path;
+                // larger payloads keep the existing full-MR poll behavior.
+                self.inner
+                    .poll_send_and_recv_tp2_ar(p, nbytes, Duration::from_secs(600))?;
                 let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
                 add_wire_floats(rmr, self.wire, chunk);
                 self.inner.consume_and_refill_imm_recv(p)?;
@@ -552,7 +555,9 @@ impl CommBackend for Usb4Comm {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
+        // Direct-MR small TP2 fast path avoids host bounce copies and wake-up stalls.
+        self.inner
+            .poll_send_and_recv_tp2_ar(p, nbytes, Duration::from_secs(600))?;
         let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
         self.inner.stats.record(
             true,
@@ -610,7 +615,8 @@ impl CommBackend for Usb4Comm {
             wr_send,
         )
         .map_err(map_rdma_err)?;
-        Usb4Inner::poll_send_and_recv(p, Duration::from_secs(600))?;
+        self.inner
+            .poll_send_and_recv_tp2_ar(p, nbytes, Duration::from_secs(600))?;
         let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
         self.inner.stats.record(
             true,
@@ -653,6 +659,12 @@ impl CommBackend for Usb4Comm {
             return Err(DistError::Unsupported(format!(
                 "exchange_peer_mr_raw len {nbytes} exceeds MR chunk {max_chunk}"
             )));
+        }
+        // Fast path: small `<= 2 MiB` TP2 AllReduce payloads post directly from the
+        // registered send MR into the registered recv MR without any bounce copy. Larger
+        // payloads and non-TP2 ranks fall through to the existing full-MR exchange path.
+        if self.inner.tp2_zero_copy_ar_mr_eligible(0, nbytes) {
+            return self.inner.exchange_peer_mr_fast_and_refill(0, nbytes);
         }
         let _op = self
             .inner

@@ -769,3 +769,138 @@ add_f32_with_peer_quant_hdr_w32(
     const float peer_x = wave32_fwht32_reg(static_cast<float>(q) * s, lane);
     dst[elem_idx] += peer_x;
 }
+
+// =========================================================================
+// U2: Coherent AR Staging Ring Timeout Sentinel (GPU-polled ~50 ms guard)
+// =========================================================================
+//
+// HostTimeoutMailbox ABI (64-byte aligned, 64 bytes total; coherent host memory):
+//   offset  0: status              (u32)  release-stored terminal state
+//   offset  4: error_code          (u32)
+//   offset  8: timeout_count       (u32)  monotonic across launches
+//   offset 12: _pad                (u32)
+//   offset 16: last_seq            (u64)  sequence/epoch being waited on
+//   offset 24: last_elapsed_cycles (u64)  wall-clock cycles at timeout
+//   offset 32: reserved[4]         (u64 x 4)
+//
+// wall_clock64() increments at the constant gfx1151 wall-clock rate (nominal 100 MHz,
+// queryable via hipDeviceAttributeWallClockRate). 50 ms at 100 MHz = 5,000,000 cycles.
+// Host callers pass an explicit max_cycles (see rdma::cycles_for_50ms); max_cycles == 0
+// selects this default.
+static constexpr unsigned long long DIST_WAIT_TIMEOUT_CYCLES_DEFAULT = 5000000ULL;
+static constexpr unsigned int DIST_MAILBOX_STATUS_IDLE = 0u;
+static constexpr unsigned int DIST_MAILBOX_STATUS_WAITING = 1u;
+static constexpr unsigned int DIST_MAILBOX_STATUS_TIMEOUT = 2u;
+static constexpr unsigned int DIST_MAILBOX_STATUS_ERROR = 3u;
+static constexpr unsigned int DIST_MAILBOX_ERR_NONE = 0u;
+static constexpr unsigned int DIST_MAILBOX_ERR_WAIT_TIMEOUT = 1u;
+static constexpr unsigned int DIST_MAILBOX_ERR_INVALID_ARG = 2u;
+
+// Publish a terminal timeout/error record to the coherent host-visible mailbox.
+// Scalar-only (no local arrays) to keep fused callers at 0 VGPR spills.
+__device__ __forceinline__ void publish_mailbox_error(
+    unsigned char* mailbox,
+    unsigned int status,
+    unsigned int error_code,
+    unsigned long long last_seq,
+    unsigned long long elapsed_cycles)
+{
+    if (mailbox == nullptr) {
+        return;
+    }
+    unsigned int* mb_status = reinterpret_cast<unsigned int*>(mailbox + 0);
+    unsigned int* mb_error = reinterpret_cast<unsigned int*>(mailbox + 4);
+    unsigned int* mb_timeout_count = reinterpret_cast<unsigned int*>(mailbox + 8);
+    unsigned long long* mb_last_seq =
+        reinterpret_cast<unsigned long long*>(mailbox + 16);
+    unsigned long long* mb_last_elapsed =
+        reinterpret_cast<unsigned long long*>(mailbox + 24);
+    __atomic_store_n(mb_error, error_code, __ATOMIC_RELEASE);
+    __atomic_store_n(mb_last_seq, last_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(mb_last_elapsed, elapsed_cycles, __ATOMIC_RELEASE);
+    if (status == DIST_MAILBOX_STATUS_TIMEOUT) {
+        atomicAdd_system(mb_timeout_count, 1u);
+    }
+    __threadfence_system();
+    __atomic_store_n(mb_status, status, __ATOMIC_RELEASE);
+}
+
+// Bounded GPU wait for `*seq_ptr >= expected_seq` with a hardware wall-clock timeout
+// sentinel. Returns 0 on success, 1 on timeout, 2 on invalid sequence pointer. Never
+// waits without a deadline; on timeout the terminal record is release-published to the
+// coherent mailbox before returning so the kernel exits ahead of the OS TDR watchdog.
+__device__ __forceinline__ int wait_seq_with_timeout_sentinel(
+    const unsigned long long* seq_ptr,
+    unsigned long long expected_seq,
+    unsigned char* mailbox,
+    unsigned long long max_cycles,
+    unsigned long long* out_elapsed)
+{
+    if (seq_ptr == nullptr) {
+        if (out_elapsed != nullptr) {
+            *out_elapsed = 0ULL;
+        }
+        publish_mailbox_error(
+            mailbox,
+            DIST_MAILBOX_STATUS_ERROR,
+            DIST_MAILBOX_ERR_INVALID_ARG,
+            expected_seq,
+            0ULL);
+        return 2;
+    }
+    const unsigned long long limit =
+        (max_cycles == 0ULL) ? DIST_WAIT_TIMEOUT_CYCLES_DEFAULT : max_cycles;
+    const unsigned long long start =
+        static_cast<unsigned long long>(wall_clock64());
+    unsigned long long elapsed = 0ULL;
+    bool done = false;
+    while (!done) {
+        const unsigned long long seen =
+            __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+        if (seen >= expected_seq) {
+            elapsed = static_cast<unsigned long long>(wall_clock64()) - start;
+            done = true;
+            if (out_elapsed != nullptr) {
+                *out_elapsed = elapsed;
+            }
+            return 0;
+        }
+        elapsed = static_cast<unsigned long long>(wall_clock64()) - start;
+        if (elapsed >= limit) {
+            done = true;
+        }
+    }
+    if (out_elapsed != nullptr) {
+        *out_elapsed = elapsed;
+    }
+    publish_mailbox_error(
+        mailbox,
+        DIST_MAILBOX_STATUS_TIMEOUT,
+        DIST_MAILBOX_ERR_WAIT_TIMEOUT,
+        expected_seq,
+        elapsed);
+    return 1;
+}
+
+// Exported kernel entry point for GPU-side AllReduce slot/epoch waits with the ~50 ms
+// timeout sentinel. grid=(1,1,1), block=(256,1,1); only thread 0 polls and publishes.
+extern "C" __global__ void __launch_bounds__(256)
+wait_ar_slot_epoch_with_timeout(
+    const unsigned long long* __restrict__ slot_epoch,
+    unsigned long long expected_epoch,
+    unsigned char* __restrict__ mailbox,
+    unsigned long long max_cycles,
+    unsigned long long* __restrict__ elapsed_out)
+{
+    if (threadIdx.x != 0) {
+        return;
+    }
+    unsigned long long elapsed = 0ULL;
+    const int rc = wait_seq_with_timeout_sentinel(
+        slot_epoch, expected_epoch, mailbox, max_cycles, &elapsed);
+    if (elapsed_out != nullptr) {
+        __threadfence_system();
+        __atomic_store_n(elapsed_out, elapsed, __ATOMIC_RELEASE);
+    }
+    (void)rc;
+}
