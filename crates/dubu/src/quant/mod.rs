@@ -27,6 +27,7 @@ mod hf;
 use hf::*;
 mod gguf;
 use gguf::*;
+mod iq3_s;
 pub mod media;
 
 pub use crate::core::budget::TensorKldMetrics;

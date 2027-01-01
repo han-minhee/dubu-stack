@@ -49,6 +49,7 @@ pub enum DType {
     DQ2_64 = 29,
     Q2_K = 30,
     IQ4_XS = 31,
+    IQ3_S = 32,
 }
 
 impl DType {
@@ -77,6 +78,7 @@ impl DType {
             | Self::Q5_K
             | Self::Q6_K
             | Self::IQ3_XXS
+            | Self::IQ3_S
             | Self::IQ4_XS => 256,
         }
     }
@@ -88,27 +90,28 @@ impl DType {
             Self::F16 | Self::BF16 => 2,
             Self::F8_E4M3 => 1,
             Self::IQ3_XXS => 98,
+            Self::IQ3_S => 110, // 2B f16 d + 72B grid + 32B signs + 4B scales
             Self::Q4_0 | Self::IQ4_NL => 18, // 2B f16 scale + 16B nibbles
-            Self::Q5_0 => 22,                // 2B f16 scale + 4B qh + 16B nibbles
-            Self::Q5_1 => 24,                // 2B f16 scale + 2B f16 min + 4B qh + 16B nibbles
-            Self::Q8_0 => 34,                // 2B f16 scale + 32B i8
-            Self::Q2_K => 84,                // 16B scales + 64B qs + 2B d + 2B dmin
-            Self::Q3_K => 110,               // 32B hmask + 64B qs + 12B scales + 2B f16 d
-            Self::Q4_K => 144,               // 2B d + 2B dmin + 12B scales + 128B qs
-            Self::Q5_K => 176,               // 2B d + 2B dmin + 12B scales + 32B qh + 128B qs
-            Self::Q6_K => 210,               // 128B ql + 64B qh + 16B scales + 2B d
-            Self::IQ4_XS => 136,             // 2B d + 2B scales_h + 4B scales_l + 128B qs
-            Self::NVFP4 => 36,               // 4B ue4m3[4] + 32B nibbles
-            Self::MXFP4 => 17,               // 1B e8m0 + 16B nibbles
-            Self::DQ4 => 17,                 // 8B plane_hi + 8B plane_lo + 1B Row-Quad UE5M3 scale
-            Self::DQ2 => 9,                  // 8B plane_b2 + 1B Row-Quad UE5M3 scale
-            Self::DQ3 => 13,                 // 8B plane_b2 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
-            Self::DQ3X => 13,                // 12B DQ3 + 1B UE5M3 (+ 16/row rotated outliers)
-            Self::DQ4R => 18,                // 8B base + 1B s_base + 8B res + 1B s_res
-            Self::DQ5 => 21,                 // 16B plane_b4 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
-            Self::DQ6 => 25,                 // 16B plane_b4 + 8B plane_b2 + 1B Row-Quad UE5M3 scale
-            Self::DQ8 => 33,                 // 32B i8 + 1B Row-Quad UE5M3 scale
-            Self::DQ2_64 => 17,              // 16B plane_b2 + 1B Row-Quad UE5M3 scale (G=64)
+            Self::Q5_0 => 22,   // 2B f16 scale + 4B qh + 16B nibbles
+            Self::Q5_1 => 24,   // 2B f16 scale + 2B f16 min + 4B qh + 16B nibbles
+            Self::Q8_0 => 34,   // 2B f16 scale + 32B i8
+            Self::Q2_K => 84,   // 16B scales + 64B qs + 2B d + 2B dmin
+            Self::Q3_K => 110,  // 32B hmask + 64B qs + 12B scales + 2B f16 d
+            Self::Q4_K => 144,  // 2B d + 2B dmin + 12B scales + 128B qs
+            Self::Q5_K => 176,  // 2B d + 2B dmin + 12B scales + 32B qh + 128B qs
+            Self::Q6_K => 210,  // 128B ql + 64B qh + 16B scales + 2B d
+            Self::IQ4_XS => 136, // 2B d + 2B scales_h + 4B scales_l + 128B qs
+            Self::NVFP4 => 36,  // 4B ue4m3[4] + 32B nibbles
+            Self::MXFP4 => 17,  // 1B e8m0 + 16B nibbles
+            Self::DQ4 => 17,    // 8B plane_hi + 8B plane_lo + 1B Row-Quad UE5M3 scale
+            Self::DQ2 => 9,     // 8B plane_b2 + 1B Row-Quad UE5M3 scale
+            Self::DQ3 => 13,    // 8B plane_b2 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
+            Self::DQ3X => 13,   // 12B DQ3 + 1B UE5M3 (+ 16/row rotated outliers)
+            Self::DQ4R => 18,   // 8B base + 1B s_base + 8B res + 1B s_res
+            Self::DQ5 => 21,    // 16B plane_b4 + 4B plane_b1 + 1B Row-Quad UE5M3 scale
+            Self::DQ6 => 25,    // 16B plane_b4 + 8B plane_b2 + 1B Row-Quad UE5M3 scale
+            Self::DQ8 => 33,    // 32B i8 + 1B Row-Quad UE5M3 scale
+            Self::DQ2_64 => 17, // 16B plane_b2 + 1B Row-Quad UE5M3 scale (G=64)
         }
     }
 
@@ -148,7 +151,9 @@ impl DType {
             Self::F8_E4M3 => cols,
             // Q4_0 SoA: 16B qs + 2B scale (padded to 4B pairs across row)
             Self::Q4_0 => n_blocks * 16 + n_blocks.div_ceil(2) * 4,
-            Self::IQ3_XXS | Self::IQ4_NL | Self::IQ4_XS => n_blocks * self.block_bytes(),
+            Self::IQ3_XXS | Self::IQ3_S | Self::IQ4_NL | Self::IQ4_XS => {
+                n_blocks * self.block_bytes()
+            }
             Self::Q5_0 => n_blocks * 22,
             Self::Q5_1 => n_blocks * 24,
             // Q8_0 SoA: 32B qs + 2B scale (padded to 4B pairs across row)
@@ -185,6 +190,7 @@ impl DType {
             Self::F8_E4M3 => "f8_e4m3",
             Self::Q4_0 => "q4_0",
             Self::IQ3_XXS => "iq3_xxs",
+            Self::IQ3_S => "iq3_s",
             Self::IQ4_NL => "iq4_nl",
             Self::IQ4_XS => "iq4_xs",
             Self::Q5_0 => "q5_0",
@@ -238,6 +244,7 @@ impl DType {
             29 => Ok(Self::DQ2_64),
             30 => Ok(Self::Q2_K),
             31 => Ok(Self::IQ4_XS),
+            32 => Ok(Self::IQ3_S),
             other => Err(CoreError::UnsupportedDType(format!("dtype id {other}"))),
         }
     }
@@ -291,5 +298,18 @@ mod tests {
                 "legacy alias {legacy_json} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn iq3_s_geometry_and_dtype_id() {
+        assert_eq!(DType::IQ3_S as u32, 32);
+        assert_eq!(DType::from_u32(32).unwrap(), DType::IQ3_S);
+        assert_eq!(DType::IQ3_S.block_size(), 256);
+        assert_eq!(DType::IQ3_S.block_bytes(), 110);
+        assert_eq!(DType::IQ3_S.bits_per_weight(), 3.4375);
+        assert_eq!(DType::IQ3_S.name(), "iq3_s");
+        assert_eq!(DType::IQ3_S.row_bytes(512).unwrap(), 220);
+        assert_eq!(DType::IQ3_S.soa_row_bytes(512).unwrap(), 220);
+        assert!(DType::IQ3_S.row_bytes(255).is_err());
     }
 }
