@@ -1019,6 +1019,7 @@ impl Engine {
             npu_draft_source,
             context_len: ctx_len,
             kv_block_size: kv.config.block_size,
+            has_recurrent_layers: kv.config.layer_specs.iter().any(|s| s.is_recurrent),
             chat_blocks: Arc::new(tokio::sync::Semaphore::new(kv.config.max_blocks)),
             kv: Mutex::new(kv),
             scratch: Mutex::new(scratch),

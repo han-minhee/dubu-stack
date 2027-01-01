@@ -320,6 +320,7 @@ pub(super) fn stream_chat_sse(
     let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
     let (ev_tx, ev_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failure_recorded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let now = epoch_secs();
     let req_id = format!("chatcmpl-dubu-{}", Uuid::new_v4().simple());
     let max_tokens = params.max_tokens;
@@ -336,6 +337,7 @@ pub(super) fn stream_chat_sse(
         params,
         tx,
         Arc::clone(&cancel),
+        Arc::clone(&failure_recorded),
         permit,
     );
 
@@ -473,7 +475,7 @@ pub(super) fn stream_chat_sse(
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     cancel.store(true, Ordering::Relaxed);
-                    state.record_timeout(&model_id);
+                    state.record_timeout_once(&model_id, &failure_recorded);
                     send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
                     return;
                 }
@@ -538,7 +540,7 @@ pub(super) fn stream_chat_sse(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.store(true, Ordering::Relaxed);
-                state.record_timeout(&model_id);
+                state.record_timeout_once(&model_id, &failure_recorded);
                 send_sse_error_and_done(&ev_tx, "request timed out", "timeout_error").await;
                 return;
             }

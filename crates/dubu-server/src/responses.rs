@@ -543,6 +543,8 @@ fn stream_responses_sse(
     let (ev_tx, ev_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
+    let failure_recorded = Arc::new(AtomicBool::new(false));
+    let failure_worker = Arc::clone(&failure_recorded);
     let now = epoch_secs();
     let resp_id = format!("resp_dubu_{}", Uuid::new_v4().simple());
     let msg_item_id = format!("msg_dubu_{}", Uuid::new_v4().simple());
@@ -587,14 +589,22 @@ fn stream_responses_sse(
                 }
                 Ok(Err(e)) => {
                     let msg = e.to_string();
-                    state_err.metrics_registry.record_model_failure(&model_err);
-                    state_err.note_error("POST /v1/responses (stream)", &msg);
+                    state_err.record_worker_error_once(
+                        &model_err,
+                        "POST /v1/responses (stream)",
+                        &msg,
+                        &failure_worker,
+                    );
                     let _ = stats_tx.send(Err(msg));
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    state_err.metrics_registry.record_model_failure(&model_err);
-                    state_err.note_error("POST /v1/responses (stream)", &msg);
+                    state_err.record_worker_error_once(
+                        &model_err,
+                        "POST /v1/responses (stream)",
+                        &msg,
+                        &failure_worker,
+                    );
                     let _ = stats_tx.send(Err(msg));
                 }
             }
@@ -614,8 +624,12 @@ fn stream_responses_sse(
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    state_err.metrics_registry.record_model_failure(&model_err);
-                    state_err.note_error("POST /v1/responses (stream)", &msg);
+                    state_err.record_worker_error_once(
+                        &model_err,
+                        "POST /v1/responses (stream)",
+                        &msg,
+                        &failure_worker,
+                    );
                     let _ = stats_tx.send(Err(msg));
                 }
             }
@@ -684,7 +698,7 @@ fn stream_responses_sse(
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     cancel.store(true, Ordering::Relaxed);
-                    state.record_timeout(&model_id);
+                    state.record_timeout_once(&model_id, &failure_recorded);
                     let failed = timeout_failed_response_body(&resp_id, now, &model_id);
                     if store {
                         state.update_stored_response(&resp_id, failed.clone(), messages.clone());
@@ -977,7 +991,7 @@ fn stream_responses_sse(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 cancel.store(true, Ordering::Relaxed);
-                state.record_timeout(&model_id);
+                state.record_timeout_once(&model_id, &failure_recorded);
                 let failed = timeout_failed_response_body(&resp_id, now, &model_id);
                 if store {
                     state.update_stored_response(&resp_id, failed.clone(), messages.clone());

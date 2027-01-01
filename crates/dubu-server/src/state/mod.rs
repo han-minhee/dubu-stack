@@ -134,6 +134,13 @@ pub(crate) fn batcher_config_for_server(
     suffix_max_draft: usize,
 ) -> (BatcherConfig, BatcherScheduleOptions) {
     let prefill_chunk_size = engine_max_batch.clamp(1, 512);
+    if engine_max_batch < 64 {
+        tracing::warn!(
+            engine_max_batch,
+            prefill_chunk_size,
+            "engine.max_batch below 64 clamps prefill_chunk_size and slows MoE/long-prompt prefill; set server.max_concurrent_requests to limit HTTP concurrency instead"
+        );
+    }
     let max_queue_depth = BatcherConfig::default()
         .max_queue_depth
         .max(max_concurrent_requests.saturating_mul(4));
@@ -587,6 +594,32 @@ impl ServerState {
 
     pub(crate) fn record_timeout(&self, model_id: &str) {
         record_timeout_metrics(&self.metrics, &self.metrics_registry, model_id);
+    }
+
+    pub(crate) fn record_timeout_once(
+        &self,
+        model_id: &str,
+        failure_recorded: &std::sync::atomic::AtomicBool,
+    ) {
+        record_timeout_metrics_once(
+            &self.metrics,
+            &self.metrics_registry,
+            model_id,
+            failure_recorded,
+        );
+    }
+
+    pub(crate) fn record_worker_error_once(
+        &self,
+        model_id: &str,
+        route: &str,
+        err: &str,
+        failure_recorded: &std::sync::atomic::AtomicBool,
+    ) {
+        if !failure_recorded.swap(true, Ordering::AcqRel) {
+            self.metrics_registry.record_model_failure(model_id);
+            self.note_error(route, err);
+        }
     }
 
     pub(crate) fn note_error(&self, route: &str, err: &str) -> StatusCode {
@@ -1298,6 +1331,17 @@ fn record_timeout_metrics(
     registry.record_model_failure(model_id);
 }
 
+fn record_timeout_metrics_once(
+    metrics: &ServerMetrics,
+    registry: &crate::metrics::MetricsRegistry,
+    model_id: &str,
+    failure_recorded: &std::sync::atomic::AtomicBool,
+) {
+    if !failure_recorded.swap(true, Ordering::AcqRel) {
+        record_timeout_metrics(metrics, registry, model_id);
+    }
+}
+
 fn store_response_in(store: &mut VecDeque<StoredResponse>, rec: StoredResponse) {
     store.retain(|r| r.id != rec.id);
     while store.len() >= MAX_RESPONSE_HISTORY {
@@ -1564,7 +1608,52 @@ mod tests {
         let m = entries.iter().find(|(id, _)| id == "m").unwrap().1.clone();
         assert_eq!(m.requests_total.load(Ordering::Relaxed), 1);
         assert_eq!(m.requests_failed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn timeout_and_worker_error_share_single_failure_claim() {
+        use crate::metrics::MetricsRegistry;
+        use std::sync::atomic::AtomicBool;
+
+        // Timeout wins the race; worker error must not double-count.
+        let metrics = ServerMetrics::default();
+        let registry = MetricsRegistry::default();
+        let claimed = AtomicBool::new(false);
+        record_timeout_metrics_once(&metrics, &registry, "m", &claimed);
+        if !claimed.swap(true, Ordering::AcqRel) {
+            registry.record_model_failure("m");
+            metrics.requests_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(metrics.requests_timed_out.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.requests_failed.load(Ordering::Relaxed), 0);
+        let m = registry
+            .snapshot_models()
+            .into_iter()
+            .find(|(id, _)| id == "m")
+            .unwrap()
+            .1;
         assert_eq!(m.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(m.requests_failed.load(Ordering::Relaxed), 1);
+
+        // Worker error wins the race; timeout must not double-count.
+        let metrics2 = ServerMetrics::default();
+        let registry2 = MetricsRegistry::default();
+        let claimed2 = AtomicBool::new(false);
+        if !claimed2.swap(true, Ordering::AcqRel) {
+            registry2.record_model_failure("m");
+            metrics2.requests_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        record_timeout_metrics_once(&metrics2, &registry2, "m", &claimed2);
+        assert_eq!(metrics2.requests_timed_out.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics2.requests_failed.load(Ordering::Relaxed), 1);
+        let m2 = registry2
+            .snapshot_models()
+            .into_iter()
+            .find(|(id, _)| id == "m")
+            .unwrap()
+            .1;
+        assert_eq!(m2.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(m2.requests_failed.load(Ordering::Relaxed), 1);
     }
 
     #[test]

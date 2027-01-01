@@ -66,6 +66,10 @@ fn insert_qwen4_prefix_snapshot(
     cache.push_back(snap);
 }
 
+fn prefix_cache_allowed_for_arch(arch: ModelArch, has_recurrent_layers: bool) -> bool {
+    !has_recurrent_layers || arch == ModelArch::Qwen4
+}
+
 impl Engine {
     /// Evaluate exact next-token logit distributions for positions `eval_start..(tokens.len() - 1)`.
     ///
@@ -164,7 +168,9 @@ impl Engine {
     /// Whether a prompt of `prompt_len` tokens may query the cross-request prefix cache
     /// for `lora_adapter`, matching the batcher's `allow_prefix_cache` gate.
     pub fn prefix_cache_eligible(&self, prompt_len: usize, lora_adapter: Option<&str>) -> bool {
-        if prompt_len == 0 {
+        if prompt_len == 0
+            || !prefix_cache_allowed_for_arch(self.model.config.arch, self.has_recurrent_layers)
+        {
             return false;
         }
         matches!(self.resolve_lora(lora_adapter), Ok(ResolvedLora::None))
@@ -421,5 +427,15 @@ mod tests {
                 .find(|s| s.prefix_tokens == 384)
                 .is_some_and(|s| s.pinned)
         );
+    }
+
+    #[test]
+    fn prefix_cache_eligibility_gates_non_qwen4_recurrent_arches() {
+        assert!(prefix_cache_allowed_for_arch(ModelArch::Qwen3, false));
+        assert!(prefix_cache_allowed_for_arch(ModelArch::Qwen4, true));
+        assert!(prefix_cache_allowed_for_arch(ModelArch::Qwen4, false));
+        assert!(!prefix_cache_allowed_for_arch(ModelArch::Ernie55, true));
+        assert!(!prefix_cache_allowed_for_arch(ModelArch::NemoChonk, true));
+        assert!(!prefix_cache_allowed_for_arch(ModelArch::Ling3, true));
     }
 }
