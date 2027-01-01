@@ -130,11 +130,40 @@ impl IogpuSyncAction {
     }
 }
 
+/// Lightweight telemetry snapshot for one forward pass of IOGPU pacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IogpuPacerStats {
+    pub layers_submitted: u64,
+    pub continue_count: u64,
+    pub wait_oldest_count: u64,
+    pub flush_drain_count: u64,
+    pub mode: IogpuPacingMode,
+    pub target_window_ms: u32,
+}
+
+/// True when `DUBU_IOGPU_PROFILE` requests a pacing summary line.
+pub fn iogpu_profile_enabled_from_lookup<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup("DUBU_IOGPU_PROFILE")
+        .is_some_and(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+}
+
+fn iogpu_profile_enabled() -> bool {
+    iogpu_profile_enabled_from_lookup(|name| std::env::var(name).ok())
+}
+
+/// Resolve whether the model forward loop should use the pacer or legacy stride fallback.
+pub fn iogpu_pacing_active_for(config: &IogpuPacingConfig, is_apple_metal: bool) -> bool {
+    (is_apple_metal && config.resolve_mode(true) == IogpuPacingMode::Depth2)
+        || config.mode != IogpuPacingMode::Auto
+}
+
 /// Heuristic time-budgeted sliding-window IOGPU pacer.
 ///
 /// Tracks in-flight command-buffer depth and accumulated window time without sleeping; the
 /// caller maps the returned [`IogpuSyncAction`] onto its stream/event synchronization.
-/// Currently a tested building block awaiting model forward-loop wiring.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IogpuPacer {
     config: IogpuPacingConfig,
@@ -144,6 +173,7 @@ pub struct IogpuPacer {
     window_elapsed_us: u64,
     slot_durations_us: [u64; 8],
     slot_head: usize,
+    stats: IogpuPacerStats,
 }
 
 impl IogpuPacer {
@@ -158,6 +188,14 @@ impl IogpuPacer {
             window_elapsed_us: 0,
             slot_durations_us: [0; 8],
             slot_head: 0,
+            stats: IogpuPacerStats {
+                layers_submitted: 0,
+                continue_count: 0,
+                wait_oldest_count: 0,
+                flush_drain_count: 0,
+                mode: resolved_mode,
+                target_window_ms: config.target_window_ms,
+            },
         }
     }
 
@@ -195,6 +233,36 @@ impl IogpuPacer {
         self.layers_since_sync
     }
 
+    #[inline]
+    pub fn stats(&self) -> IogpuPacerStats {
+        self.stats
+    }
+
+    /// Submit one layer duration, record telemetry counters, and return the pacing action.
+    #[inline]
+    pub fn record_and_advance(&mut self, elapsed: std::time::Duration) -> IogpuSyncAction {
+        self.submit_layer(elapsed)
+    }
+
+    /// Format the `[dubu-iogpu-pacer]` summary line.
+    pub fn profile_line(&self) -> String {
+        format!(
+            "[dubu-iogpu-pacer] mode={} layers={} waits={} drains={} continue={}",
+            self.stats.mode.as_str(),
+            self.stats.layers_submitted,
+            self.stats.wait_oldest_count,
+            self.stats.flush_drain_count,
+            self.stats.continue_count
+        )
+    }
+
+    /// Emit the pacing summary line when `DUBU_IOGPU_PROFILE=1`.
+    pub fn emit_profile_if_enabled(&self) {
+        if iogpu_profile_enabled() {
+            eprintln!("{}", self.profile_line());
+        }
+    }
+
     pub fn reset(&mut self) {
         self.in_flight = 0;
         self.layers_since_sync = 0;
@@ -205,11 +273,12 @@ impl IogpuPacer {
 
     /// Decide the sync action for submitting one layer expected to take `layer_duration`.
     ///
-    /// Updates pacer state as if the layer was submitted after taking the returned action.
+    /// Updates pacer state and telemetry counters as if the layer was submitted after taking
+    /// the returned action.
     pub fn submit_layer(&mut self, layer_duration: std::time::Duration) -> IogpuSyncAction {
         let layer_us = layer_duration.as_micros().min(u64::MAX as u128) as u64;
         let budget_us = u64::from(self.config.target_window_ms) * 1_000;
-        match self.resolved_mode {
+        let action = match self.resolved_mode {
             IogpuPacingMode::Stride4 => {
                 self.layers_since_sync += 1;
                 self.in_flight = self.in_flight.saturating_add(1);
@@ -254,7 +323,20 @@ impl IogpuPacer {
                     IogpuSyncAction::Continue
                 }
             }
+        };
+        self.stats.layers_submitted = self.stats.layers_submitted.saturating_add(1);
+        match action {
+            IogpuSyncAction::Continue => {
+                self.stats.continue_count = self.stats.continue_count.saturating_add(1);
+            }
+            IogpuSyncAction::WaitOldestSlot => {
+                self.stats.wait_oldest_count = self.stats.wait_oldest_count.saturating_add(1);
+            }
+            IogpuSyncAction::FlushAndDrain => {
+                self.stats.flush_drain_count = self.stats.flush_drain_count.saturating_add(1);
+            }
         }
+        action
     }
 }
 
@@ -277,6 +359,12 @@ impl Device {
     pub fn prefers_depth2_iogpu_pacing(&self) -> bool {
         let config = self.iogpu_pacing_config();
         self.is_apple_metal_iogpu() && config.resolve_mode(true) == IogpuPacingMode::Depth2
+    }
+
+    /// True when the forward loop should drive the pacer instead of the bare stride fallback:
+    /// Apple Metal auto/depth2, or an explicit `DUBU_IOGPU_PACING_MODE=depth2|stride4` override.
+    pub fn uses_iogpu_pacer(&self) -> bool {
+        iogpu_pacing_active_for(&self.iogpu_pacing_config(), self.is_apple_metal_iogpu())
     }
 
     /// Construct a pacer resolved for this device's backend class.
@@ -692,5 +780,116 @@ mod tests {
         assert_eq!(IogpuPacingMode::parse("auto"), IogpuPacingMode::Auto);
         assert_eq!(IogpuPacingMode::parse("depth-2"), IogpuPacingMode::Depth2);
         assert_eq!(IogpuPacingMode::parse("stride4"), IogpuPacingMode::Stride4);
+    }
+
+    #[test]
+    fn iogpu_pacer_stats_account_for_every_action() {
+        let cfg = IogpuPacingConfig::default();
+        let mut pacer = IogpuPacer::new(cfg, true);
+        assert_eq!(
+            pacer.record_and_advance(Duration::from_millis(10)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(
+            pacer.record_and_advance(Duration::from_millis(10)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(
+            pacer.record_and_advance(Duration::from_millis(10)),
+            IogpuSyncAction::WaitOldestSlot
+        );
+        assert_eq!(
+            pacer.record_and_advance(Duration::from_millis(250)),
+            IogpuSyncAction::FlushAndDrain
+        );
+        let stats = pacer.stats();
+        assert_eq!(stats.mode, IogpuPacingMode::Depth2);
+        assert_eq!(stats.target_window_ms, 200);
+        assert_eq!(stats.layers_submitted, 4);
+        assert_eq!(stats.continue_count, 2);
+        assert_eq!(stats.wait_oldest_count, 1);
+        assert_eq!(stats.flush_drain_count, 1);
+        assert_eq!(
+            stats.layers_submitted,
+            stats.continue_count + stats.wait_oldest_count + stats.flush_drain_count
+        );
+        assert_eq!(
+            pacer.profile_line(),
+            "[dubu-iogpu-pacer] mode=depth2 layers=4 waits=1 drains=1 continue=2"
+        );
+        assert!(iogpu_profile_enabled_from_lookup(|key| {
+            (key == "DUBU_IOGPU_PROFILE").then(|| "1".to_owned())
+        }));
+        assert!(!iogpu_profile_enabled_from_lookup(|_| None));
+    }
+
+    #[test]
+    fn env_depth2_stride4_override_controls_active_pacer() {
+        let auto = IogpuPacingConfig::from_lookup(|_| None);
+        assert!(iogpu_pacing_active_for(&auto, true));
+        assert!(!iogpu_pacing_active_for(&auto, false));
+
+        let stride4 = IogpuPacingConfig::from_lookup(|key| match key {
+            "DUBU_IOGPU_PACING_MODE" => Some("stride4".to_owned()),
+            _ => None,
+        });
+        assert!(iogpu_pacing_active_for(&stride4, true));
+        assert!(iogpu_pacing_active_for(&stride4, false));
+        assert_eq!(
+            IogpuPacer::new(stride4, true).mode(),
+            IogpuPacingMode::Stride4
+        );
+
+        let depth2 = IogpuPacingConfig::from_lookup(|key| match key {
+            "DUBU_IOGPU_PACING_MODE" => Some("depth2".to_owned()),
+            _ => None,
+        });
+        assert!(iogpu_pacing_active_for(&depth2, false));
+        assert_eq!(
+            IogpuPacer::new(depth2, false).mode(),
+            IogpuPacingMode::Depth2
+        );
+    }
+
+    #[test]
+    fn depth2_cuts_full_drain_syncs_on_fast_layers_and_expires_window() {
+        let depth2_cfg = IogpuPacingConfig::default();
+        let stride4_cfg = IogpuPacingConfig {
+            mode: IogpuPacingMode::Stride4,
+            ..IogpuPacingConfig::default()
+        };
+        let mut depth2 = IogpuPacer::new(depth2_cfg, true);
+        let mut stride4 = IogpuPacer::new(stride4_cfg, true);
+        for _ in 0..8 {
+            let _ = depth2.record_and_advance(Duration::from_millis(20));
+            let _ = stride4.record_and_advance(Duration::from_millis(20));
+        }
+        let d2 = depth2.stats();
+        let s4 = stride4.stats();
+        assert_eq!(d2.layers_submitted, 8);
+        assert_eq!(s4.layers_submitted, 8);
+        assert!(d2.flush_drain_count < s4.flush_drain_count);
+        assert_eq!(d2.flush_drain_count, 0);
+        assert_eq!(s4.flush_drain_count, 2);
+        // Sliding window still keeps depth bounded via the oldest-slot wait.
+        assert_eq!(d2.continue_count, 2);
+        assert_eq!(d2.wait_oldest_count, 6);
+
+        let mut expiry = IogpuPacer::new(IogpuPacingConfig::default(), true);
+        assert_eq!(
+            expiry.record_and_advance(Duration::from_millis(80)),
+            IogpuSyncAction::Continue
+        );
+        assert_eq!(
+            expiry.record_and_advance(Duration::from_millis(80)),
+            IogpuSyncAction::Continue
+        );
+        // 160 ms in flight + 80 ms projected = 240 ms > 200 ms budget -> flush window.
+        assert_eq!(
+            expiry.record_and_advance(Duration::from_millis(80)),
+            IogpuSyncAction::FlushAndDrain
+        );
+        assert_eq!(expiry.stats().flush_drain_count, 1);
+        assert_eq!(expiry.in_flight(), 1);
     }
 }

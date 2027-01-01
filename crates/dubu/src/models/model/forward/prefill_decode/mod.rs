@@ -7,6 +7,7 @@ use crate::models::model::ops::{
     try_fused_dense_gate_up_swiglu_q8_1, try_fused_qk_proj, try_fused_qkv_proj_q8_1,
 };
 use cubecl::prelude::{CubeCount, CubeDim};
+use std::time::Instant;
 
 use crate::kernels::gemm::{Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite};
 use crate::kernels::{activation, attention, norm, rope, sampling};
@@ -62,10 +63,27 @@ impl TransformerModel {
             .as_deref()
             .filter(|n| batch > 1 && batch >= n.config.effective_prefill_min_batch());
         let batch_sync_stride = self.dev.effective_periodic_batch_sync_stride();
+        let mut iogpu_pacer = self.dev.uses_iogpu_pacer().then(|| self.dev.iogpu_pacer());
+        struct PacerScopeDrain<'a> {
+            dev: &'a crate::kernels::backend::Device,
+            pending: bool,
+        }
+        impl Drop for PacerScopeDrain<'_> {
+            fn drop(&mut self) {
+                if self.pending {
+                    let _ = self.dev.sync();
+                }
+            }
+        }
+        let mut pacer_drain = PacerScopeDrain {
+            dev: &self.dev,
+            pending: false,
+        };
         let mut attn_norm_ready = false;
 
         for (local_l_idx, layer) in self.weights.layers.iter().enumerate() {
             let l_idx = self.weights.layer_offset + local_l_idx;
+            let layer_t0 = Instant::now();
             // 1. Attention RMSNorm (skipped when fused with previous layer's post-FFN residual add)
             if !attn_norm_ready {
                 norm::rms_norm(
@@ -383,14 +401,33 @@ impl TransformerModel {
                     }
                 }
             }
-            if batch > 1
-                && let Some(stride) = batch_sync_stride
-                && (local_l_idx + 1).is_multiple_of(stride)
-            {
-                let _ = self.dev.sync();
+            if batch > 1 {
+                if let Some(pacer) = iogpu_pacer.as_mut() {
+                    let action = pacer.record_and_advance(layer_t0.elapsed());
+                    // CubeCL exposes full-stream `Device::sync()` rather than per-slot Metal
+                    // events, so both wait actions drain synchronously while preserving reduced
+                    // pacing cadence; propagate any backend sync error and clear RAII flag.
+                    if action.requires_wait() {
+                        self.dev.sync()?;
+                        pacer_drain.pending = false;
+                    } else {
+                        pacer_drain.pending = true;
+                    }
+                } else if let Some(stride) = batch_sync_stride
+                    && (local_l_idx + 1).is_multiple_of(stride)
+                {
+                    self.dev.sync()?;
+                }
             }
         }
 
+        if let Some(pacer) = iogpu_pacer.as_ref() {
+            if pacer_drain.pending || pacer.in_flight() > 0 {
+                self.dev.sync()?;
+                pacer_drain.pending = false;
+            }
+            pacer.emit_profile_if_enabled();
+        }
         seq.seq_len = start_pos + batch;
         Ok(())
     }
