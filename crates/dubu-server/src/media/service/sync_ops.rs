@@ -1,11 +1,14 @@
-use crate::media::audio::{SttRequest, TranscriptResult, TtsRequest, format_stt_response};
+use crate::media::audio::{
+    MusicRequest, SttRequest, TranscriptResult, TtsRequest, format_stt_response,
+};
 use crate::media::errors::MediaError;
 use crate::media::jobs::atomic_write_bytes;
 use crate::media::workflows::{
-    allowed_dit_image_size, allowed_h3_size, allowed_krea_size, build_flux3_klein_workflow,
-    build_krea2_workflow, build_minimax_h3_multi_ref_workflow, build_minimax_h3_workflow,
-    build_moss_image_workflow, build_qwen_image_2_1_workflow, build_stt_workflow,
-    build_tts_workflow, canonical_digest, sha256_bytes,
+    allowed_dit_image_size, allowed_h3_size, allowed_krea_size, build_dreamlite2_workflow,
+    build_flux3_klein_workflow, build_groova_music_workflow, build_krea2_workflow,
+    build_minimax_h3_multi_ref_workflow, build_minimax_h3_workflow, build_moss_image_workflow,
+    build_qwen_image_2_1_workflow, build_stt_workflow, build_tts_workflow, canonical_digest,
+    sha256_bytes,
 };
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -363,6 +366,70 @@ impl MediaService {
             let meta = json!({
                 "model": model,
                 "kind": kind,
+                "size": size_str,
+                "seed": seed,
+                "prompt_id": prompt_id,
+            });
+            return Ok((prompt_id, graph, seed, meta));
+        }
+
+        if matches!(model, "dreamlite2-base" | "dreamlite2-mobile") {
+            let size_str = obj
+                .get("size")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1024x1024");
+            let dims = allowed_dit_image_size(size_str).ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_size",
+                    format!("Unsupported DreamLite2 size: {size_str}"),
+                )
+            })?;
+            let seed = match obj.get("seed") {
+                None | Some(Value::Null) => u64::from_str_radix(&payload_hash[..15], 16)
+                    .map_err(|_| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| MediaError::bad_request("invalid_seed", "invalid_seed"))?,
+            };
+            let is_mobile = model == "dreamlite2-mobile";
+            let steps = obj
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(if is_mobile { 4 } else { 20 }) as u32;
+            let cfg = obj
+                .get("cfg")
+                .and_then(Value::as_f64)
+                .unwrap_or(if is_mobile { 1.0 } else { 4.5 });
+            let denoise = obj.get("denoise").and_then(Value::as_f64).unwrap_or(1.0);
+            let neg = obj
+                .get("negative_prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let ref_uploaded = self.upload_optional_reference_on(client, obj).await?;
+            let key = request_id.unwrap_or(payload_hash.as_str());
+            let prompt_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                format!("dubu-image:{model}:{key}").as_bytes(),
+            )
+            .to_string();
+            let graph = build_dreamlite2_workflow(
+                &self.config.workflows_dir,
+                model,
+                prompt,
+                neg,
+                dims.0,
+                dims.1,
+                seed,
+                steps,
+                cfg,
+                denoise,
+                ref_uploaded.as_deref(),
+                &format!("dubu/{model}/{prompt_id}"),
+            )
+            .map_err(|e| MediaError::bad_request("invalid_dreamlite2_request", e.to_string()))?;
+            let meta = json!({
+                "model": model,
                 "size": size_str,
                 "seed": seed,
                 "prompt_id": prompt_id,
@@ -854,5 +921,48 @@ impl MediaService {
 
         let (formatted, content_type) = format_stt_response(&transcript, req.response_format);
         Ok((formatted.into_bytes(), content_type))
+    }
+
+    pub async fn synthesize_music(
+        &self,
+        body: Value,
+    ) -> Result<(Vec<u8>, String, String, String), MediaError> {
+        let req = MusicRequest::from_json(&body)?;
+        self.ensure_model_enabled(&req.model)?;
+        self.check_admission(&req.model)?;
+
+        let _slot = self.acquire_sync_slot()?;
+        let _guard = self.render_lock.lock().await;
+        if !self.comfy.queue_idle().await? {
+            return Err(MediaError::unavailable("audio_worker_busy", ""));
+        }
+        let key = canonical_digest(&body);
+        let prompt_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("dubu-music:{}:{key}", req.model).as_bytes(),
+        )
+        .to_string();
+        let graph = build_groova_music_workflow(
+            &self.config.workflows_dir,
+            &req.style_prompt,
+            &req.lyrics,
+            req.cot,
+            req.seed,
+            req.steps,
+            req.cfg,
+            &format!("dubu/music/{prompt_id}"),
+        )
+        .map_err(|e| MediaError::bad_request("invalid_music_request", e.to_string()))?;
+        let rendered = self
+            .comfy
+            .render_media(&prompt_id, &graph, || false)
+            .await?;
+        let digest = sha256_bytes(&rendered.bytes);
+        Ok((
+            rendered.bytes,
+            req.response_format.mime_type().to_owned(),
+            digest,
+            req.model,
+        ))
     }
 }

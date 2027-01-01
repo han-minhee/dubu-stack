@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "model_id": "drama-3",
+  "prompt": {
+    "loader": {
+      "class_type": "DubuDrama3Loader",
+      "inputs": {
+        "model_dir": "tts/drama-3",
+        "codec": "tts/drama-3/codec.pth",
+        "tokenizer": "tts/drama-3/tokenizer.json",
+        "quant_mode": "fp8_bsgemm_moe"
+      }
+    },
+    "synth": {
+      "class_type": "DubuDrama3Synthesize",
+      "inputs": {
+        "model": ["loader", 0],
+        "text": "",
+        "voice": "speaker:0",
+        "language": "en",
+        "speed": 1.0,
+        "seed": 42,
+        "speech_template": "reference-bracket-v1"
+      }
+    },
+    "save": {
+      "class_type": "SaveAudio",
+      "inputs": {
+        "audio": ["synth", 0],
+        "filename_prefix": "dubu/tts/drama3"
+      }
+    }
+  }
+}

@@ -149,6 +149,38 @@ impl ModelConfig {
                     });
                 }
             }
+            ModelArch::Llada3Live => {
+                let ll = &self.frontier.llada3_live;
+                let group = ll.layer_group_size.max(1);
+                let abs_dim = ll.kv_lora_rank + ll.qk_rope_head_dim;
+                for il in 0..self.n_layers {
+                    let is_mla = (il + 1).is_multiple_of(group);
+                    let is_recr = !is_mla;
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: 1,
+                        head_dim: if is_recr { 1 } else { abs_dim },
+                        shared_source: None,
+                        kv_tied_k_v: !is_recr,
+                        is_recurrent: is_recr,
+                        window_size: 0,
+                        indexer_k_dim: 0,
+                    });
+                }
+            }
+            ModelArch::FishOmni => {
+                for il in 0..self.n_layers {
+                    let is_full = (il + 1).is_multiple_of(4);
+                    specs.push(LayerKvSpec {
+                        n_kv_heads: if is_full { self.n_kv_heads } else { 1 },
+                        head_dim: if is_full { self.head_dim } else { 1 },
+                        shared_source: None,
+                        kv_tied_k_v: false,
+                        is_recurrent: !is_full,
+                        window_size: 0,
+                        indexer_k_dim: 0,
+                    });
+                }
+            }
             ModelArch::Ling3 => {
                 let l3 = &self.frontier.ling3;
                 let abs_dim = l3.kv_lora_rank + l3.qk_rope_head_dim;

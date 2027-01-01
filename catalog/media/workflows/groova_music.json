@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "model_id": "groova-music",
+  "prompt": {
+    "loader": {
+      "class_type": "DubuGroovaMusicLoader",
+      "inputs": {
+        "producer": "audio/groova-music/groova/model.safetensors",
+        "tokenizer": "audio/groova-music/groova/tokenizer.json",
+        "msvae": "audio/groova-music/msvae/model.safetensors"
+      }
+    },
+    "synth": {
+      "class_type": "DubuGroovaMusicSynthesize",
+      "inputs": {
+        "model": ["loader", 0],
+        "style_prompt": "",
+        "lyrics": "",
+        "cot": false,
+        "seed": 42,
+        "steps": 16,
+        "cfg": 2.0
+      }
+    },
+    "save": {
+      "class_type": "SaveAudio",
+      "inputs": {
+        "audio": ["synth", 0],
+        "filename_prefix": "dubu/music/groova"
+      }
+    }
+  }
+}

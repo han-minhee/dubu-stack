@@ -557,6 +557,29 @@ pub async fn handle_with_state(
                 Err(err) => err.into_response(),
             }
         }
+        (Method::POST, "/v1/audio/music") => {
+            let payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match service.synthesize_music(payload).await {
+                Ok((raw, mime, sha, model)) => {
+                    let mut headers = HeaderMap::new();
+                    if let Ok(val) = HeaderValue::from_str(&mime) {
+                        headers.insert(header::CONTENT_TYPE, val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&format!("\"{sha}\"")) {
+                        headers.insert(header::ETAG, val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&model) {
+                        headers.insert("x-dubu-model", val);
+                    }
+                    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    (StatusCode::OK, headers, raw).into_response()
+                }
+                Err(err) => err.into_response(),
+            }
+        }
         (Method::POST, "/v1/audio/transcriptions") => {
             let req = match parse_stt_request(parts, body, "transcribe").await {
                 Ok(r) => r,

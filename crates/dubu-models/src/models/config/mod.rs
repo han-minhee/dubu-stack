@@ -9,11 +9,13 @@ mod tests;
 pub use frontier::DeepSeekV41Config;
 pub use frontier::Ernie55Config;
 pub use frontier::FfnActivation;
+pub use frontier::FishOmniConfig;
 pub use frontier::FrontierConfig;
 pub use frontier::Gemma4Config;
 pub use frontier::Hy4FlashConfig;
 pub use frontier::Inkling2Config;
 pub use frontier::Ling3Config;
+pub use frontier::Llada3LiveConfig;
 pub use frontier::MiniMaxM3Config;
 pub use frontier::ModelConfig;
 pub use frontier::NemoChonkConfig;
@@ -53,6 +55,8 @@ pub enum ModelArch {
     NemoChonk,
     MuseGlimmer,
     Ling3,
+    Llada3Live,
+    FishOmni,
 }
 
 impl ModelArch {
@@ -82,6 +86,10 @@ impl ModelArch {
             "nemochonk" | "mistral5" | "mistral-5" => Ok(Self::NemoChonk),
             "muse-glimmer" | "muse_glimmer" | "museglimmer" => Ok(Self::MuseGlimmer),
             "ling3" | "bailing_moe_v3" | "bailing_moe_v3_vl" | "bailing_hybrid" => Ok(Self::Ling3),
+            "llada3_live" | "llada3_live_text" | "llada3-live" | "llada_live" => {
+                Ok(Self::Llada3Live)
+            }
+            "fish_omni" | "fish_omni_text" | "drama3" | "drama-3" => Ok(Self::FishOmni),
             other => Err(ModelError::Unsupported(format!(
                 "architecture {other} is not supported yet"
             ))),
@@ -105,6 +113,8 @@ impl ModelArch {
             Self::NemoChonk => "nemochonk",
             Self::MuseGlimmer => "muse-glimmer",
             Self::Ling3 => "ling3",
+            Self::Llada3Live => "llada3_live",
+            Self::FishOmni => "fish_omni",
         }
     }
 
@@ -135,6 +145,8 @@ impl ModelArch {
                 | Self::NemoChonk
                 | Self::MuseGlimmer
                 | Self::Ling3
+                | Self::Llada3Live
+                | Self::FishOmni
         )
     }
 }

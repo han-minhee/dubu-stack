@@ -114,7 +114,10 @@ impl TtsRequest {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(DEFAULT_TTS_MODEL)
             .to_owned();
-        if !matches!(model.as_str(), "zonos3-mini" | "libra-tts") {
+        if !matches!(
+            model.as_str(),
+            "zonos3-mini" | "libra-tts" | "drama-3" | "llada3-live"
+        ) {
             return Err(MediaError::bad_request(
                 "unknown_model",
                 format!("Unsupported TTS model: {model:?}"),
@@ -214,7 +217,7 @@ impl SttRequest {
     pub fn validate(&self) -> Result<(), MediaError> {
         if !matches!(
             self.model.as_str(),
-            "cohere-transcribe-2.0" | "cohere-transcribe-2.0-nano"
+            "cohere-transcribe-2.0" | "cohere-transcribe-2.0-nano" | "tinyasr" | "tinyasr-en-ru-uk"
         ) {
             return Err(MediaError::bad_request(
                 "unknown_model",
@@ -545,7 +548,10 @@ pub fn voices_catalog() -> Value {
             { "id": "onyx", "model": "zonos3-mini", "language": "en-us", "zero_shot_cloning": true },
             { "id": "nova", "model": "zonos3-mini", "language": "en-us", "zero_shot_cloning": true },
             { "id": "shimmer", "model": "zonos3-mini", "language": "en-us", "zero_shot_cloning": true },
-            { "id": "default", "model": "libra-tts", "language": "en-us", "zero_shot_cloning": true }
+            { "id": "default", "model": "libra-tts", "language": "en-us", "zero_shot_cloning": true },
+            { "id": "llada_female", "model": "llada3-live", "language": "zh", "zero_shot_cloning": false },
+            { "id": "speaker:0", "model": "drama-3", "language": "multi", "zero_shot_cloning": true },
+            { "id": "speaker:1", "model": "drama-3", "language": "multi", "zero_shot_cloning": true }
         ],
         "tts_models": {
             "zonos3-mini": {
@@ -559,6 +565,21 @@ pub fn voices_catalog() -> Value {
                 "languages": 12,
                 "zero_shot_cloning": true,
                 "emotions": ["neutral"]
+            },
+            "drama-3": {
+                "sample_rate_hz": 44100,
+                "languages": 83,
+                "speakers": 16,
+                "zero_shot_cloning": true,
+                "speech_template": "reference-bracket-v1",
+                "point_tags": ["[sighs]", "[laughs]"]
+            },
+            "llada3-live": {
+                "sample_rate_hz": 24000,
+                "languages": 2,
+                "full_duplex": true,
+                "chunk_ms": 400,
+                "zero_shot_cloning": false
             }
         },
         "stt_models": {
@@ -571,9 +592,110 @@ pub fn voices_catalog() -> Value {
                 "languages": 14,
                 "word_timestamps": true,
                 "transcript_modes": ["clean", "verbatim"]
+            },
+            "tinyasr-en-ru-uk": {
+                "languages": 3,
+                "word_timestamps": true,
+                "streaming": true,
+                "quant": "int4",
+                "transcript_modes": ["clean", "verbatim"]
+            }
+        },
+        "music_models": {
+            "groova-music": {
+                "sample_rate_hz": 48000,
+                "channels": 2,
+                "abc_cot": true
             }
         }
     })
+}
+
+/// Request payload for `inclusionAI/GroovaMusic` text/lyrics-to-song synthesis.
+#[derive(Debug, Clone)]
+pub struct MusicRequest {
+    pub model: String,
+    pub style_prompt: String,
+    pub lyrics: String,
+    pub cot: bool,
+    pub seed: u64,
+    pub steps: u32,
+    pub cfg: f64,
+    pub response_format: AudioFormat,
+}
+
+impl MusicRequest {
+    pub fn from_json(body: &Value) -> Result<Self, MediaError> {
+        let obj = body
+            .as_object()
+            .ok_or_else(|| MediaError::bad_request("invalid_json", "Expected JSON object"))?;
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("groova-music")
+            .to_owned();
+        if model != "groova-music" {
+            return Err(MediaError::bad_request(
+                "unknown_model",
+                format!("Unsupported music model: {model:?}"),
+            ));
+        }
+        let style_prompt = obj
+            .get("style_prompt")
+            .or_else(|| obj.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 4096)
+            .ok_or_else(|| {
+                MediaError::bad_request(
+                    "invalid_style_prompt",
+                    "style_prompt (or prompt) must be non-empty and <= 4096 bytes",
+                )
+            })?
+            .to_owned();
+        let lyrics = obj
+            .get("lyrics")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if lyrics.len() > 16384 {
+            return Err(MediaError::bad_request(
+                "invalid_lyrics",
+                "lyrics must be <= 16384 bytes",
+            ));
+        }
+        let cot = obj.get("cot").and_then(Value::as_bool).unwrap_or(false);
+        let seed = obj.get("seed").and_then(Value::as_u64).unwrap_or(42);
+        let steps = obj.get("steps").and_then(Value::as_u64).unwrap_or(16) as u32;
+        if !(1..=100).contains(&steps) {
+            return Err(MediaError::bad_request(
+                "invalid_steps",
+                "music steps must be in [1, 100]",
+            ));
+        }
+        let cfg = obj.get("cfg").and_then(Value::as_f64).unwrap_or(2.0);
+        if !cfg.is_finite() || !(0.0..=20.0).contains(&cfg) {
+            return Err(MediaError::bad_request(
+                "invalid_cfg",
+                "music cfg must be in [0.0, 20.0]",
+            ));
+        }
+        let response_format = match obj.get("response_format").and_then(Value::as_str) {
+            Some(fmt) => AudioFormat::parse(fmt)?,
+            None => AudioFormat::Wav,
+        };
+        Ok(Self {
+            model,
+            style_prompt,
+            lyrics,
+            cot,
+            seed,
+            steps,
+            cfg,
+            response_format,
+        })
+    }
 }
 
 /// Optional HTTP client for OpenAI-compatible external TTS/STT sidecars (e.g. ZONOS3-Mini, Cohere Transcribe 2.0 vLLM).

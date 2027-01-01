@@ -1,6 +1,7 @@
 //! Transformer architectures, weight loaders, LoRA/Heretic hooks, and execution scratch buffers.
 
 pub mod arch;
+pub mod audio;
 pub mod config;
 pub mod cpu_ref;
 pub mod diffusion;

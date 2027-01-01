@@ -65,7 +65,7 @@ struct RealtimeSession {
 
 impl RealtimeSession {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "id": self.session_id,
             "object": "realtime.session",
             "model": self.model,
@@ -78,7 +78,13 @@ impl RealtimeSession {
             "output_audio_format": "pcm16",
             "temperature": self.temperature,
             "max_response_output_tokens": self.max_response_output_tokens,
-        })
+        });
+        if (self.tts_model == "llada3-live" || self.model == "llada3-live")
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("duplex_chunk_ms".to_owned(), json!(400));
+        }
+        obj
     }
 
     fn push_item(&mut self, item: RealtimeItem) {

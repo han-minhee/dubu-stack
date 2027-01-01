@@ -255,10 +255,12 @@ fn arch_profile(arch: ModelArch) -> (&'static str, bool, bool) {
         ModelArch::NemoChonk => ("nemochonk", false, true),
         ModelArch::MuseGlimmer => ("muse-glimmer", false, true),
         ModelArch::Ling3 => ("ling3", false, true),
+        ModelArch::Llada3Live => ("llada3_live", false, true),
+        ModelArch::FishOmni => ("fish_omni", false, true),
     }
 }
 
-const ALL_ARCHS: [ModelArch; 16] = [
+const ALL_ARCHS: [ModelArch; 18] = [
     ModelArch::Llama,
     ModelArch::Qwen2,
     ModelArch::Qwen3,
@@ -275,6 +277,8 @@ const ALL_ARCHS: [ModelArch; 16] = [
     ModelArch::NemoChonk,
     ModelArch::MuseGlimmer,
     ModelArch::Ling3,
+    ModelArch::Llada3Live,
+    ModelArch::FishOmni,
 ];
 
 #[test]
@@ -333,6 +337,12 @@ fn all_model_arch_capability_and_parse_invariants_cover_every_variant() {
         ("bailing_moe_v3", false, ModelArch::Ling3),
         ("bailing_moe_v3_vl", false, ModelArch::Ling3),
         ("bailing_hybrid", false, ModelArch::Ling3),
+        ("llada3_live_text", false, ModelArch::Llada3Live),
+        ("llada3-live", false, ModelArch::Llada3Live),
+        ("llada_live", false, ModelArch::Llada3Live),
+        ("fish_omni_text", false, ModelArch::FishOmni),
+        ("drama3", false, ModelArch::FishOmni),
+        ("drama-3", false, ModelArch::FishOmni),
     ];
     for (alias, has_experts, expected) in aliases {
         assert_eq!(

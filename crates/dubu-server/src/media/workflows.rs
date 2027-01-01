@@ -902,6 +902,8 @@ pub fn build_tts_workflow(
     let template = match model {
         "zonos3-mini" => "zonos3_mini_tts.json",
         "libra-tts" => "libra_tts.json",
+        "drama-3" => "drama_3_tts.json",
+        "llada3-live" => "llada3_live.json",
         other => bail!("Unsupported TTS model: {other:?}"),
     };
     let spec = load_workflow_spec(workflows_dir, template)?;
@@ -915,9 +917,11 @@ pub fn build_tts_workflow(
     set_input(&mut graph, "synth", "voice", json!(voice))?;
     set_input(&mut graph, "synth", "speed", json!(speed))?;
     set_input(&mut graph, "synth", "seed", json!(seed))?;
-    if model == "zonos3-mini" {
+    if matches!(model, "zonos3-mini" | "drama-3" | "llada3-live") {
         set_input(&mut graph, "synth", "language", json!(language))?;
-        if let Some(emo) = emotion.filter(|s| !s.is_empty()) {
+        if model == "zonos3-mini"
+            && let Some(emo) = emotion.filter(|s| !s.is_empty())
+        {
             set_input(&mut graph, "synth", "emotion", json!(emo))?;
         }
     }
@@ -963,6 +967,7 @@ pub fn build_stt_workflow(
     let template = match model {
         "cohere-transcribe-2.0" => "cohere_transcribe_2.json",
         "cohere-transcribe-2.0-nano" => "cohere_transcribe_2_nano.json",
+        "tinyasr" | "tinyasr-en-ru-uk" => "tinyasr.json",
         other => bail!("Unsupported STT model: {other:?}"),
     };
     let spec = load_workflow_spec(workflows_dir, template)?;
@@ -978,5 +983,113 @@ pub fn build_stt_workflow(
     set_input(&mut graph, "asr", "transcript_mode", json!(transcript_mode))?;
     set_input(&mut graph, "asr", "word_timestamps", json!(word_timestamps))?;
     set_input(&mut graph, "asr", "prompt", json!(prompt))?;
+    Ok(Value::Object(graph))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_groova_music_workflow(
+    workflows_dir: &Path,
+    style_prompt: &str,
+    lyrics: &str,
+    cot: bool,
+    seed: u64,
+    steps: u32,
+    cfg: f64,
+    filename_prefix: &str,
+) -> Result<Value> {
+    ensure!(
+        !style_prompt.trim().is_empty(),
+        "GroovaMusic style_prompt must be non-empty"
+    );
+    let spec = load_workflow_spec(workflows_dir, "groova_music.json")?;
+    let mut graph = spec
+        .get("prompt")
+        .and_then(Value::as_object)
+        .cloned()
+        .context("groova_music.json missing 'prompt' object")?;
+    set_input(&mut graph, "synth", "style_prompt", json!(style_prompt))?;
+    set_input(&mut graph, "synth", "lyrics", json!(lyrics))?;
+    set_input(&mut graph, "synth", "cot", json!(cot))?;
+    set_input(&mut graph, "synth", "seed", json!(seed))?;
+    set_input(&mut graph, "synth", "steps", json!(steps))?;
+    set_input(&mut graph, "synth", "cfg", json!(cfg))?;
+    set_input(
+        &mut graph,
+        "save",
+        "filename_prefix",
+        json!(filename_prefix),
+    )?;
+    Ok(Value::Object(graph))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_dreamlite2_workflow(
+    workflows_dir: &Path,
+    model: &str,
+    prompt: &str,
+    negative_prompt: &str,
+    width: u32,
+    height: u32,
+    seed: u64,
+    steps: u32,
+    cfg: f64,
+    denoise: f64,
+    reference_image: Option<&str>,
+    filename_prefix: &str,
+) -> Result<Value> {
+    ensure!(
+        !prompt.trim().is_empty(),
+        "DreamLite2 prompt must be a non-empty string"
+    );
+    let template = match model {
+        "dreamlite2-base" => "dreamlite2_base.json",
+        "dreamlite2-mobile" => "dreamlite2_mobile.json",
+        other => bail!("Unsupported DreamLite2 model: {other:?}"),
+    };
+    let spec = load_workflow_spec(workflows_dir, template)?;
+    let mut graph = spec
+        .get("prompt")
+        .and_then(Value::as_object)
+        .cloned()
+        .with_context(|| format!("{template} missing 'prompt' object"))?;
+    set_input(&mut graph, "positive", "text", json!(prompt))?;
+    set_input(&mut graph, "negative", "text", json!(negative_prompt))?;
+    set_input(&mut graph, "latent", "width", json!(width))?;
+    set_input(&mut graph, "latent", "height", json!(height))?;
+    set_input(&mut graph, "sampler", "seed", json!(seed))?;
+    set_input(&mut graph, "sampler", "steps", json!(steps))?;
+    set_input(&mut graph, "sampler", "cfg", json!(cfg))?;
+    set_input(&mut graph, "sampler", "denoise", json!(denoise))?;
+    set_input(
+        &mut graph,
+        "save",
+        "filename_prefix",
+        json!(filename_prefix),
+    )?;
+    if let Some(ref_img) = reference_image.filter(|s| !s.is_empty()) {
+        graph.insert(
+            "ref_image".to_owned(),
+            json!({
+                "class_type": "LoadImage",
+                "inputs": { "image": ref_img }
+            }),
+        );
+        graph.insert(
+            "ref_encode".to_owned(),
+            json!({
+                "class_type": "VAEEncode",
+                "inputs": {
+                    "pixels": ["ref_image", 0],
+                    "vae": ["vae", 0]
+                }
+            }),
+        );
+        set_input(
+            &mut graph,
+            "sampler",
+            "latent_image",
+            json!(["ref_encode", 0]),
+        )?;
+    }
     Ok(Value::Object(graph))
 }

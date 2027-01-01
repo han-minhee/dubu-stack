@@ -3,6 +3,7 @@
 //! Exposed under `dubu_models::models::diffusion` and `dubu::research::models::diffusion`
 //! so the standalone `dubu` inference facade stays minimal.
 
+pub mod dreamlite2;
 pub mod flux3_klein;
 pub mod gpu_ops;
 pub mod krea2_turbo;

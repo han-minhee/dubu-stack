@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "model_id": "llada3-live",
+  "prompt": {
+    "loader": {
+      "class_type": "DubuLLaDA3LiveLoader",
+      "inputs": {
+        "thinker": "tts/llada3-live/thinker/model.safetensors",
+        "talker": "tts/llada3-live/talker/model.safetensors",
+        "thinker_tokenizer": "tts/llada3-live/thinker/tokenizer.json",
+        "talker_tokenizer": "tts/llada3-live/talker/tokenizer.json"
+      }
+    },
+    "synth": {
+      "class_type": "DubuLLaDA3LiveSynthesize",
+      "inputs": {
+        "model": ["loader", 0],
+        "text": "",
+        "voice": "llada_female",
+        "language": "zh",
+        "speed": 1.0,
+        "seed": 43,
+        "duplex_chunk_ms": 400,
+        "self_spec_block_size": 8
+      }
+    },
+    "save": {
+      "class_type": "SaveAudio",
+      "inputs": {
+        "audio": ["synth", 0],
+        "filename_prefix": "dubu/tts/llada3_live"
+      }
+    }
+  }
+}

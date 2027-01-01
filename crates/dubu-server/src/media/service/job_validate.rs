@@ -1,4 +1,4 @@
-use crate::media::audio::{SttRequest, TtsRequest};
+use crate::media::audio::{MusicRequest, SttRequest, TtsRequest};
 use crate::media::errors::MediaError;
 use crate::media::workflows::{
     allowed_dit_image_size, allowed_h3_size, allowed_krea_size, allowed_ltx25_size,
@@ -70,14 +70,27 @@ impl MediaService {
             .unwrap_or("krea-2-turbo-bf16");
         self.ensure_model_enabled(model)?;
 
-        if matches!(model, "zonos3-mini" | "libra-tts") {
+        if matches!(
+            model,
+            "zonos3-mini" | "libra-tts" | "drama-3" | "llada3-live"
+        ) {
             let tts_req = TtsRequest::from_json(body)?;
             return Ok(("tts".into(), tts_req.model, priority_or(obj, "P1_audio"), 1));
         }
 
+        if model == "groova-music" {
+            let req = MusicRequest::from_json(body)?;
+            return Ok((
+                "music".into(),
+                req.model,
+                priority_or(obj, "P1_audio"),
+                req.steps,
+            ));
+        }
+
         if matches!(
             model,
-            "cohere-transcribe-2.0" | "cohere-transcribe-2.0-nano"
+            "cohere-transcribe-2.0" | "cohere-transcribe-2.0-nano" | "tinyasr" | "tinyasr-en-ru-uk"
         ) {
             let stt_req = SttRequest::from_json(body, "transcribe")?;
             return Ok(("stt".into(), stt_req.model, priority_or(obj, "P1_audio"), 1));
@@ -94,9 +107,11 @@ impl MediaService {
             "ltx-2.5-distilled" => self.validate_ltx25(obj, model, prompt),
             "minimax-h3-video" => self.validate_minimax_h3_video(body, obj, model, prompt),
             "krea-2-turbo-bf16" => self.validate_krea2(body, obj, model),
-            "flux-3-image-klein" | "qwen-image-2.1-turbo" | "moss-image-sft" => {
-                self.validate_dit_image(body, obj, model)
-            }
+            "flux-3-image-klein"
+            | "qwen-image-2.1-turbo"
+            | "moss-image-sft"
+            | "dreamlite2-base"
+            | "dreamlite2-mobile" => self.validate_dit_image(body, obj, model),
             "minimax-h3-image" => self.validate_minimax_h3_image(obj, model),
             _ => Err(MediaError::bad_request(
                 "unknown_model",
@@ -333,8 +348,10 @@ impl MediaService {
             ));
         }
         let default_steps = match model {
+            "dreamlite2-mobile" => 4,
             "qwen-image-2.1-turbo" => 8,
             "flux-3-image-klein" => 15,
+            "dreamlite2-base" => 20,
             _ => 25,
         };
         let steps = obj
