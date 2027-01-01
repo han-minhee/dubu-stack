@@ -32,7 +32,7 @@
 #if DUBU_WMMA_GFX11
 
 struct WmmaI4Ops {
-    using frag_t = s16x4_t;
+    using frag_t = i32x2_t;
     static __device__ __forceinline__ frag_t load_frag(const uint8_t* p) {
         const uint2 v = *reinterpret_cast<const uint2*>(p);
         const uint32_t w[2] = {v.x, v.y};
@@ -56,7 +56,8 @@ static __device__ __forceinline__ uint2 arcquant_load_i4_chunk8(
     }
     const int row_bytes = (K + 1) >> 1;
     const uint8_t* p = q + static_cast<size_t>(row) * static_cast<size_t>(stride_bytes);
-    if (byte_start >= 0 && byte_start + 8 <= row_bytes) {
+    if (byte_start >= 0 && byte_start + 8 <= row_bytes &&
+        ((reinterpret_cast<uint64_t>(p + byte_start)) & 7ull) == 0ull) {
         return *reinterpret_cast<const uint2*>(p + byte_start);
     }
     uint32_t lo = 0u;

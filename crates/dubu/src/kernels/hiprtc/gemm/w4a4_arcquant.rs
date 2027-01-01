@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::core::DType;
 use half::f16;
 use std::time::Instant;
 
@@ -233,6 +234,10 @@ impl PackedInt4Matrix {
     pub fn dequantize(&self) -> Option<Vec<f32>> {
         let total = self.rows.checked_mul(self.cols)?;
         let mut out = vec![0.0f32; total];
+        let offset = match self.encoding {
+            Int4Encoding::SignedSymmetric => 0.0f32,
+            Int4Encoding::OffsetUnsigned => IU4_OFFSET as f32,
+        };
         for row in 0..self.rows {
             let q = self.unpack_row(row)?;
             for (k, &qv) in q.iter().enumerate() {
@@ -240,7 +245,7 @@ impl PackedInt4Matrix {
                 let scale = *self
                     .scales
                     .get(row.checked_mul(self.n_groups)?.checked_add(group)?)?;
-                out[row * self.cols + k] = f32::from(qv) * scale;
+                out[row * self.cols + k] = (f32::from(qv) + offset) * scale;
             }
         }
         Some(out)
@@ -511,13 +516,14 @@ pub fn arcquant_reference_gemm(
     let rank_cols = rank.channels();
     for row in 0..m {
         for col in 0..n {
-            let mut residual = 0.0f32;
+            let idx = row * n + col;
+            let mut acc = out[idx];
             for j in 0..rank_cols {
                 let xv = split.x_residual_f16[row * rank_cols + j].to_f32();
                 let wv = split.w_residual_f16[col * rank_cols + j].to_f32();
-                residual = xv.mul_add(wv, residual);
+                acc = xv.mul_add(wv, acc);
             }
-            out[row * n + col] += residual;
+            out[idx] = acc;
         }
     }
     Some(out)
@@ -559,6 +565,10 @@ pub fn w4a4_launch_shape(
     i32::try_from(m).ok()?;
     i32::try_from(n).ok()?;
     i32::try_from(k).ok()?;
+    // The kernel tiles add BM-1, BN-1 and BK to M, N and K in `int` indexing.
+    i32::try_from(m.checked_add(63)?).ok()?;
+    i32::try_from(n.checked_add(127)?).ok()?;
+    i32::try_from(k.checked_add(64)?).ok()?;
     let row_groups = k.div_ceil(W4A4_GROUP_SIZE);
     i32::try_from(row_groups).ok()?;
     let stride_bytes = k.div_ceil(2);
@@ -600,6 +610,81 @@ pub fn w4a4_launch_shape(
     })
 }
 
+/// Byte-range and dtype description of one W4A4 kernel operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct W4a4BufferCheck {
+    pub dtype: DType,
+    pub words: usize,
+    pub allocation_id: u64,
+    pub byte_start: u64,
+    pub byte_end: u64,
+}
+
+impl W4a4BufferCheck {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.allocation_id == other.allocation_id
+            && self.byte_start < other.byte_end
+            && other.byte_start < self.byte_end
+    }
+
+    fn aligned(&self, align: u64) -> bool {
+        self.byte_start.is_multiple_of(align)
+    }
+}
+
+/// Operator set checked before dispatching [`try_gemm_w4a4_arcquant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct W4a4LaunchBuffers {
+    pub x_packed: W4a4BufferCheck,
+    pub x_scales: W4a4BufferCheck,
+    pub x_sums: W4a4BufferCheck,
+    pub w_packed: W4a4BufferCheck,
+    pub w_scales: W4a4BufferCheck,
+    pub w_sums: W4a4BufferCheck,
+    pub x_residual_f16: W4a4BufferCheck,
+    pub w_residual_f16: W4a4BufferCheck,
+    pub out: W4a4BufferCheck,
+}
+
+/// Required alignment for the compact FP16 residual buffers (`uint4` loads in HIPRTC).
+pub const W4A4_RESIDUAL_ALIGN_BYTES: u64 = 16;
+
+/// Validate operand dtypes, lengths, residual alignment and output aliasing.
+pub fn w4a4_validate_buffers(shape: &W4a4LaunchShape, buffers: &W4a4LaunchBuffers) -> bool {
+    let expected = [
+        (buffers.x_packed, shape.x_packed_words),
+        (buffers.x_scales, shape.x_scale_words),
+        (buffers.x_sums, shape.x_sum_words),
+        (buffers.w_packed, shape.w_packed_words),
+        (buffers.w_scales, shape.w_scale_words),
+        (buffers.w_sums, shape.w_sum_words),
+        (buffers.x_residual_f16, shape.x_residual_words),
+        (buffers.w_residual_f16, shape.w_residual_words),
+        (buffers.out, shape.out_words),
+    ];
+    for (buf, min_words) in expected {
+        if buf.dtype != DType::F32 || buf.words < min_words || buf.byte_end < buf.byte_start {
+            return false;
+        }
+    }
+    if !buffers.x_residual_f16.aligned(W4A4_RESIDUAL_ALIGN_BYTES)
+        || !buffers.w_residual_f16.aligned(W4A4_RESIDUAL_ALIGN_BYTES)
+    {
+        return false;
+    }
+    let inputs = [
+        buffers.x_packed,
+        buffers.x_scales,
+        buffers.x_sums,
+        buffers.w_packed,
+        buffers.w_scales,
+        buffers.w_sums,
+        buffers.x_residual_f16,
+        buffers.w_residual_f16,
+    ];
+    !inputs.iter().any(|inp| inp.overlaps(&buffers.out))
+}
+
 #[derive(Clone, Copy)]
 struct ResolvedHipFn(HipFunction);
 
@@ -635,6 +720,18 @@ fn resolve_w4a4_arcquant_fn(rt: &'static HiprtcRuntime) -> Option<ResolvedHipFn>
 /// loads/stores. Returns `false` if the runtime, arch, buffers, or kernel are
 /// unavailable so callers can fall back.
 #[cfg(all(feature = "hip", target_os = "linux"))]
+fn w4a4_buffer_check(buf: &GpuBuffer) -> W4a4BufferCheck {
+    let h = &buf.handle;
+    W4a4BufferCheck {
+        dtype: buf.dtype,
+        words: buf.len,
+        allocation_id: h.memory.descriptor().id().value as u64,
+        byte_start: h.offset_start.unwrap_or(0),
+        byte_end: h.size.saturating_sub(h.offset_end.unwrap_or(0)),
+    }
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub fn try_gemm_w4a4_arcquant(
     dev: &Device,
@@ -662,16 +759,18 @@ pub fn try_gemm_w4a4_arcquant(
     let Some(shape) = w4a4_launch_shape(m, n, k, rank) else {
         return false;
     };
-    if x_packed.len < shape.x_packed_words
-        || w_packed.len < shape.w_packed_words
-        || x_scales.len < shape.x_scale_words
-        || w_scales.len < shape.w_scale_words
-        || x_sums.len < shape.x_sum_words
-        || w_sums.len < shape.w_sum_words
-        || x_residual_f16.len < shape.x_residual_words
-        || w_residual_f16.len < shape.w_residual_words
-        || out.len < shape.out_words
-    {
+    let buffers = W4a4LaunchBuffers {
+        x_packed: w4a4_buffer_check(x_packed),
+        x_scales: w4a4_buffer_check(x_scales),
+        x_sums: w4a4_buffer_check(x_sums),
+        w_packed: w4a4_buffer_check(w_packed),
+        w_scales: w4a4_buffer_check(w_scales),
+        w_sums: w4a4_buffer_check(w_sums),
+        x_residual_f16: w4a4_buffer_check(x_residual_f16),
+        w_residual_f16: w4a4_buffer_check(w_residual_f16),
+        out: w4a4_buffer_check(out),
+    };
+    if !w4a4_validate_buffers(&shape, &buffers) {
         return false;
     }
     let Some(rt) = runtime() else {
@@ -809,7 +908,7 @@ pub fn host_only_pp512_w4a4_microbench(tiles_to_run: usize) -> Option<HostPp512M
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        ((state >> 32) as i32 % 15 - 7) as i8
+        (((state >> 32) & 0x0F) as i8) - 8
     };
     let x_len = tile_m.checked_mul(k)?;
     let w_len = tile_n.checked_mul(k)?;
@@ -991,6 +1090,50 @@ mod tests {
     }
 
     #[test]
+    fn offset_unsigned_dequant_uses_offset_and_signed_round_trip() {
+        let scale = 0.5f32;
+        let values: Vec<u8> = (0..=15).collect();
+        let packed = pack_offset_iu4(&values).unwrap();
+        let matrix = PackedInt4Matrix {
+            rows: 1,
+            cols: values.len(),
+            group_size: W4A4_GROUP_SIZE,
+            n_groups: 1,
+            encoding: Int4Encoding::OffsetUnsigned,
+            packed,
+            scales: vec![scale],
+            group_sums: vec![values.iter().map(|&u| i32::from(u) - 8).sum()],
+        };
+        let deq = matrix.dequantize().unwrap();
+        for (i, &u) in values.iter().enumerate() {
+            let expected = f32::from(u) * scale;
+            assert_eq!(deq[i], expected, "offset dequant mismatch at u={u}");
+        }
+
+        // Signed symmetric [-8, +7] round-trip keeps the raw signed value.
+        let signed_values: Vec<i8> = (-8..=7).collect();
+        let signed_packed = pack_signed_int4(&signed_values).unwrap();
+        let signed_matrix = PackedInt4Matrix {
+            rows: 1,
+            cols: signed_values.len(),
+            group_size: W4A4_GROUP_SIZE,
+            n_groups: 1,
+            encoding: Int4Encoding::SignedSymmetric,
+            packed: signed_packed,
+            scales: vec![scale],
+            group_sums: vec![signed_values.iter().map(|&v| i32::from(v)).sum()],
+        };
+        let signed_deq = signed_matrix.dequantize().unwrap();
+        for (i, &v) in signed_values.iter().enumerate() {
+            assert_eq!(signed_deq[i], f32::from(v) * scale);
+        }
+        assert_eq!(
+            unpack_signed_int4(&signed_matrix.packed, 16).unwrap(),
+            signed_values
+        );
+    }
+
+    #[test]
     fn iu4_16x16x16_offset_bias_correction_zero_bit_delta() {
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         for case in 0..64 {
@@ -1018,10 +1161,10 @@ mod tests {
 
             // Symmetric signed path (offset 0) also matches the scalar signed dot.
             let sa2: Vec<i8> = (0..16)
-                .map(|_| ((lcg_next(&mut state) & 0x0F) as i8) - if case & 1 == 0 { 0 } else { 8 })
+                .map(|_| sign_extend_int4_nibble((lcg_next(&mut state) & 0x0F) as u8))
                 .collect();
             let sb2: Vec<i8> = (0..16)
-                .map(|_| ((lcg_next(&mut state) & 0x0F) as i8) - if case & 1 == 0 { 0 } else { 8 })
+                .map(|_| sign_extend_int4_nibble((lcg_next(&mut state) & 0x0F) as u8))
                 .collect();
             let signed_oracle = iu4_wmma_tile_oracle(&sa2, &sb2, 0, 0).unwrap();
             assert_eq!(signed_oracle, scalar_i32_dot(&sa2, &sb2).unwrap());
@@ -1142,24 +1285,20 @@ mod tests {
                     assert_eq!(split.w_residual_f16[row * rank_cols + j].to_f32(), expected);
                 }
             }
-            // ARCQuant reference equals main-only + residual-only addition.
+            // ARCQuant reference accumulates residual lanes into the main result in order.
             let qx = quantize_symmetric_int4_matrix(&split.x_main, m, k, W4A4_GROUP_SIZE).unwrap();
             let qw = quantize_symmetric_int4_matrix(&split.w_main, n, k, W4A4_GROUP_SIZE).unwrap();
             let main = packed_gemm_reference(&qx, &qw, m, n, k).unwrap();
             let arc = arcquant_reference_gemm(&x, &w, m, n, k, rank).unwrap();
             for row in 0..m {
                 for col in 0..n {
-                    let mut res = 0.0f32;
+                    let mut decomposed = main[row * n + col];
                     for j in 0..rank_cols {
                         let xv = split.x_residual_f16[row * rank_cols + j].to_f32();
                         let wv = split.w_residual_f16[col * rank_cols + j].to_f32();
-                        res = xv.mul_add(wv, res);
+                        decomposed = xv.mul_add(wv, decomposed);
                     }
-                    let decomposed = main[row * n + col] + res;
-                    assert!(
-                        (arc[row * n + col] - decomposed).abs() <= 1.0e-5,
-                        "double counting detected at [{row},{col}]"
-                    );
+                    assert_eq!(arc[row * n + col], decomposed, "[{row},{col}]");
                 }
             }
         }
@@ -1224,6 +1363,93 @@ mod tests {
         assert!(w4a4_launch_shape(4, 4, 0, ArcQuantResidualRank::R32).is_none());
         assert!(w4a4_launch_shape(usize::MAX, 2, 2, ArcQuantResidualRank::R32).is_none());
         assert!(quantize_symmetric_int4_matrix(&x, m, k, 16).is_none());
+    }
+
+    #[test]
+    fn w4a4_launch_validation_rejects_invalid_buffers() {
+        let shape = w4a4_launch_shape(64, 128, 64, ArcQuantResidualRank::R32).unwrap();
+        let buffer = |words: usize, allocation_id: u64| W4a4BufferCheck {
+            dtype: DType::F32,
+            words,
+            allocation_id,
+            byte_start: 0,
+            byte_end: (words as u64) * 4,
+        };
+        let valid = W4a4LaunchBuffers {
+            x_packed: buffer(shape.x_packed_words, 1),
+            x_scales: buffer(shape.x_scale_words, 2),
+            x_sums: buffer(shape.x_sum_words, 3),
+            w_packed: buffer(shape.w_packed_words, 4),
+            w_scales: buffer(shape.w_scale_words, 5),
+            w_sums: buffer(shape.w_sum_words, 6),
+            x_residual_f16: buffer(shape.x_residual_words, 7),
+            w_residual_f16: buffer(shape.w_residual_words, 8),
+            out: buffer(shape.out_words, 9),
+        };
+        assert!(w4a4_validate_buffers(&shape, &valid));
+
+        // Wrong dtype on each operand.
+        for idx in 0..9 {
+            let mut bad = valid;
+            let slot = match idx {
+                0 => &mut bad.x_packed,
+                1 => &mut bad.x_scales,
+                2 => &mut bad.x_sums,
+                3 => &mut bad.w_packed,
+                4 => &mut bad.w_scales,
+                5 => &mut bad.w_sums,
+                6 => &mut bad.x_residual_f16,
+                7 => &mut bad.w_residual_f16,
+                _ => &mut bad.out,
+            };
+            slot.dtype = DType::F16;
+            assert!(!w4a4_validate_buffers(&shape, &bad), "dtype slot {idx}");
+        }
+
+        // Overlapping output and input byte ranges (same allocation).
+        let mut bad = valid;
+        bad.out.allocation_id = bad.x_packed.allocation_id;
+        bad.out.byte_start = 0;
+        bad.out.byte_end = bad.x_packed.byte_end;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        let mut bad = valid;
+        bad.out.allocation_id = bad.w_residual_f16.allocation_id;
+        bad.out.byte_start = 8;
+        bad.out.byte_end = bad.w_residual_f16.byte_end;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        // Residual buffers require 16-byte-aligned subview starts.
+        let mut bad = valid;
+        bad.x_residual_f16.byte_start = 8;
+        bad.x_residual_f16.byte_end += 8;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        let mut bad = valid;
+        bad.w_residual_f16.byte_start = 4;
+        bad.w_residual_f16.byte_end += 4;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        let mut aligned = valid;
+        aligned.x_residual_f16.byte_start = 16;
+        aligned.x_residual_f16.byte_end += 16;
+        assert!(w4a4_validate_buffers(&shape, &aligned));
+
+        // Undersized output buffer.
+        let mut bad = valid;
+        bad.out.words = shape.out_words - 1;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+    }
+
+    #[test]
+    fn w4a4_launch_shape_rejects_hip_int_indexing_overflow() {
+        let imax = i32::MAX as usize;
+        assert!(w4a4_launch_shape(imax - 62, 2, 2, ArcQuantResidualRank::R32).is_none());
+        assert!(w4a4_launch_shape(2, imax - 126, 2, ArcQuantResidualRank::R32).is_none());
+        assert!(w4a4_launch_shape(2, 2, imax - 63, ArcQuantResidualRank::R32).is_none());
+        assert!(w4a4_launch_shape(imax - 63, 2, 2, ArcQuantResidualRank::R32).is_some());
+        assert!(w4a4_launch_shape(2, imax - 127, 2, ArcQuantResidualRank::R32).is_some());
+        assert!(w4a4_launch_shape(2, 2, imax - 64, ArcQuantResidualRank::R32).is_some());
     }
 
     #[test]
