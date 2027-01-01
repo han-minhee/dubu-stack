@@ -119,3 +119,125 @@ pub fn decide_uncached_expert_compute(
 pub fn spurious_uma_copy_penalty_ms(copy_bytes: u64, uma_eff_bw_bytes_per_sec: f64) -> f64 {
     (2.0 * (copy_bytes as f64) / uma_eff_bw_bytes_per_sec.max(1.0)) * 1000.0
 }
+
+/// Strix Halo (`gfx1151`) sustained STREAM read ceiling used for pp512 roofline tracking.
+pub const STRIX_HALO_STREAM_BW_BYTES_PER_SEC: f64 = 238.1e9;
+/// Strix Halo `16x16x16` WMMA compute ceiling used for the active prefill compute floor.
+pub const STRIX_HALO_WMMA_FLOPS_PER_SEC: f64 = 59.4e12;
+/// Reference `qwen4-35b-a3b` `dubu-20gb` profile footprint (binary 20 GiB).
+pub const QWEN4_35B_A3B_WEIGHT_BYTES_20GIB: u64 = 20 * (1u64 << 30);
+/// Reference TP2 `200 GiB` split footprint (binary 200 GiB across two nodes).
+pub const TP2_200GIB_WEIGHT_BYTES: u64 = 200 * (1u64 << 30);
+/// Reference active parameters per token for the Qwen4 35B-A3B routed/shared path.
+pub const QWEN4_35B_A3B_ACTIVE_PARAMS: f64 = 1.2e9;
+/// Reference pp512 prompt length used by the roofline target table.
+pub const PREFILL_PP512_TOKENS: u64 = 512;
+
+/// Whether a prefill shape is limited by DRAM weight reads or active WMMA compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefillRooflineRegime {
+    DramWeightRead,
+    ActiveCompute,
+}
+
+/// Separated prefill roofline floors. Both floors are kept distinct; `effective_floor_tok_s`
+/// is the minimum and never substitutes for either physics floor.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PrefillRooflineFloors {
+    pub prompt_tokens: u64,
+    pub dram_weight_read_floor_tok_s: f64,
+    pub active_compute_floor_tok_s: f64,
+    pub effective_floor_tok_s: f64,
+    pub regime: PrefillRooflineRegime,
+}
+
+/// DRAM weight-read floor for a prefill of `prompt_tokens`: `T * BW_agg / W_bytes`.
+///
+/// Weights are read once per prefill pass (assuming a single pass across fused layers),
+/// so this floor rises linearly with prompt length up to the compute ceiling.
+pub fn dram_weight_read_floor_tok_s(
+    prompt_tokens: u64,
+    weight_bytes: u64,
+    aggregate_stream_bw_bytes_per_sec: f64,
+) -> f64 {
+    if prompt_tokens == 0 || weight_bytes == 0 {
+        return 0.0;
+    }
+    let bw = aggregate_stream_bw_bytes_per_sec.max(0.0);
+    (prompt_tokens as f64) * bw / (weight_bytes as f64)
+}
+
+/// Active compute floor: `F / (2 * P_active)` tokens/s, independent of prompt length.
+pub fn active_compute_floor_tok_s(active_params: f64, flops_per_sec: f64) -> f64 {
+    let denom = 2.0 * active_params.max(0.0);
+    if denom <= 0.0 {
+        return 0.0;
+    }
+    flops_per_sec.max(0.0) / denom
+}
+
+/// DRAM-to-compute crossover `T*`: prompt length where memory time equals compute time,
+/// `T* = F * W_bytes / (2 * P_active * BW_agg)`.
+pub fn dram_to_compute_crossover_tokens(
+    weight_bytes: u64,
+    active_params: f64,
+    aggregate_stream_bw_bytes_per_sec: f64,
+    flops_per_sec: f64,
+) -> f64 {
+    let denom = 2.0 * active_params.max(0.0) * aggregate_stream_bw_bytes_per_sec.max(0.0);
+    if denom <= 0.0 || weight_bytes == 0 {
+        return 0.0;
+    }
+    flops_per_sec.max(0.0) * (weight_bytes as f64) / denom
+}
+
+/// Compute both separated floors and classify the dominant regime for a prefill shape.
+pub fn separate_prefill_roofline_floors(
+    prompt_tokens: u64,
+    weight_bytes: u64,
+    active_params: f64,
+    aggregate_stream_bw_bytes_per_sec: f64,
+    flops_per_sec: f64,
+) -> PrefillRooflineFloors {
+    let dram = dram_weight_read_floor_tok_s(
+        prompt_tokens,
+        weight_bytes,
+        aggregate_stream_bw_bytes_per_sec,
+    );
+    let compute = active_compute_floor_tok_s(active_params, flops_per_sec);
+    let (effective, regime) = if dram <= compute {
+        (dram, PrefillRooflineRegime::DramWeightRead)
+    } else {
+        (compute, PrefillRooflineRegime::ActiveCompute)
+    };
+    PrefillRooflineFloors {
+        prompt_tokens,
+        dram_weight_read_floor_tok_s: dram,
+        active_compute_floor_tok_s: compute,
+        effective_floor_tok_s: effective,
+        regime,
+    }
+}
+
+/// Reference pp512 roofline floors for Qwen4 35B-A3B on one Strix Halo node (20 GiB profile).
+pub fn qwen4_35b_a3b_pp512_floors_1node() -> PrefillRooflineFloors {
+    separate_prefill_roofline_floors(
+        PREFILL_PP512_TOKENS,
+        QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+        QWEN4_35B_A3B_ACTIVE_PARAMS,
+        STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+        STRIX_HALO_WMMA_FLOPS_PER_SEC,
+    )
+}
+
+/// Reference pp512 roofline floors for the two-node TP2 200 GiB footprint (2x STREAM BW).
+pub fn qwen4_35b_a3b_pp512_floors_tp2_200gib() -> PrefillRooflineFloors {
+    separate_prefill_roofline_floors(
+        PREFILL_PP512_TOKENS,
+        TP2_200GIB_WEIGHT_BYTES,
+        QWEN4_35B_A3B_ACTIVE_PARAMS,
+        2.0 * STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+        STRIX_HALO_WMMA_FLOPS_PER_SEC,
+    )
+}
