@@ -120,6 +120,7 @@ where
             | DType::Q3_K
             | DType::Q2_K
             | DType::IQ3_XXS
+            | DType::IQ3_S
             | DType::IQ4_NL
             | DType::IQ4_XS
             | DType::MXFP4

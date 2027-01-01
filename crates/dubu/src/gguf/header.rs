@@ -486,6 +486,19 @@ mod tests {
     }
 
     #[test]
+    fn accepts_iq3_s_type_21_with_dtype_mapping() {
+        let data = build_single_tensor_gguf("nemochonk", 256, 21, 110, 0);
+        let path = std::env::temp_dir().join("dubu_gguf_header_iq3s_test.gguf");
+        std::fs::write(&path, data).unwrap();
+        let header = inspect_gguf_header(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let tensor = header.tensors.get("test.weight").unwrap();
+        assert_eq!(tensor.ggml_type, 21);
+        assert_eq!(tensor.byte_len, 110);
+        assert_eq!(ggml_block_geometry(21), Some((256, 110)));
+    }
+
+    #[test]
     fn accepts_iq1_s_type_19_without_dtype_mapping() {
         let data = build_single_tensor_gguf("minimax-m3", 256, 19, 50, 0);
         let path = std::env::temp_dir().join("dubu_gguf_header_iq1s_test.gguf");
