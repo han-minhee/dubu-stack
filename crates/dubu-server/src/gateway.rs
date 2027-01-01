@@ -5,7 +5,35 @@ mod pool;
 mod tests;
 
 pub(crate) use self::pool::extract_prefix_block_hashes;
-use self::pool::{Pool, node_metrics_json};
+use self::pool::{Node, Pool, node_metrics_json};
+
+/// Disaggregated replica role. Mirrors `dubu::dist::pd_disagg::PdRole`, which is
+/// private in `dubu` builds without `_tooling`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdRole {
+    Prefill,
+    Decode,
+    Hybrid,
+}
+
+impl PdRole {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prefill" | "p" => Some(Self::Prefill),
+            "decode" | "d" => Some(Self::Decode),
+            "hybrid" | "h" | "both" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+
+    fn can_prefill(self) -> bool {
+        matches!(self, Self::Prefill | Self::Hybrid)
+    }
+
+    fn can_decode(self) -> bool {
+        matches!(self, Self::Decode | Self::Hybrid)
+    }
+}
 
 use crate::{
     auth,
@@ -17,7 +45,7 @@ use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path as Param, Query, Request, State},
+    extract::{DefaultBodyLimit, Extension, Path as Param, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -27,16 +55,133 @@ use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 const HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const PD_STAGE_HEADER: &str = "x-dubu-pd-stage";
+const PD_ROLES_ENV: &str = "DUBU_GATEWAY_PD_ROLES";
+
+/// Optional gateway-side stage hint for opt-in 1P:1D disaggregated routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdStage {
+    Prefill,
+    Decode,
+}
+
+impl PdStage {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prefill" | "p" => Some(Self::Prefill),
+            "decode" | "d" => Some(Self::Decode),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+/// Opt-in 1P:1D role-routing hook. Disabled unless configured by an explicit
+/// router hook or `DUBU_GATEWAY_PD_ROLES` (`origin=prefill,origin=decode`).
+struct PdDisaggHook {
+    roles: Mutex<BTreeMap<String, PdRole>>,
+}
+
+impl PdDisaggHook {
+    fn new(roles: BTreeMap<String, PdRole>) -> Self {
+        Self {
+            roles: Mutex::new(roles),
+        }
+    }
+
+    fn from_env() -> Option<Arc<Self>> {
+        let raw = std::env::var(PD_ROLES_ENV).ok()?;
+        let mut roles = BTreeMap::new();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((origin_raw, role_raw)) = entry.split_once('=') else {
+                tracing::warn!(
+                    "ignoring malformed {PD_ROLES_ENV} entry {entry:?}; expected origin=prefill|decode|hybrid"
+                );
+                continue;
+            };
+            let Ok(url) = reqwest::Url::parse(origin_raw.trim()) else {
+                tracing::warn!("ignoring invalid {PD_ROLES_ENV} origin {origin_raw:?}");
+                continue;
+            };
+            let Some(role) = PdRole::parse(role_raw) else {
+                tracing::warn!("ignoring invalid {PD_ROLES_ENV} role {role_raw:?}");
+                continue;
+            };
+            roles.insert(url.origin().ascii_serialization(), role);
+        }
+        if roles.is_empty() {
+            return None;
+        }
+        tracing::info!(
+            "gateway 1P:1D pd routing enabled for {} replica role(s) from {PD_ROLES_ENV}",
+            roles.len()
+        );
+        Some(Arc::new(Self::new(roles)))
+    }
+
+    #[cfg(test)]
+    fn set_role(&self, origin: &str, role: PdRole) {
+        self.roles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(origin.to_owned(), role);
+    }
+
+    /// Elastic role-flip test helper: swap two replicas' assigned roles.
+    #[cfg(test)]
+    fn swap_roles(&self, origin_a: &str, origin_b: &str) -> bool {
+        let mut roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(role_a), Some(role_b)) =
+            (roles.get(origin_a).copied(), roles.get(origin_b).copied())
+        else {
+            return false;
+        };
+        roles.insert(origin_a.to_owned(), role_b);
+        roles.insert(origin_b.to_owned(), role_a);
+        true
+    }
+
+    fn filter_candidates(&self, stage: PdStage, candidates: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+        let roles = self.roles.lock().unwrap_or_else(|e| e.into_inner());
+        candidates
+            .into_iter()
+            .filter(|node| {
+                roles.get(&node.origin).is_some_and(|role| match stage {
+                    PdStage::Prefill => role.can_prefill(),
+                    PdStage::Decode => role.can_decode(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn pd_stage_from_headers(headers: &HeaderMap) -> Option<PdStage> {
+    headers
+        .get(PD_STAGE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(PdStage::parse)
+}
 
 async fn authorize(State(pool): State<Arc<Pool>>, mut req: Request, next: Next) -> Response {
     let req_id = extract_or_new_request_id(req.headers());
@@ -118,6 +263,7 @@ async fn infer(
     State(pool): State<Arc<Pool>>,
     uri: Uri,
     headers: HeaderMap,
+    Extension(pd_hook): Extension<Option<Arc<PdDisaggHook>>>,
     Json(body): Json<Value>,
 ) -> Response {
     if pool.draining.load(Ordering::Acquire) {
@@ -179,8 +325,23 @@ async fn infer(
             })
         });
     let blocks = extract_prefix_block_hashes(&body);
-    let (candidates, hits) =
+    let (mut candidates, hits) =
         pool.rank_candidates(&model_id, replicas, &blocks, sticky_origin.as_deref());
+
+    if let (Some(hook), Some(stage)) = (pd_hook.as_deref(), pd_stage_from_headers(&headers)) {
+        candidates = hook.filter_candidates(stage, candidates);
+        if candidates.is_empty() {
+            return openai_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "pd_stage_unavailable",
+                format!(
+                    "no {} replica available for disaggregated routing",
+                    stage.as_str()
+                ),
+            );
+        }
+    }
 
     let mut unreachable = false;
     for node in candidates {
@@ -596,8 +757,9 @@ pub async fn serve(
         }
     });
     let drain_pool = Arc::clone(&pool);
+    let pd_hook = PdDisaggHook::from_env();
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    axum::serve(listener, router_arc(pool, max_body))
+    axum::serve(listener, router_arc_with_pd(pool, max_body, pd_hook))
         .with_graceful_shutdown(async move {
             crate::control::shutdown_signal().await;
             drain_pool.draining.store(true, Ordering::SeqCst);
@@ -612,7 +774,16 @@ fn router(pool: Pool, max_body: usize) -> Router {
     router_arc(Arc::new(pool), max_body)
 }
 
+#[cfg(test)]
 fn router_arc(state: Arc<Pool>, max_body: usize) -> Router {
+    router_arc_with_pd(state, max_body, None)
+}
+
+fn router_arc_with_pd(
+    state: Arc<Pool>,
+    max_body: usize,
+    pd_hook: Option<Arc<PdDisaggHook>>,
+) -> Router {
     let mut router = Router::new()
         .route(
             "/v1/models",
@@ -647,6 +818,94 @@ fn router_arc(state: Arc<Pool>, max_body: usize) -> Router {
         .fallback(media)
         .layer(DefaultBodyLimit::max(max_body))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .layer(Extension(pd_hook))
         .route("/healthz", get(|| async { Json(json!({"status":"ok"})) }))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod pd_hook_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn listen(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    async fn role_replica(id: &'static str) -> String {
+        listen(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { Json(json!({"node": id})) }),
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn optional_1p1d_hook_routes_stages_and_swaps_roles() {
+        let prefill = role_replica("prefill-worker").await;
+        let decode = role_replica("decode-worker").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
+        std::fs::write(
+            &path,
+            json!([
+                {"url":prefill,"models":["chat"],"max_in_flight":4},
+                {"url":decode,"models":["chat"],"max_in_flight":4}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let pool = Arc::new(Pool::load(&path, None, None, Duration::from_secs(5)).unwrap());
+        let mut roles = BTreeMap::new();
+        roles.insert(prefill.clone(), PdRole::Prefill);
+        roles.insert(decode.clone(), PdRole::Decode);
+        let hook = Arc::new(PdDisaggHook::new(roles));
+        let base = listen(router_arc_with_pd(
+            Arc::clone(&pool),
+            4096,
+            Some(Arc::clone(&hook)),
+        ))
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |stage: Option<&str>| {
+            let mut req = client
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&json!({
+                    "model": "chat",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }));
+            if let Some(stage) = stage {
+                req = req.header(PD_STAGE_HEADER, stage);
+            }
+            req.send()
+        };
+
+        let pre: Value = send(Some("prefill")).await.unwrap().json().await.unwrap();
+        assert_eq!(pre["node"], "prefill-worker");
+        let dec: Value = send(Some("decode")).await.unwrap().json().await.unwrap();
+        assert_eq!(dec["node"], "decode-worker");
+
+        // Without a stage hint the hook leaves normal gateway routing untouched.
+        let plain: Value = send(None).await.unwrap().json().await.unwrap();
+        assert!(
+            plain["node"] == "prefill-worker" || plain["node"] == "decode-worker",
+            "unexpected plain routing result: {plain}"
+        );
+
+        // Elastic role flip: swap prefill/decode roles between the two mock workers.
+        assert!(hook.swap_roles(&prefill, &decode));
+        let flipped_pre: Value = send(Some("prefill")).await.unwrap().json().await.unwrap();
+        assert_eq!(flipped_pre["node"], "decode-worker");
+        let flipped_dec: Value = send(Some("decode")).await.unwrap().json().await.unwrap();
+        assert_eq!(flipped_dec["node"], "prefill-worker");
+
+        // Hybrid role serves either stage; set_role is retained for gateway control hooks.
+        hook.set_role(&prefill, PdRole::Hybrid);
+        hook.set_role(&decode, PdRole::Decode);
+        let hybrid_pre: Value = send(Some("prefill")).await.unwrap().json().await.unwrap();
+        assert_eq!(hybrid_pre["node"], "prefill-worker");
+    }
 }
