@@ -1767,7 +1767,7 @@ pub fn verify_metal4_mpp_canary_output(
             ),
         );
     }
-    if !(max_abs_err <= config.max_abs_tol) {
+    if !max_abs_err.is_finite() || max_abs_err > config.max_abs_tol {
         return canary_fallback_result(
             config,
             MetalMppCanaryIssue::NumericalMismatch,
