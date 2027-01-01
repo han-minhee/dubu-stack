@@ -63,8 +63,8 @@ fn uprog24_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
         w_signed[i] = full_signed_code(h, l);
         assert_eq!(w_signed[i], q as i32 - 8);
     }
-    assert!(w_signed.iter().any(|&s| s == -8));
-    assert!(w_signed.iter().any(|&s| s == 7));
+    assert!(w_signed.contains(&-8));
+    assert!(w_signed.contains(&7));
 
     // Verify bitwise packed helper for all 16 codes in each of the four byte lanes.
     for lane_pos in 0..4usize {
@@ -107,8 +107,8 @@ fn uprog24_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
 
     // Strict i32 accumulation across the 32-element block matches scalar oracle bits.
     let mut q_extreme = [0i32; 32];
-    for i in 0..32 {
-        q_extreme[i] = if i % 2 == 0 { 127 } else { -127 };
+    for (i, slot) in q_extreme.iter_mut().enumerate() {
+        *slot = if i % 2 == 0 { 127 } else { -127 };
     }
     let w_packed = pack_block(&w_signed);
     let q_packed = pack_block(&q_extreme);
@@ -126,6 +126,11 @@ fn uprog24_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
         oracle_term.to_bits(),
         "full U_PROG24 kernel/oracle two-level term must be 0-bit delta"
     );
+    // Single-promote integer bias combination: 2*dot_s + sum_q = 0 -> exact +0.0.
+    let zero_kernel = kernel_block_term_full(scale_w, scale_x, -127, 254);
+    let zero_oracle = oracle_block_term_full(scale_w, scale_x, -127, 254);
+    assert_eq!(zero_kernel.to_bits(), 0u32);
+    assert_eq!(zero_oracle.to_bits(), 0u32);
     // Compare against direct dequantized reference within rounding tolerance.
     let mut reference = 0.0f32;
     for i in 0..32 {

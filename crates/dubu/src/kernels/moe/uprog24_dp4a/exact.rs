@@ -17,10 +17,8 @@ use crate::kernels::quant::spread_2bit_x4;
 use cubecl::prelude::*;
 
 /// Strict outlier crest-factor threshold (`|x_j| / RMS(x) >= 12.0`).
-#[cfg(test)]
 pub(crate) const OUTLIER_RATIO: f32 = 12.0;
 /// Q8_1 activation clamp bound (`[-127, 127]`).
-#[cfg(test)]
 pub(crate) const Q8_CLAMP: f32 = 127.0;
 
 /// Clamp a scaled activation to `[-127, 127]`; non-finite values collapse to `0`.
@@ -28,7 +26,7 @@ pub(crate) const Q8_CLAMP: f32 = 127.0;
 pub(super) fn q8_clamped(scaled: f32) -> i32 {
     let finite = !(scaled.is_nan() || scaled.is_inf());
     let safe = select(finite, scaled, 0.0f32);
-    let clamped = f32::clamp(f32::round(safe), -127.0f32, 127.0f32);
+    let clamped = f32::clamp(f32::round(safe), -Q8_CLAMP, Q8_CLAMP);
     i32::cast_from(clamped)
 }
 
@@ -57,15 +55,16 @@ pub(super) fn uprog24_draft_s8x4(hh: u32) -> i32 {
 }
 
 /// Non-contracted full U_PROG24 block contribution:
-/// `acc + scale * dot_s + (0.5 * scale) * sum_q`.
+/// `0.5 * scale * (2 * dot_s + sum_q)`. The `2 * dot_s + sum_q` integer combination
+/// happens in `i32` before the single `i32 -> f32` promotion of the block dot term.
 #[cube]
 pub(super) fn uprog24_block_term_full(scale_w: f32, scale_x: f32, dot_s: i32, sum_q: i32) -> f32 {
-    let dot_f = f32::cast_from(dot_s);
-    let sum_f = f32::cast_from(sum_q);
+    // Bounded: `|dot_s| <= 32 * 8 * 127`, `|sum_q| <= 32 * 127`; `dot2` is far below
+    // `i32::MAX` (max magnitude ~69,128) and cannot overflow.
+    let dot2 = dot_s * 2i32 + sum_q;
     let sw = scale_w * scale_x;
-    let term = sw * dot_f;
-    let corr = (sw * 0.5f32) * sum_f;
-    term + corr
+    let half_sw = sw * 0.5f32;
+    half_sw * f32::cast_from(dot2)
 }
 
 /// Non-contracted draft U_PROG24 block contribution: `scale * 2 * dot_s`.
@@ -75,6 +74,199 @@ pub(super) fn uprog24_block_term_draft(scale_w: f32, scale_x: f32, dot_s: i32) -
     let sw = scale_w * scale_x;
     let sw2 = 2.0f32 * sw;
     sw2 * dot_f
+}
+
+/// Strict outlier predicate mirroring the host scalar model: lane must be finite,
+/// row RMS must be finite and > 0, and `|v| >= 12 * rms`.
+#[cube]
+pub(super) fn is_outlier_lane(v: f32, rms: f32) -> bool {
+    let rms_ok = rms > 0.0f32 && !(rms.is_nan() || rms.is_inf());
+    let v_ok = !(v.is_nan() || v.is_inf());
+    rms_ok && v_ok && f32::abs(v) >= OUTLIER_RATIO * rms
+}
+
+/// Extract one signed `i8` lane from a packed Q8_1 word as `i32`.
+#[cube]
+fn q8_lane_signed(word: u32, lane: u32) -> i32 {
+    let byte = (word >> (lane * 8u32)) & 0xFFu32;
+    select(
+        byte >= 128u32,
+        i32::cast_from(byte) - 256i32,
+        i32::cast_from(byte),
+    )
+}
+
+/// Sum of squared dequantized activation lanes in one 32-element Q8_1 block.
+#[cube]
+pub(super) fn q8_block_sum_sq(
+    q0: Vector<u32, Const<4>>,
+    q1: Vector<u32, Const<4>>,
+    x_scale: f32,
+) -> f32 {
+    let mut sum_sq = 0.0f32;
+    #[unroll]
+    for k4 in 0..4usize {
+        let w0 = q0.extract(k4);
+        let w1 = q1.extract(k4);
+        #[unroll]
+        for b in 0..4usize {
+            let v0 = x_scale * f32::cast_from(q8_lane_signed(w0, b as u32));
+            let v1 = x_scale * f32::cast_from(q8_lane_signed(w1, b as u32));
+            sum_sq = sum_sq + v0 * v0 + v1 * v1;
+        }
+    }
+    sum_sq
+}
+
+/// Build the 32-lane outlier bit mask for a packed Q8_1 block against row RMS.
+#[cube]
+pub(super) fn outlier_mask_q8_block(
+    q0: Vector<u32, Const<4>>,
+    q1: Vector<u32, Const<4>>,
+    x_scale: f32,
+    rms: f32,
+) -> u32 {
+    let mut mask = 0u32;
+    #[unroll]
+    for k4 in 0..4usize {
+        let w0 = q0.extract(k4);
+        let w1 = q1.extract(k4);
+        #[unroll]
+        for b in 0..4usize {
+            let lane = k4 * 4usize + b;
+            let v0 = x_scale * f32::cast_from(q8_lane_signed(w0, b as u32));
+            let v1 = x_scale * f32::cast_from(q8_lane_signed(w1, b as u32));
+            mask |= select(is_outlier_lane(v0, rms), 1u32 << (lane as u32), 0u32);
+            mask |= select(
+                is_outlier_lane(v1, rms),
+                1u32 << ((lane + 16usize) as u32),
+                0u32,
+            );
+        }
+    }
+    mask
+}
+
+/// Zero the quantized `i8` bytes of outlier lanes so integer dp4a and `sum_q` never
+/// double-count them.
+#[cube]
+fn mask_q8_word(word: u32, lane_mask: u32) -> u32 {
+    let mut out = word;
+    #[unroll]
+    for b in 0..4usize {
+        let keep = ((lane_mask >> (b as u32)) & 1u32) == 0u32;
+        let byte_mask = select(keep, 0xFFu32 << ((b as u32) * 8u32), 0u32);
+        out = out & (byte_mask | !(0xFFu32 << ((b as u32) * 8u32)));
+    }
+    out
+}
+
+/// Mask outlier lanes in both packed words of one 32-element Q8_1 block.
+#[cube]
+pub(super) fn mask_q8_block(
+    q0: Vector<u32, Const<4>>,
+    q1: Vector<u32, Const<4>>,
+    out_mask: u32,
+) -> (Vector<u32, Const<4>>, Vector<u32, Const<4>>) {
+    let mut m0 = Vector::<u32, Const<4>>::new(0u32);
+    let mut m1 = Vector::<u32, Const<4>>::new(0u32);
+    #[unroll]
+    for k4 in 0..4usize {
+        let lane0 = (out_mask >> ((k4 * 4usize) as u32)) & 0xFu32;
+        let lane1 = (out_mask >> ((16usize + k4 * 4usize) as u32)) & 0xFu32;
+        m0.insert(k4, mask_q8_word(q0.extract(k4), lane0));
+        m1.insert(k4, mask_q8_word(q1.extract(k4), lane1));
+    }
+    (m0, m1)
+}
+
+/// Sideband FMA for one outlier activation lane: `fma(w_dequant, x_j, acc)`.
+#[cube]
+pub(super) fn sideband_fma(acc: f32, w: f32, x: f32) -> f32 {
+    fma(w, x, acc)
+}
+
+/// Accumulate exact dequantized-weight sideband contributions for full U_PROG24 weights.
+/// Outlier activation lanes were zeroed out of every quantized dot and block sum, so each
+/// lane contributes exactly once as `w_dequant * x_j` with zero double-counting.
+#[cube]
+pub(super) fn uprog24_outlier_full_sideband(
+    acc: f32,
+    hi: Vector<u32, Const<2>>,
+    lo: Vector<u32, Const<2>>,
+    scale_w: f32,
+    q0: Vector<u32, Const<4>>,
+    q1: Vector<u32, Const<4>>,
+    x_scale: f32,
+    out_mask: u32,
+) -> f32 {
+    let mut a = acc;
+    if out_mask != 0u32 {
+        let hi0 = hi.extract(0usize);
+        let hi1 = hi.extract(1usize);
+        let lo0 = lo.extract(0usize);
+        let lo1 = lo.extract(1usize);
+        for lane in 0..32usize {
+            if ((out_mask >> (lane as u32)) & 1u32) != 0u32 {
+                let half = lane / 16usize;
+                let rem = lane % 16usize;
+                let k4 = rem / 4usize;
+                let b = rem % 4usize;
+                let hword = select(half == 0usize, hi0, hi1);
+                let lword = select(half == 0usize, lo0, lo1);
+                let bit = (k4 * 8usize + b * 2usize) as u32;
+                let hcode = (hword >> bit) & 0x03u32;
+                let lcode = (lword >> bit) & 0x03u32;
+                let q = (hcode << 2u32) | lcode;
+                let w = (f32::cast_from(q) - 7.5f32) * scale_w;
+                let x0 = q0.extract_dynamic(k4);
+                let x1 = q1.extract_dynamic(k4);
+                let xword = select(half == 0usize, x0, x1);
+                let q_act = q8_lane_signed(xword, b as u32);
+                let xv = x_scale * f32::cast_from(q_act);
+                a = sideband_fma(a, w, xv);
+            }
+        }
+    }
+    a
+}
+
+/// Accumulate exact dequantized-weight sideband contributions for draft U_PROG24 weights
+/// (`w_dequant = (4*h - 6) * scale = 2*s*scale`).
+#[cube]
+pub(super) fn uprog24_outlier_draft_sideband(
+    acc: f32,
+    hi: Vector<u32, Const<2>>,
+    scale_w: f32,
+    q0: Vector<u32, Const<4>>,
+    q1: Vector<u32, Const<4>>,
+    x_scale: f32,
+    out_mask: u32,
+) -> f32 {
+    let mut a = acc;
+    if out_mask != 0u32 {
+        let hi0 = hi.extract(0usize);
+        let hi1 = hi.extract(1usize);
+        for lane in 0..32usize {
+            if ((out_mask >> (lane as u32)) & 1u32) != 0u32 {
+                let half = lane / 16usize;
+                let rem = lane % 16usize;
+                let k4 = rem / 4usize;
+                let b = rem % 4usize;
+                let hword = select(half == 0usize, hi0, hi1);
+                let bit = (k4 * 8usize + b * 2usize) as u32;
+                let hcode = (hword >> bit) & 0x03u32;
+                let w = (4.0f32 * f32::cast_from(hcode) - 6.0f32) * scale_w;
+                let x0 = q0.extract_dynamic(k4);
+                let x1 = q1.extract_dynamic(k4);
+                let xword = select(half == 0usize, x0, x1);
+                let q_act = q8_lane_signed(xword, b as u32);
+                let xv = x_scale * f32::cast_from(q_act);
+                a = sideband_fma(a, w, xv);
+            }
+        }
+    }
+    a
 }
 
 /// Pure-Rust scalar model and strict scalar oracle helpers for host parity tests.
@@ -179,12 +371,10 @@ pub(crate) mod scalar {
         dot_s: i32,
         sum_q: i32,
     ) -> f32 {
-        let dot_f = dot_s as f32;
-        let sum_f = sum_q as f32;
+        let dot2 = dot_s.wrapping_mul(2i32).wrapping_add(sum_q);
         let sw = scale_w * scale_x;
-        let term = sw * dot_f;
-        let corr = (sw * 0.5f32) * sum_f;
-        term + corr
+        let half_sw = sw * 0.5f32;
+        half_sw * (dot2 as f32)
     }
 
     pub(crate) fn oracle_block_term_full(
@@ -193,12 +383,10 @@ pub(crate) mod scalar {
         dot_s: i32,
         sum_q: i32,
     ) -> f32 {
-        let dot_f = dot_s as f32;
-        let sum_f = sum_q as f32;
+        let dot2 = dot_s.wrapping_mul(2i32).wrapping_add(sum_q);
         let sw = scale_w * scale_x;
-        let term = sw * dot_f;
-        let corr = (sw * 0.5f32) * sum_f;
-        term + corr
+        let half_sw = sw * 0.5f32;
+        half_sw * (dot2 as f32)
     }
 
     pub(crate) fn kernel_block_term_draft(scale_w: f32, scale_x: f32, dot_s: i32) -> f32 {
@@ -250,7 +438,7 @@ pub(crate) mod scalar {
                 amax = fmax(amax, v.abs());
             }
         }
-        let scale = amax / Q8_CLAMP;
+        let scale = amax * (1.0 / Q8_CLAMP);
         let inv_d = if amax > 0.0 { Q8_CLAMP / amax } else { 0.0 };
         let mut q = [0i32; 32];
         let mut sum = 0i32;

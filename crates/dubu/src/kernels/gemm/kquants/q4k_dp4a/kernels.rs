@@ -154,22 +154,23 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                     Vector::new(0u32)
                 };
             }
-            // Activation scales + folded `x_scale * sum(q)` for both Q8_1 blocks.
+            // Activation scales + raw integer block sums for both Q8_1 blocks.
             if tid < tokens_tile {
                 let tok_loc = tid;
                 let gt = b_base + tok_loc;
-                let (xs_lo, xs_hi, xs_sum_lo, xs_sum_hi) = if gt < batch_u {
+                let (xs_lo, xs_hi, sum_lo, sum_hi) = if gt < batch_u {
                     let blk = sb * 8usize + chunk * 2usize;
                     let sc_off = gt * x_blocks + blk;
-                    let s_lo = x_q8_scales[sc_off];
-                    let s_hi = x_q8_scales[sc_off + 1usize];
-                    let sum_lo = f32::cast_from(i32::reinterpret(x_q8_sums[sc_off]));
-                    let sum_hi = f32::cast_from(i32::reinterpret(x_q8_sums[sc_off + 1usize]));
-                    (s_lo, s_hi, s_lo * sum_lo, s_hi * sum_hi)
+                    (
+                        x_q8_scales[sc_off],
+                        x_q8_scales[sc_off + 1usize],
+                        f32::cast_from(i32::reinterpret(x_q8_sums[sc_off])),
+                        f32::cast_from(i32::reinterpret(x_q8_sums[sc_off + 1usize])),
+                    )
                 } else {
                     (0.0f32, 0.0f32, 0.0f32, 0.0f32)
                 };
-                sh_xds[tid] = pack_f32_vec4(xs_lo, xs_hi, xs_sum_lo, xs_sum_hi);
+                sh_xds[tid] = pack_f32_vec4(xs_lo, xs_hi, sum_lo, sum_hi);
             }
             sync_cube();
 
@@ -195,7 +196,7 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                 let xl1 = sh_xq[tokens_tile + tl];
                 let xd = sh_xds[tl];
                 let xs_lo = xd.extract(0usize);
-                let xs_sum_lo = xd.extract(2usize);
+                let sum_lo = i32::cast_from(xd.extract(2usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -219,13 +220,8 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                     }
                     let wd = wds[r];
                     let ai = r * tok_pt + t;
-                    let block = q4k_block_term(
-                        xs_lo,
-                        xs_sum_lo,
-                        wd.extract(0usize),
-                        wd.extract(1usize),
-                        s_lo,
-                    );
+                    let block =
+                        q4k_block_term(xs_lo, wd.extract(0usize), wd.extract(1usize), s_lo, sum_lo);
                     acc[ai] = acc[ai] + block;
                 }
             }
@@ -244,7 +240,7 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                 let xh1 = sh_xq[3usize * tokens_tile + tl];
                 let xd = sh_xds[tl];
                 let xs_hi = xd.extract(1usize);
-                let xs_sum_hi = xd.extract(3usize);
+                let sum_hi = i32::cast_from(xd.extract(3usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -268,13 +264,8 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                     }
                     let wd = wds[r];
                     let ai = r * tok_pt + t;
-                    let block = q4k_block_term(
-                        xs_hi,
-                        xs_sum_hi,
-                        wd.extract(2usize),
-                        wd.extract(3usize),
-                        s_hi,
-                    );
+                    let block =
+                        q4k_block_term(xs_hi, wd.extract(2usize), wd.extract(3usize), s_hi, sum_hi);
                     acc[ai] = acc[ai] + block;
                 }
             }
@@ -380,8 +371,10 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
                 sum_sq = select(is_out, sum_sq, sum_sq + mag * mag);
             }
         }
+        let is_zero_hi = amax <= 0.0f32;
+        let safe_amax_hi = select(is_zero_hi, 1.0f32, amax);
         let d_hi = amax * (1.0f32 / 127.0f32);
-        let inv_d_hi = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+        let inv_d_hi = select(is_zero_hi, 0.0f32, 127.0f32 / safe_amax_hi);
         x_scales_hi[blk] = d_hi;
         let mut qsum_hi = 0i32;
         let mut qh0 = Vector::<u32, Const<4>>::empty();
@@ -451,8 +444,10 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
                 rmax = f32::max(rmax, f32::abs(r3));
                 rv[i] = pack_f32_vec4(r0, r1, r2, r3);
             }
+            let is_zero_lo = rmax <= 0.0f32;
+            let safe_rmax_lo = select(is_zero_lo, 1.0f32, rmax);
             let d_lo = rmax * (1.0f32 / 127.0f32);
-            let inv_d_lo = select(rmax > 0.0f32, 127.0f32 / rmax, 0.0f32);
+            let inv_d_lo = select(is_zero_lo, 0.0f32, 127.0f32 / safe_rmax_lo);
             let mut qsum_lo = 0i32;
             let mut ql0 = Vector::<u32, Const<4>>::empty();
             let mut ql1 = Vector::<u32, Const<4>>::empty();
@@ -601,13 +596,13 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 let sh1 = x_q8_scales_hi[sc_off + 1usize];
                 let sum_h0 = f32::cast_from(i32::reinterpret(x_q8_sums_hi[sc_off]));
                 let sum_h1 = f32::cast_from(i32::reinterpret(x_q8_sums_hi[sc_off + 1usize]));
-                sh_xds_hi[tid] = pack_f32_vec4(sh0, sh1, sh0 * sum_h0, sh1 * sum_h1);
+                sh_xds_hi[tid] = pack_f32_vec4(sh0, sh1, sum_h0, sum_h1);
 
                 let sl0 = x_q8_scales_lo[sc_off];
                 let sl1 = x_q8_scales_lo[sc_off + 1usize];
                 let sum_l0 = f32::cast_from(i32::reinterpret(x_q8_sums_lo[sc_off]));
                 let sum_l1 = f32::cast_from(i32::reinterpret(x_q8_sums_lo[sc_off + 1usize]));
-                sh_xds_lo[tid] = pack_f32_vec4(sl0, sl1, sl0 * sum_l0, sl1 * sum_l1);
+                sh_xds_lo[tid] = pack_f32_vec4(sl0, sl1, sum_l0, sum_l1);
             } else {
                 sh_xds_hi[tid] = Vector::new(0.0f32);
                 sh_xds_lo[tid] = Vector::new(0.0f32);
@@ -638,7 +633,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
             let x1 = sh_xq[64usize + tl];
             let xd_h = sh_xds_hi[tl];
             let xs_h = xd_h.extract(0usize);
-            let xsum_h = xd_h.extract(2usize);
+            let sum_h = i32::cast_from(xd_h.extract(2usize));
             #[unroll]
             for r in 0..4usize {
                 let wa = w0_v[r];
@@ -662,7 +657,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 }
                 let wd = wds[r];
                 let ai = r * 8usize + t;
-                let block = q4k_block_term(xs_h, xsum_h, wd.extract(0usize), wd.extract(1usize), s);
+                let block = q4k_block_term(xs_h, wd.extract(0usize), wd.extract(1usize), s, sum_h);
                 acc[ai] = acc[ai] + block;
             }
             let xd_l = sh_xds_lo[tl];
@@ -672,7 +667,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 let lo_off = gt * x_vec4_stride + x_chunk_off;
                 let xr0 = x_q8_qs_lo[lo_off];
                 let xr1 = x_q8_qs_lo[lo_off + 1usize];
-                let xsum_l = xd_l.extract(2usize);
+                let sum_l = i32::cast_from(xd_l.extract(2usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -697,7 +692,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                     let wd = wds[r];
                     let ai = r * 8usize + t;
                     let block =
-                        q4k_block_term(xs_l, xsum_l, wd.extract(0usize), wd.extract(1usize), s);
+                        q4k_block_term(xs_l, wd.extract(0usize), wd.extract(1usize), s, sum_l);
                     acc[ai] = acc[ai] + block;
                 }
             }
@@ -717,7 +712,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
             let x1 = sh_xq[192usize + tl];
             let xd_h = sh_xds_hi[tl];
             let xs_h = xd_h.extract(1usize);
-            let xsum_h = xd_h.extract(3usize);
+            let sum_h = i32::cast_from(xd_h.extract(3usize));
             #[unroll]
             for r in 0..4usize {
                 let wa = w0_v[r];
@@ -741,7 +736,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 }
                 let wd = wds[r];
                 let ai = r * 8usize + t;
-                let block = q4k_block_term(xs_h, xsum_h, wd.extract(2usize), wd.extract(3usize), s);
+                let block = q4k_block_term(xs_h, wd.extract(2usize), wd.extract(3usize), s, sum_h);
                 acc[ai] = acc[ai] + block;
             }
             let xd_l = sh_xds_lo[tl];
@@ -751,7 +746,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 let lo_off = gt * x_vec4_stride + x_chunk_off + 2usize;
                 let xr0 = x_q8_qs_lo[lo_off];
                 let xr1 = x_q8_qs_lo[lo_off + 1usize];
-                let xsum_l = xd_l.extract(3usize);
+                let sum_l = i32::cast_from(xd_l.extract(3usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -776,7 +771,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                     let wd = wds[r];
                     let ai = r * 8usize + t;
                     let block =
-                        q4k_block_term(xs_l, xsum_l, wd.extract(2usize), wd.extract(3usize), s);
+                        q4k_block_term(xs_l, wd.extract(2usize), wd.extract(3usize), s, sum_l);
                     acc[ai] = acc[ai] + block;
                 }
             }

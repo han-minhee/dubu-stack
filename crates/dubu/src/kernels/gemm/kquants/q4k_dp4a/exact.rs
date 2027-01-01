@@ -8,12 +8,12 @@
 //!    so the byte must hold the two's-complement encoding of `s`, never the raw `0..=15` code.
 //! 3. Each 32-element sub-block accumulates its dot product strictly in `i32` with
 //!    `dot4I8Packed` (`OpSDot`). No partial sum is ever folded into `f16`.
-//! 4. There is exactly one `i32 -> f32` promotion of each block dot product. The block
-//!    contribution `(x_scale * d) * dot + (8*d - m) * (x_scale * sum_q)` is computed with
-//!    plain `f32` multiply/add under kernel-level `no_contraction`, and the running
-//!    accumulator is updated with a plain add (never `fma`). The minimum/zero-point
-//!    correction uses the same non-contracted rule. Since `w = d*q - m = d*(s + 8) - m`,
-//!    the `+8*d` term folded into the correction keeps the signed-nibble dot exact.
+//! 4. There is exactly one `i32 -> f32` promotion of each block dot product. Since
+//!    `w = d*q - m = d*(s + 8) - m` and `q_u = q_s + 8`, the unsigned nibble dot
+//!    `dot_u = dot_s + 8 * sum_q` is combined exactly in `i32` BEFORE promotion. The block
+//!    contribution `d * dot_u * x_scale - m * sum_q * x_scale` is computed with plain
+//!    `f32` multiply/add under kernel-level `no_contraction`, and the running accumulator
+//!    is updated with a plain add (never `fma`).
 //! 5. Activation outliers are identified per row relative to `RMS(x)` at the strict
 //!    threshold `|x_j| >= 12 * RMS(x)` (a per-32-element block RMS can never exceed
 //!    `sqrt(32) ~= 5.66`, so the row RMS is required). Outlier lanes are zeroed in the
@@ -52,16 +52,17 @@ pub(super) fn centered_s8_from_u4(q: Vector<u32, Const<4>>) -> Vector<u32, Const
 }
 
 /// Exact per-32-element Q4_K block contribution with non-contracted arithmetic:
-/// `acc + ((x_scale * d) * dot_s + (8*d - m) * (x_scale * sum_q))`.
-/// `dot_s` is the signed-nibble `dot4I8Packed` sum; `xs_sum` is `x_scale * sum_q`
-/// promoted once per block during staging.
+/// `d * (dot_s + 8 * sum_q) * x_scale - m * sum_q * x_scale`.
+/// `dot_s` is the signed-nibble `dot4I8Packed` sum; `dot_s + 8 * sum_q` is the exact
+/// unsigned-nibble dot in `i32`, promoted to `f32` once for the whole weight-scale term.
 #[cube]
-pub(super) fn q4k_block_term(x_scale: f32, xs_sum: f32, d: f32, m: f32, dot_s: i32) -> f32 {
-    let dot_f = f32::cast_from(dot_s);
-    let scale_d = x_scale * d;
-    let term = scale_d * dot_f;
-    let bias = (8.0f32 * d - m) * xs_sum;
-    term + bias
+pub(super) fn q4k_block_term(x_scale: f32, d: f32, m: f32, dot_s: i32, sum_q: i32) -> f32 {
+    // Bounded: `|dot_s| <= 32 * 8 * 127`, `|sum_q| <= 32 * 127`, so `dot_u` is far
+    // inside `i32::MAX` (max magnitude ~60,960) and cannot overflow.
+    let dot_u = dot_s + sum_q * 8i32;
+    let weight = d * f32::cast_from(dot_u) * x_scale;
+    let min_term = m * f32::cast_from(sum_q) * x_scale;
+    weight - min_term
 }
 
 /// Row RMS used for outlier detection (`sqrt(mean(x^2))`). Callers guard `rms > 0` and
@@ -206,25 +207,21 @@ pub(crate) mod scalar {
         acc
     }
 
-    /// Non-contracted kernel block contribution.
+    /// Non-contracted kernel block contribution with exact integer bias combination.
     pub(crate) fn kernel_block_term(x_scale: f32, d: f32, m: f32, dot_s: i32, sum_q: i32) -> f32 {
-        let dot_f = dot_s as f32;
-        let xs_sum = x_scale * (sum_q as f32);
-        let scale_d = x_scale * d;
-        let term = scale_d * dot_f;
-        let bias = (8.0f32 * d - m) * xs_sum;
-        term + bias
+        let dot_u = dot_s.wrapping_add(sum_q * 8i32);
+        let weight = d * (dot_u as f32) * x_scale;
+        let min_term = m * (sum_q as f32) * x_scale;
+        weight - min_term
     }
 
     /// Strict scalar oracle for the same exact two-level formula (integer sum done
     /// lane-by-lane, same single promote and non-contracted `f32` operations).
     pub(crate) fn oracle_block_term(x_scale: f32, d: f32, m: f32, dot_s: i32, sum_q: i32) -> f32 {
-        let dot_f = dot_s as f32;
-        let xs_sum = x_scale * (sum_q as f32);
-        let scale_d = x_scale * d;
-        let term = scale_d * dot_f;
-        let bias = (8.0f32 * d - m) * xs_sum;
-        term + bias
+        let dot_u = dot_s.wrapping_add(sum_q * 8i32);
+        let weight = d * (dot_u as f32) * x_scale;
+        let min_term = m * (sum_q as f32) * x_scale;
+        weight - min_term
     }
 
     /// Row RMS with non-finite propagation (callers/outlier guard must reject non-finite).
@@ -267,7 +264,8 @@ pub(crate) mod scalar {
                 amax = fmax(amax, v.abs());
             }
         }
-        let scale = amax / Q8_CLAMP;
+        // Match the kernel arithmetic bit-for-bit: `d = amax * (1 / 127)`.
+        let scale = amax * (1.0 / Q8_CLAMP);
         let inv_d = if amax > 0.0 { Q8_CLAMP / amax } else { 0.0 };
         let mut q = [0i32; 32];
         let mut sum = 0i32;

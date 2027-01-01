@@ -1,6 +1,8 @@
 use super::super::*;
 use super::exact::{
-    q8_clamped, uprog24_block_term_draft, uprog24_block_term_full, uprog24_draft_s8x4, uprog24_s8x4,
+    mask_q8_block, outlier_mask_q8_block, q8_block_sum_sq, q8_clamped, uprog24_block_term_draft,
+    uprog24_block_term_full, uprog24_draft_s8x4, uprog24_outlier_draft_sideband,
+    uprog24_outlier_full_sideband, uprog24_s8x4,
 };
 use crate::kernels::deltanet::shuffle_sum_16;
 use crate::kernels::quant::unpack_ue5m3;
@@ -55,6 +57,18 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
     let mut u2 = 0.0f32;
     let mut u3 = 0.0f32;
 
+    // Row RMS of the token activation vector for strict outlier classification.
+    let mut act_sum_sq = 0.0f32;
+    let mut rms_b = lane;
+    while rms_b < bpr {
+        let rms_xb = t * bpr + rms_b;
+        let rq0 = x_q8_qs[rms_xb * 2usize];
+        let rq1 = x_q8_qs[rms_xb * 2usize + 1usize];
+        act_sum_sq = act_sum_sq + q8_block_sum_sq(rq0, rq1, x_q8_scales[rms_xb]);
+        rms_b += 16usize;
+    }
+    let act_rms = f32::sqrt(shuffle_sum_16(act_sum_sq) / f32::cast_from(h_u));
+
     if row0 < dff_u {
         let exp_id = top_idx[t * ku + slot] as usize;
         let bp_base = exp_id * (bp_exp_stride_v2 as usize);
@@ -93,9 +107,11 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
             let us3 = unpack_ue5m3(u_sp >> 24u32);
 
             let xb = x_blk_base + b_idx;
-            let xq0 = x_q8_qs[xb * 2usize];
-            let xq1 = x_q8_qs[xb * 2usize + 1usize];
+            let xq0_raw = x_q8_qs[xb * 2usize];
+            let xq1_raw = x_q8_qs[xb * 2usize + 1usize];
             let xd = x_q8_scales[xb];
+            let out_mask = outlier_mask_q8_block(xq0_raw, xq1_raw, xd, act_rms);
+            let (xq0, xq1) = mask_q8_block(xq0_raw, xq1_raw, out_mask);
 
             let mut sx_i = 0i32;
             #[unroll]
@@ -129,6 +145,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
                 }
                 g0 = g0 + uprog24_block_term_full(gs0, xd, d0, sx_i);
                 g1 = g1 + uprog24_block_term_full(gs1, xd, d1, sx_i);
+                if out_mask != 0u32 {
+                    g0 = g0
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, gh0, gl0, gs0, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    g1 = g1
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, gh1, gl1, gs1, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
 
             // Gate rows 2, 3
@@ -156,6 +182,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
                 }
                 g2 = g2 + uprog24_block_term_full(gs2, xd, d2, sx_i);
                 g3 = g3 + uprog24_block_term_full(gs3, xd, d3, sx_i);
+                if out_mask != 0u32 {
+                    g2 = g2
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, gh2, gl2, gs2, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    g3 = g3
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, gh3, gl3, gs3, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
 
             // Up rows 0, 1
@@ -183,6 +219,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
                 }
                 u0 = u0 + uprog24_block_term_full(us0, xd, d0, sx_i);
                 u1 = u1 + uprog24_block_term_full(us1, xd, d1, sx_i);
+                if out_mask != 0u32 {
+                    u0 = u0
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, uh0, ul0, us0, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    u1 = u1
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, uh1, ul1, us1, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
 
             // Up rows 2, 3
@@ -210,6 +256,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
                 }
                 u2 = u2 + uprog24_block_term_full(us2, xd, d2, sx_i);
                 u3 = u3 + uprog24_block_term_full(us3, xd, d3, sx_i);
+                if out_mask != 0u32 {
+                    u2 = u2
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, uh2, ul2, us2, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    u3 = u3
+                        + uprog24_outlier_full_sideband(
+                            0.0f32, uh3, ul3, us3, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
 
             b_idx += 16usize;
@@ -280,7 +336,8 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_w16_dp4a_kernel(
     if tid < 32usize {
         let bmax = f32::max(sh_amax[0usize], sh_amax[1usize]);
         let d = bmax / 127.0f32;
-        let inv_d = select(bmax > 0.0f32, 127.0f32 / bmax, 0.0f32);
+        let safe_bmax = select(bmax > 0.0f32, bmax, 1.0f32);
+        let inv_d = select(bmax > 0.0f32, 127.0f32 / safe_bmax, 0.0f32);
         let q = q8_clamped(res * inv_d);
         let b0 = u32::reinterpret(q) & 0xFFu32;
         let b1 = plane_shuffle_xor(b0, 1u32);
@@ -463,6 +520,18 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
     let mut u2 = 0.0f32;
     let mut u3 = 0.0f32;
 
+    // Row RMS of the token activation vector for strict outlier classification.
+    let mut act_sum_sq = 0.0f32;
+    let mut rms_b = lane;
+    while rms_b < bpr {
+        let rms_xb = t * bpr + rms_b;
+        let rq0 = x_q8_qs[rms_xb * 2usize];
+        let rq1 = x_q8_qs[rms_xb * 2usize + 1usize];
+        act_sum_sq = act_sum_sq + q8_block_sum_sq(rq0, rq1, x_q8_scales[rms_xb]);
+        rms_b += 16usize;
+    }
+    let act_rms = f32::sqrt(shuffle_sum_16(act_sum_sq) / f32::cast_from(h_u));
+
     if row0 < dff_u {
         let exp_id = top_idx[t * ku + slot] as usize;
         let bp_base = exp_id * (bp_exp_stride_v2 as usize);
@@ -500,9 +569,11 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
             let us3 = unpack_ue5m3(u_sp >> 24u32);
 
             let xb = x_blk_base + b_idx;
-            let xq0 = x_q8_qs[xb * 2usize];
-            let xq1 = x_q8_qs[xb * 2usize + 1usize];
+            let xq0_raw = x_q8_qs[xb * 2usize];
+            let xq1_raw = x_q8_qs[xb * 2usize + 1usize];
             let xd = x_q8_scales[xb];
+            let out_mask = outlier_mask_q8_block(xq0_raw, xq1_raw, xd, act_rms);
+            let (xq0, xq1) = mask_q8_block(xq0_raw, xq1_raw, out_mask);
 
             // Gate rows 0, 1
             {
@@ -525,6 +596,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
                 }
                 g0 = g0 + uprog24_block_term_draft(gs0, xd, d0);
                 g1 = g1 + uprog24_block_term_draft(gs1, xd, d1);
+                if out_mask != 0u32 {
+                    g0 = g0
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, gh0, gs0, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    g1 = g1
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, gh1, gs1, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
             // Gate rows 2, 3
             {
@@ -547,6 +628,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
                 }
                 g2 = g2 + uprog24_block_term_draft(gs2, xd, d2);
                 g3 = g3 + uprog24_block_term_draft(gs3, xd, d3);
+                if out_mask != 0u32 {
+                    g2 = g2
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, gh2, gs2, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    g3 = g3
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, gh3, gs3, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
             // Up rows 0, 1
             {
@@ -569,6 +660,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
                 }
                 u0 = u0 + uprog24_block_term_draft(us0, xd, d0);
                 u1 = u1 + uprog24_block_term_draft(us1, xd, d1);
+                if out_mask != 0u32 {
+                    u0 = u0
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, uh0, us0, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    u1 = u1
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, uh1, us1, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
             // Up rows 2, 3
             {
@@ -591,6 +692,16 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
                 }
                 u2 = u2 + uprog24_block_term_draft(us2, xd, d2);
                 u3 = u3 + uprog24_block_term_draft(us3, xd, d3);
+                if out_mask != 0u32 {
+                    u2 = u2
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, uh2, us2, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                    u3 = u3
+                        + uprog24_outlier_draft_sideband(
+                            0.0f32, uh3, us3, xq0_raw, xq1_raw, xd, out_mask,
+                        );
+                }
             }
 
             b_idx += 16usize;
@@ -661,7 +772,8 @@ pub(crate) fn moe_gate_up_swiglu_uprog24_draft_w16_dp4a_kernel(
     if tid < 32usize {
         let bmax = f32::max(sh_amax[0usize], sh_amax[1usize]);
         let d = bmax / 127.0f32;
-        let inv_d = select(bmax > 0.0f32, 127.0f32 / bmax, 0.0f32);
+        let safe_bmax = select(bmax > 0.0f32, bmax, 1.0f32);
+        let inv_d = select(bmax > 0.0f32, 127.0f32 / safe_bmax, 0.0f32);
         let q = q8_clamped(res * inv_d);
         let b0 = u32::reinterpret(q) & 0xFFu32;
         let b1 = plane_shuffle_xor(b0, 1u32);

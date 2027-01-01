@@ -434,19 +434,32 @@ fn q4k_dp4a_adaptive_gpu_outlier_accuracy() {
         raw_q4k.extend_from_slice(&qrow);
     }
 
-    // Gemma 4-style activation matrix: small normal values (~0.08) + massive BOS/sink & GeGLU
-    // outliers (up to +-450.0) in the same 32-element sub-blocks.
+    // Gemma 4-style activation matrix: small normal values (~0.08) + one massive BOS/sink
+    // & GeGLU outlier per affected row. Row width `cols = 512 > 144`, so a single spike `s`
+    // has `s / RMS(row) ~= sqrt(512) ~= 22.6 >= 12.0`.
     let mut x = vec![0.0f32; batch * cols];
     for t in 0..batch {
         for c in 0..cols {
             let mut v = ((t * 17 + c * 31) as f32 * 0.11).sin() * 0.08;
-            if t == 0 && (c % 32 == 3 || c % 32 == 19) {
-                v = if c % 64 < 32 { 450.0 } else { -320.0 };
-            } else if t % 11 == 0 && c % 64 == 7 {
-                v = 180.0;
+            if c == 7 && (t == 0 || t % 11 == 0) {
+                v = if t == 0 { 450.0 } else { 180.0 };
             }
             x[t * cols + c] = v;
         }
+    }
+    for t in (0..batch).step_by(11) {
+        let mut sum_sq = 0.0f32;
+        for c in 0..cols {
+            let v = x[t * cols + c];
+            sum_sq += v * v;
+        }
+        let rms = (sum_sq / cols as f32).sqrt();
+        let spike = x[t * cols + 7];
+        assert!(
+            spike.abs() / rms >= 12.0,
+            "spike row t={t} must reach 12x row-RMS: |x_j|/rms={}",
+            spike.abs() / rms
+        );
     }
 
     let gx = dev.create_f32(&x);

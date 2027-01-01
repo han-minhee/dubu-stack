@@ -744,11 +744,11 @@ fn q4k_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
         w_u4[i] = q;
         w_signed[i] = signed_nibble(q);
     }
-    assert!(w_signed.iter().any(|&s| s == -8));
-    assert!(w_signed.iter().any(|&s| s == 7));
+    assert!(w_signed.contains(&-8));
+    assert!(w_signed.contains(&7));
     let mut q_extreme = [0i32; 32];
-    for i in 0..32 {
-        q_extreme[i] = if i % 2 == 0 { 127 } else { -127 };
+    for (i, slot) in q_extreme.iter_mut().enumerate() {
+        *slot = if i % 2 == 0 { 127 } else { -127 };
     }
     let w_packed = pack_w_block(&w_signed);
     let q_packed = pack_q8_block(&q_extreme);
@@ -806,7 +806,7 @@ fn q4k_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
             };
         }
         let dk = 0.0078125f32 * (blk as f32 + 1.0);
-        let mk = 0.000_244_140_625f32 * (blk as f32 + 1.0);
+        let mk = 0.000_244_140_62f32 * (blk as f32 + 1.0);
         let xsk = 0.003_906_25f32 * (blk as f32 + 1.0);
         let kd = kernel_dot_block_i32(&pack_w_block(&wb), &pack_q8_block(&qb));
         let od = oracle_dot_block_i32(&wb, &qb);
@@ -815,6 +815,39 @@ fn q4k_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
         oracle_acc = oracle_acc + oracle_block_term(xsk, dk, mk, od, ks);
         assert_eq!(kernel_acc.to_bits(), oracle_acc.to_bits(), "blk={blk}");
     }
+}
+
+#[test]
+fn q4k_dp4a_single_promote_exact_bias_and_amax_9_scale_bits() {
+    use super::exact::scalar::*;
+
+    // Exact counterexample: d=3, m=0, scale_x=3/127, sum_q=127, dot_s=-1016.
+    // dot_u = dot_s + 8*sum_q = u32-critical exact 0 in i32 before any f32 promote.
+    let d = 3.0f32;
+    let m = 0.0f32;
+    let x_scale = 3.0f32 / 127.0f32;
+    let kernel = kernel_block_term(x_scale, d, m, -1016, 127);
+    let oracle = oracle_block_term(x_scale, d, m, -1016, 127);
+    assert_eq!(
+        kernel.to_bits(),
+        0u32,
+        "kernel counterexample must be exact +0.0"
+    );
+    assert_eq!(
+        oracle.to_bits(),
+        0u32,
+        "oracle counterexample must be exact +0.0"
+    );
+
+    // amax=9 regression: scalar `d = amax * (1/127)` matches the adaptive kernel's
+    // `d_hi = amax * (1.0f32 / 127.0f32)` bit-for-bit (1-ULP division differs here).
+    let mut block_x = [0.0f32; 32];
+    block_x[0] = 9.0f32;
+    let block = quantize_block(&block_x, 1.0);
+    let kernel_d = 9.0f32 * (1.0f32 / 127.0f32);
+    assert_eq!(block.scale.to_bits(), kernel_d.to_bits());
+    assert_eq!(block.q[0], 127);
+    assert_eq!(block.sum, 127);
 }
 
 #[test]
