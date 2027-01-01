@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use usb4_rdma_core::{
-    AccessFlags, CompletionQueue, Context, EndpointHandle, OwnedMr, ProtectionDomain, QueuePair,
-    WcOpcode, WcStatus, WorkCompletion,
+    AccessFlags, BorrowedMr, CompletionQueue, Context, EndpointHandle, OwnedMr, ProtectionDomain,
+    QueuePair, WcOpcode, WcStatus, WorkCompletion,
 };
 
 use crate::dist::bootstrap::{BootstrapCtrl, BootstrapPeer, exchange_peers_with_ctrl};
@@ -45,6 +45,9 @@ pub enum ArRingMode {
     ExternalFd,
     /// Registered through the standard `ProtectionDomain::alloc_mr` path.
     StandardAlloc,
+    /// Directly registered from a mapped coherent host staging ring (HIP
+    /// `hipHostMalloc(COHERENT|MAPPED)`), without an intermediate FD.
+    CoherentHostRing,
 }
 
 impl ArRingMode {
@@ -53,6 +56,7 @@ impl ArRingMode {
             Self::ExternalDmaBuf => "external-dmabuf",
             Self::ExternalFd => "external-fd",
             Self::StandardAlloc => "standard-alloc",
+            Self::CoherentHostRing => "coherent-host-ring",
         }
     }
 }
@@ -67,6 +71,7 @@ impl std::fmt::Display for ArRingMode {
 /// testable without a live `usb4-rdma-daemon`.
 pub(crate) trait ArMrRegistrar {
     type Mr;
+    type LocalMr;
     fn register_dmabuf(
         &self,
         fd: OwnedFd,
@@ -80,6 +85,13 @@ pub(crate) trait ArMrRegistrar {
         access: AccessFlags,
     ) -> usb4_rdma_core::Result<Self::Mr>;
     fn allocate(&self, len: usize, access: AccessFlags) -> usb4_rdma_core::Result<Self::Mr>;
+    /// Directly register a mapped coherent host ring pointer for local RDMA use.
+    fn register_local(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        access: AccessFlags,
+    ) -> usb4_rdma_core::Result<Self::LocalMr>;
     fn create_backing_fd(&self, len: usize) -> std::result::Result<OwnedFd, String> {
         create_memfd_for_mr(len, "dubu-usb4-ar-ring")
     }
@@ -87,6 +99,7 @@ pub(crate) trait ArMrRegistrar {
 
 impl ArMrRegistrar for ProtectionDomain {
     type Mr = OwnedMr;
+    type LocalMr = BorrowedMr;
 
     fn register_dmabuf(
         &self,
@@ -109,15 +122,106 @@ impl ArMrRegistrar for ProtectionDomain {
     fn allocate(&self, len: usize, access: AccessFlags) -> usb4_rdma_core::Result<OwnedMr> {
         self.alloc_mr(len, access)
     }
+
+    fn register_local(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        access: AccessFlags,
+    ) -> usb4_rdma_core::Result<BorrowedMr> {
+        // SAFETY: callers retain the coherent ring guard until every RDMA operation
+        // referencing the borrowed pointer has completed and this MR is dropped.
+        unsafe { self.reg_mr_local(ptr, len, access) }
+    }
+}
+
+/// Coherent, GPU-mapped host staging ring contract (mirrors
+/// `kernels::hiprtc::rdma::CoherentArRing`, which lives behind a private module).
+///
+/// Rings are strictly `<= 2 MiB` and are never weights/KV backing storage.
+pub(crate) const AR_RING_MAILBOX_BYTES: usize = 64;
+
+pub(crate) trait CoherentArRing: Send + std::fmt::Debug {
+    fn len(&self) -> usize;
+    fn host_ptr(&self) -> *const u8;
+    fn payload_offset(&self) -> usize {
+        AR_RING_MAILBOX_BYTES.min(self.len())
+    }
+    /// Attempt a real DMA-BUF export. Implementations must not fake success; if the
+    /// platform/driver cannot export an FD they return an explicit reason.
+    fn try_export_dmabuf(&self) -> std::result::Result<OwnedFd, String> {
+        Err("platform/driver does not export DMA-BUF FDs for coherent AR rings".to_owned())
+    }
+}
+
+pub(crate) trait CoherentArRingFactory {
+    fn create(&self, len: usize) -> std::result::Result<Box<dyn CoherentArRing>, String>;
 }
 
 /// Registered coherent AR staging MR plus its selected allocation telemetry.
 #[derive(Debug)]
 pub(crate) struct ArMrAllocation<M> {
+    /// Optional coherent ring guard kept alive while `mr` maps/borrows its pages.
+    /// Declared before `mr` so the guard drops first during teardown.
+    #[allow(dead_code)]
+    pub(crate) coherent_guard: Option<Box<dyn CoherentArRing>>,
     pub(crate) mr: M,
     pub(crate) mode: ArRingMode,
     pub(crate) len: usize,
     pub(crate) fallback_reason: Option<String>,
+    pub(crate) payload_offset: usize,
+}
+
+/// Coherent host ring directly registered as a local RDMA MR (no exported FD).
+#[derive(Debug)]
+pub(crate) struct CoherentHostRingSlot<L> {
+    /// Declared before `coherent_ring` so `BorrowedMr` deregisters before the
+    /// coherent HIP allocation is freed.
+    pub(crate) local_mr: L,
+    pub(crate) coherent_ring: Box<dyn CoherentArRing>,
+    pub(crate) len: usize,
+    pub(crate) fallback_reason: Option<String>,
+    pub(crate) payload_offset: usize,
+}
+
+/// Selected live TP2 AllReduce staging path.
+#[derive(Debug)]
+pub(crate) enum ArRingPath<M, L> {
+    Shared(ArMrAllocation<M>),
+    Coherent(CoherentHostRingSlot<L>),
+}
+
+pub(crate) type Usb4ArRing = ArRingPath<OwnedMr, BorrowedMr>;
+
+impl<M, L> ArRingPath<M, L> {
+    pub(crate) fn mode(&self) -> ArRingMode {
+        match self {
+            Self::Shared(alloc) => alloc.mode,
+            Self::Coherent(_) => ArRingMode::CoherentHostRing,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Shared(alloc) => alloc.len,
+            Self::Coherent(slot) => slot.len,
+        }
+    }
+
+    pub(crate) fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::Shared(alloc) => alloc.fallback_reason.as_deref(),
+            Self::Coherent(slot) => slot.fallback_reason.as_deref(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn payload_offset(&self) -> usize {
+        match self {
+            Self::Shared(alloc) => alloc.payload_offset,
+            Self::Coherent(slot) => slot.payload_offset,
+        }
+    }
 }
 
 #[inline]
@@ -283,10 +387,12 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
                         "usb4 coherent AR staging MR allocated via reg_mr_dmabuf (len={len} B, cap={MAX_COHERENT_AR_RING_BYTES} B)"
                     );
                     return Ok(ArMrAllocation {
+                        coherent_guard: None,
                         mr,
                         mode: ArRingMode::ExternalDmaBuf,
                         len,
                         fallback_reason: None,
+                        payload_offset: 0,
                     });
                 }
                 Err(err) => {
@@ -320,10 +426,12 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
                             "usb4 coherent AR staging MR allocated via reg_mr_fd (len={len} B, fallback={reason})"
                         );
                         return Ok(ArMrAllocation {
+                            coherent_guard: None,
                             mr,
                             mode: ArRingMode::ExternalFd,
                             len,
                             fallback_reason: Some(reason),
+                            payload_offset: 0,
                         });
                     }
                     Err(err) => {
@@ -352,10 +460,12 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
                 "usb4 coherent AR staging MR allocated via pd.alloc_mr (len={len} B, fallback={reason})"
             );
             Ok(ArMrAllocation {
+                coherent_guard: None,
                 mr,
                 mode: ArRingMode::StandardAlloc,
                 len,
                 fallback_reason: Some(reason),
+                payload_offset: 0,
             })
         }
         Err(err) => {
@@ -367,6 +477,359 @@ pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
                 "usb4 coherent AR staging MR allocation failed (len={len} B): {err}; fallback chain: {reason}"
             )))
         }
+    }
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+type HsaExportDmabufFn =
+    unsafe extern "C" fn(*const std::ffi::c_void, usize, *mut i32, *mut u64) -> i32;
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+fn hsa_export_symbol() -> Option<HsaExportDmabufFn> {
+    static SYM: OnceLock<Option<HsaExportDmabufFn>> = OnceLock::new();
+    *SYM.get_or_init(|| {
+        let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        for name in [
+            "libhsa-runtime64.so.1",
+            "libhsa-runtime64.so",
+            "/opt/rocm/lib/libhsa-runtime64.so.1",
+            "/opt/rocm/lib/libhsa-runtime64.so",
+        ] {
+            let Ok(c_name) = std::ffi::CString::new(name) else {
+                continue;
+            };
+            // SAFETY: candidate library names are NUL-terminated and `dlopen` returns
+            // either a process-global handle or null.
+            let candidate =
+                unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if !candidate.is_null() {
+                handle = candidate;
+                break;
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+        let sym_name = std::ffi::CString::new("hsa_amd_portable_export_dmabuf").ok()?;
+        // SAFETY: `handle` is a live dlopen handle and `sym_name` is NUL-terminated.
+        let sym = unsafe { libc::dlsym(handle, sym_name.as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: `hsa_amd_portable_export_dmabuf` has the exact ROCm HSA ABI signature
+        // `hsa_status_t(const void*, size_t, int*, uint64_t*)`.
+        Some(unsafe { std::mem::transmute_copy(&sym) })
+    })
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+fn try_hsa_export_dmabuf(ptr: *const u8, len: usize) -> std::result::Result<OwnedFd, String> {
+    let Some(export_fn) = hsa_export_symbol() else {
+        return Err(
+            "hsa_amd_portable_export_dmabuf unavailable in libhsa-runtime64; driver does not expose DMA-BUF export"
+                .to_owned(),
+        );
+    };
+    let mut fd: i32 = -1;
+    let mut offset: u64 = 0;
+    // SAFETY: `ptr` is the live coherent ring base and `fd`/`offset` are valid
+    // out-pointers for the ROCm HSA portable DMA-BUF export API.
+    let status = unsafe { export_fn(ptr.cast(), len, &mut fd, &mut offset) };
+    if status != 0 || fd < 0 {
+        return Err(format!(
+            "hsa_amd_portable_export_dmabuf(status={status}, fd={fd}) failed; driver does not export a DMA-BUF FD"
+        ));
+    }
+    if offset != 0 {
+        // SAFETY: `fd` was just opened by `hsa_amd_portable_export_dmabuf` and is unowned here.
+        let _ = unsafe { libc::close(fd) };
+        return Err(format!(
+            "hsa_amd_portable_export_dmabuf returned non-zero offset {offset}; whole-ring MR registration unsupported"
+        ));
+    }
+    // SAFETY: `fd` was just created by the export call and is uniquely owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// HIP coherent/mapped host AR staging ring used by the live TP2 path.
+///
+/// Mirrors `kernels::hiprtc::rdma::CoherentArRing` (same 2 MiB cap, coherent+mapped
+/// flags, zero-init and payload offset) because that module is private to `hiprtc`.
+#[cfg(all(feature = "hip", target_os = "linux"))]
+struct HipCoherentArRing {
+    host_ptr: *mut u8,
+    #[allow(dead_code)]
+    dev_ptr: crate::kernels::hiprtc::ffi::HipDevicePtr,
+    len: usize,
+    free_fn: unsafe extern "C" fn(*mut std::ffi::c_void) -> crate::kernels::hiprtc::ffi::HipError,
+}
+
+// SAFETY: the ring uniquely owns its coherent host mapping and derived device pointer;
+// callers synchronize all GPU/RDMA operations before dropping it.
+#[cfg(all(feature = "hip", target_os = "linux"))]
+unsafe impl Send for HipCoherentArRing {}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+impl std::fmt::Debug for HipCoherentArRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HipCoherentArRing")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+impl HipCoherentArRing {
+    fn new(size: usize) -> std::result::Result<Self, String> {
+        use crate::kernels::hiprtc::ffi::{
+            HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_MAPPED, HIP_SUCCESS,
+        };
+        validate_ar_ring_len(size).map_err(|err| err.to_string())?;
+        let api = crate::kernels::hiprtc::ffi::get_api()
+            .ok_or_else(|| "HIP runtime API unavailable for coherent AR ring".to_owned())?;
+        let Some(malloc) = api.hip_host_malloc else {
+            return Err("hipHostMalloc unavailable".to_owned());
+        };
+        let Some(free) = api.hip_host_free else {
+            return Err("hipHostFree unavailable".to_owned());
+        };
+        let Some(get_dptr) = api.hip_host_get_device_pointer else {
+            return Err("hipHostGetDevicePointer unavailable".to_owned());
+        };
+        let flags = HIP_HOST_MALLOC_COHERENT | HIP_HOST_MALLOC_MAPPED;
+        let mut host_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `host_ptr` is a valid out-pointer and `size` was cap-validated above.
+        let rc = unsafe { malloc(&mut host_ptr, size, flags) };
+        if rc != HIP_SUCCESS || host_ptr.is_null() {
+            return Err(format!(
+                "hipHostMalloc(coherent, {size} B) failed: {}",
+                api.hip_err_str(rc)
+            ));
+        }
+        let mut dev_ptr: crate::kernels::hiprtc::ffi::HipDevicePtr = std::ptr::null_mut();
+        // SAFETY: `host_ptr` came from hipHostMalloc and `dev_ptr` is a valid out-pointer.
+        let grc = unsafe { get_dptr(&mut dev_ptr, host_ptr, 0) };
+        if grc != HIP_SUCCESS || dev_ptr.is_null() {
+            // SAFETY: `host_ptr` is owned here and not yet wrapped/returned.
+            let _ = unsafe { free(host_ptr) };
+            return Err(format!(
+                "hipHostGetDevicePointer({size} B) failed: {}",
+                api.hip_err_str(grc)
+            ));
+        }
+        // SAFETY: `host_ptr` is a freshly allocated uniquely owned `size`-byte mapping.
+        unsafe { std::ptr::write_bytes(host_ptr.cast::<u8>(), 0, size) };
+        Ok(Self {
+            host_ptr: host_ptr.cast::<u8>(),
+            dev_ptr,
+            len: size,
+            free_fn: free,
+        })
+    }
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+impl CoherentArRing for HipCoherentArRing {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn host_ptr(&self) -> *const u8 {
+        self.host_ptr.cast_const()
+    }
+
+    fn payload_offset(&self) -> usize {
+        AR_RING_MAILBOX_BYTES.min(self.len)
+    }
+
+    fn try_export_dmabuf(&self) -> std::result::Result<OwnedFd, String> {
+        try_hsa_export_dmabuf(self.host_ptr.cast_const(), self.len)
+    }
+}
+
+#[cfg(all(feature = "hip", target_os = "linux"))]
+impl Drop for HipCoherentArRing {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            // SAFETY: `host_ptr` was returned by hipHostMalloc and is freed exactly once here.
+            let _ = unsafe { (self.free_fn)(self.host_ptr.cast()) };
+            self.host_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Production coherent ring factory; on non-HIP builds it fails closed with an explicit
+/// reason so the FD/shared fallback chain stays observable and logged.
+struct DefaultCoherentArRingFactory;
+
+impl CoherentArRingFactory for DefaultCoherentArRingFactory {
+    fn create(&self, len: usize) -> std::result::Result<Box<dyn CoherentArRing>, String> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            HipCoherentArRing::new(len).map(|ring| Box::new(ring) as Box<dyn CoherentArRing>)
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = len;
+            Err("HIP feature disabled; coherent AR staging ring requires `hip` on Linux".to_owned())
+        }
+    }
+}
+
+/// Allocate a `<= 2 MiB` coherent TP2 AllReduce staging path with an explicit,
+/// non-silent fallback chain:
+/// 1. caller-supplied DMA-BUF `OwnedFd` (`reg_mr_dmabuf`),
+/// 2. HIP coherent ring: attempted HSA DMA-BUF export (`reg_mr_dmabuf`), then
+///    direct mapped host pointer registration (`CoherentHostRing`),
+/// 3. memfd `reg_mr_fd` (`ExternalFd`) and finally `pd.alloc_mr` (`StandardAlloc`).
+///
+/// Every skipped step is logged and recorded in the returned allocation telemetry.
+pub(crate) fn alloc_ar_mr_with_coherent_ring<B, F>(
+    backend: &B,
+    len: usize,
+    access: AccessFlags,
+    mut dmabuf_fd: Option<OwnedFd>,
+    coherent_factory: Option<&F>,
+) -> Result<ArRingPath<B::Mr, B::LocalMr>>
+where
+    B: ArMrRegistrar,
+    F: CoherentArRingFactory,
+{
+    validate_ar_ring_len(len)?;
+    let mut fallbacks: Vec<String> = Vec::new();
+
+    if let Some(fd) = dmabuf_fd.take() {
+        if let Err(err) = validate_backing_fd_size(&fd, len) {
+            let reason = format!("external DMA-BUF rejected: {err}");
+            tracing::info!(
+                "usb4 coherent AR staging ring {reason} (len={len} B); trying coherent host ring/shared fallback"
+            );
+            fallbacks.push(reason);
+        } else {
+            match backend.register_dmabuf(fd, len, access) {
+                Ok(mr) => {
+                    let reason = (!fallbacks.is_empty()).then(|| fallbacks.join("; "));
+                    tracing::info!(
+                        "usb4 coherent AR staging ring allocated via reg_mr_dmabuf (len={len} B, cap={MAX_COHERENT_AR_RING_BYTES} B)"
+                    );
+                    return Ok(ArRingPath::Shared(ArMrAllocation {
+                        coherent_guard: None,
+                        mr,
+                        mode: ArRingMode::ExternalDmaBuf,
+                        len,
+                        fallback_reason: reason,
+                        payload_offset: 0,
+                    }));
+                }
+                Err(err) => {
+                    let reason = format!("reg_mr_dmabuf failed: {err}");
+                    tracing::info!(
+                        "usb4 coherent AR staging ring {reason} (len={len} B); trying coherent host ring/shared fallback"
+                    );
+                    fallbacks.push(reason);
+                }
+            }
+        }
+    }
+
+    if let Some(factory) = coherent_factory {
+        match factory.create(len) {
+            Ok(ring) => {
+                let mut exported_fd: Option<OwnedFd> = None;
+                match ring.try_export_dmabuf() {
+                    Ok(fd) => {
+                        tracing::info!(
+                            "usb4 coherent AR staging ring exported DMA-BUF FD for reg_mr_dmabuf handoff (len={len} B, ring_len={} B)",
+                            ring.len()
+                        );
+                        exported_fd = Some(fd);
+                    }
+                    Err(err) => {
+                        let reason = format!("coherent ring DMA-BUF export unavailable: {err}");
+                        tracing::info!(
+                            "usb4 coherent AR staging ring {reason} (len={len} B); trying direct mapped host MR registration"
+                        );
+                        fallbacks.push(reason);
+                    }
+                }
+                if let Some(fd) = exported_fd {
+                    let registration = match validate_backing_fd_size(&fd, len) {
+                        Ok(()) => backend.register_dmabuf(fd, len, access).map_err(|err| {
+                            format!("exported coherent ring reg_mr_dmabuf failed: {err}")
+                        }),
+                        Err(err) => Err(format!("exported coherent ring DMA-BUF rejected: {err}")),
+                    };
+                    match registration {
+                        Ok(mr) => {
+                            let reason = (!fallbacks.is_empty()).then(|| fallbacks.join("; "));
+                            tracing::info!(
+                                "usb4 coherent AR staging ring allocated via exported reg_mr_dmabuf (len={len} B, cap={MAX_COHERENT_AR_RING_BYTES} B)"
+                            );
+                            let payload_offset = ring.payload_offset();
+                            return Ok(ArRingPath::Shared(ArMrAllocation {
+                                coherent_guard: Some(ring),
+                                mr,
+                                mode: ArRingMode::ExternalDmaBuf,
+                                len,
+                                fallback_reason: reason,
+                                payload_offset,
+                            }));
+                        }
+                        Err(reason) => {
+                            tracing::info!(
+                                "usb4 coherent AR staging ring {reason} (len={len} B); trying direct mapped host MR registration"
+                            );
+                            fallbacks.push(reason);
+                        }
+                    }
+                }
+                let local_access = AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE;
+                match backend.register_local(ring.host_ptr().cast_mut(), len, local_access) {
+                    Ok(local_mr) => {
+                        let reason = (!fallbacks.is_empty()).then(|| fallbacks.join("; "));
+                        let payload_offset = ring.payload_offset();
+                        tracing::info!(
+                            "usb4 coherent AR staging ring allocated via CoherentHostRing direct mapped host MR (len={len} B, payload_offset={payload_offset}, fallback={reason:?})"
+                        );
+                        return Ok(ArRingPath::Coherent(CoherentHostRingSlot {
+                            coherent_ring: ring,
+                            local_mr,
+                            len,
+                            fallback_reason: reason,
+                            payload_offset,
+                        }));
+                    }
+                    Err(err) => {
+                        let reason = format!("coherent host MR registration failed: {err}");
+                        tracing::info!(
+                            "usb4 coherent AR staging ring {reason} (len={len} B); falling back to reg_mr_fd/pd.alloc_mr"
+                        );
+                        fallbacks.push(reason);
+                    }
+                }
+            }
+            Err(err) => {
+                let reason = format!("coherent AR ring allocation failed: {err}");
+                tracing::info!(
+                    "usb4 coherent AR staging ring {reason} (len={len} B); falling back to reg_mr_fd/pd.alloc_mr"
+                );
+                fallbacks.push(reason);
+            }
+        }
+    }
+
+    match alloc_ar_mr_with_fallback(backend, len, access, None) {
+        Ok(mut alloc) => {
+            if !fallbacks.is_empty() {
+                let prefix = fallbacks.join("; ");
+                alloc.fallback_reason = Some(match alloc.fallback_reason.take() {
+                    Some(existing) => format!("{prefix}; {existing}"),
+                    None => prefix,
+                });
+            }
+            Ok(ArRingPath::Shared(alloc))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -551,6 +1014,9 @@ struct PeerRdma {
     remote_rkey: u64,
     remote_mr_len: usize,
     posted_imm_recvs: AtomicU32,
+    /// Set once a posted RDMA write/send fails or times out without confirmed completion;
+    /// prevents subsequent collectives from overwriting potentially in-flight staging memory.
+    send_poisoned: AtomicBool,
 }
 
 impl PeerRdma {
@@ -565,7 +1031,23 @@ impl PeerRdma {
             remote_rkey,
             remote_mr_len,
             posted_imm_recvs: AtomicU32::new(0),
+            send_poisoned: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn mark_send_poisoned(&self) {
+        self.send_poisoned.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn ensure_send_healthy(&self) -> Result<()> {
+        if self.send_poisoned.load(Ordering::Acquire) {
+            return Err(DistError::Protocol(
+                "usb4 peer endpoint poisoned after incomplete or failed RDMA send; refusing to reuse potentially in-flight staging buffer".into(),
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -617,9 +1099,9 @@ pub(crate) struct Usb4Inner {
     _pd: ProtectionDomain,
     send_mr: OwnedMr,
     recv_mr: OwnedMr,
-    /// Optional `<= 2 MiB` coherent AR staging MR allocated through
-    /// `alloc_ar_mr_with_fallback`; kept alive for staging telemetry.
-    ar_ring: Option<ArMrAllocation<OwnedMr>>,
+    /// Optional `<= 2 MiB` coherent TP2 AR staging path (`ExternalDmaBuf`,
+    /// `ExternalFd`, `StandardAlloc`, or direct mapped `CoherentHostRing`).
+    ar_ring: Option<Usb4ArRing>,
     peers: Vec<Option<PeerRdma>>,
     tp2_half_cap: usize,
     standing_imm_recvs: u32,
@@ -643,13 +1125,28 @@ impl Drop for Usb4Inner {
         //    `kernels::hiprtc::unregister_rdma_mr(send_hptr, ..., recv_hptr, ...)` while
         //    `send_mr`/`recv_mr` mappings are still live (no use-after-free of registered
         //    hipHostRegister ranges).
-        // 2. Only after this `Drop::drop` body returns are fields dropped in declaration
-        //    order: `send_mr`, `recv_mr`, `ar_ring`, then `peers`/queue pairs. Each
-        //    `OwnedMr` retains its own `Arc<Mutex<ContextInner>>`, and `_ctx`/`_pd` handles
-        //    are dropped without unmapping MR memory early.
-        // 3. `ar_ring` (when configured) may be backed by an external DMA-BUF/FD; the
-        //    external caller owns its backing contents and zero-initialization is not assumed.
+        // 2. If any peer is poisoned (a posted RDMA send failed or timed out without
+        //    confirmed completion), drop QPs first and quarantine `ar_ring` via
+        //    `mem::forget` so an in-flight RDMA op cannot access freed coherent memory.
+        // 3. Otherwise fields drop in declaration order: `send_mr`, `recv_mr`, `ar_ring`,
+        //    then `peers`/queue pairs. Inside `CoherentHostRingSlot`, `local_mr` drops
+        //    before `coherent_ring`. Each `OwnedMr` retains its own
+        //    `Arc<Mutex<ContextInner>>`, and `_ctx`/`_pd` drop without unmapping MR memory early.
         cleanup_mr_registrations(self.mr_key.take(), |_| {});
+        let any_poisoned = self
+            .peers
+            .iter()
+            .flatten()
+            .any(|p| p.send_poisoned.load(Ordering::Acquire));
+        if any_poisoned {
+            tracing::error!(
+                "usb4 teardown detected poisoned peer endpoint with potentially in-flight RDMA send; dropping QPs first and quarantining coherent AR ring allocation"
+            );
+            self.peers.clear();
+            if let Some(ring) = self.ar_ring.take() {
+                std::mem::forget(ring);
+            }
+        }
     }
 }
 
@@ -659,13 +1156,19 @@ impl Usb4Inner {
     pub(crate) fn ar_ring_mode(&self) -> ArRingMode {
         self.ar_ring
             .as_ref()
-            .map_or(ArRingMode::StandardAlloc, |ring| ring.mode)
+            .map_or(ArRingMode::StandardAlloc, ArRingPath::mode)
     }
 
     /// Configured coherent AR staging ring length, if enabled via `DUBU_USB4_AR_RING_BYTES`.
     #[allow(dead_code)]
     pub(crate) fn ar_ring_len(&self) -> Option<usize> {
-        self.ar_ring.as_ref().map(|ring| ring.mr.len())
+        self.ar_ring.as_ref().map(ArRingPath::len)
+    }
+
+    /// Non-silent fallback chain recorded when the AR staging path was selected.
+    #[allow(dead_code)]
+    pub(crate) fn ar_ring_fallback_reason(&self) -> Option<&str> {
+        self.ar_ring.as_ref().and_then(ArRingPath::fallback_reason)
     }
 }
 
@@ -737,17 +1240,19 @@ impl Usb4Comm {
                     Ok(fd) => fd,
                     Err(reason) => {
                         tracing::info!(
-                            "usb4 coherent AR staging ring DMA-BUF hook unavailable: {reason}; falling back to reg_mr_fd/alloc_mr"
+                            "usb4 coherent AR staging ring DMA-BUF hook unavailable: {reason}; trying coherent host ring/shared fallback"
                         );
                         None
                     }
                 };
-                let alloc = alloc_ar_mr_with_fallback(&pd, len, access, dmabuf_fd)?;
+                let factory = DefaultCoherentArRingFactory;
+                let alloc =
+                    alloc_ar_mr_with_coherent_ring(&pd, len, access, dmabuf_fd, Some(&factory))?;
                 tracing::info!(
                     "usb4 coherent AR staging ring ready: mode={} len={} fallback={:?}",
-                    alloc.mode.as_str(),
-                    alloc.len,
-                    alloc.fallback_reason
+                    alloc.mode().as_str(),
+                    alloc.len(),
+                    alloc.fallback_reason()
                 );
                 Some(alloc)
             }
@@ -930,6 +1435,12 @@ impl Usb4Comm {
     pub fn ar_ring_len(&self) -> Option<usize> {
         self.inner.ar_ring_len()
     }
+
+    /// Telemetry: explicit fallback chain recorded for the AR staging ring path.
+    #[allow(dead_code)]
+    pub fn ar_ring_fallback_reason(&self) -> Option<&str> {
+        self.inner.ar_ring_fallback_reason()
+    }
 }
 
 #[cfg(test)]
@@ -1074,6 +1585,7 @@ mod tests {
         dmabuf_ok: bool,
         fd_ok: bool,
         alloc_ok: bool,
+        local_ok: bool,
         fail_fd_creation: bool,
         calls: std::cell::RefCell<Vec<&'static str>>,
     }
@@ -1084,14 +1596,21 @@ mod tests {
                 dmabuf_ok,
                 fd_ok,
                 alloc_ok,
+                local_ok: true,
                 fail_fd_creation: false,
                 calls: std::cell::RefCell::new(Vec::new()),
             }
+        }
+
+        fn with_local_ok(mut self, local_ok: bool) -> Self {
+            self.local_ok = local_ok;
+            self
         }
     }
 
     impl ArMrRegistrar for MockRegistrar {
         type Mr = MockMr;
+        type LocalMr = MockMr;
 
         fn register_dmabuf(
             &self,
@@ -1127,6 +1646,22 @@ mod tests {
                 Ok(MockMr("alloc"))
             } else {
                 Err(usb4_rdma_core::Error::Exhausted)
+            }
+        }
+
+        fn register_local(
+            &self,
+            _ptr: *mut u8,
+            _len: usize,
+            _access: AccessFlags,
+        ) -> usb4_rdma_core::Result<Self::LocalMr> {
+            self.calls.borrow_mut().push("local");
+            if self.local_ok {
+                Ok(MockMr("local"))
+            } else {
+                Err(usb4_rdma_core::Error::InvalidArg(
+                    "mock local register failure",
+                ))
             }
         }
 
@@ -1304,5 +1839,288 @@ mod tests {
         let mut none_observed = Vec::new();
         cleanup_mr_registrations(None, |phase| none_observed.push(phase));
         assert!(none_observed.is_empty());
+    }
+
+    struct AlignedBuf {
+        ptr: *mut u8,
+        alloc_len: usize,
+    }
+
+    impl AlignedBuf {
+        fn new(len: usize) -> Self {
+            let alloc_len = len.max(1);
+            let layout = std::alloc::Layout::from_size_align(alloc_len, 64).unwrap();
+            // SAFETY: layout has non-zero size and a valid power-of-two alignment.
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!ptr.is_null());
+            Self { ptr, alloc_len }
+        }
+    }
+
+    impl Drop for AlignedBuf {
+        fn drop(&mut self) {
+            let layout = std::alloc::Layout::from_size_align(self.alloc_len, 64).unwrap();
+            // SAFETY: `self.ptr` came from `alloc_zeroed` with the same layout above.
+            unsafe { std::alloc::dealloc(self.ptr, layout) };
+        }
+    }
+
+    // SAFETY: test-only aligned buffer is exclusively owned by its ring wrapper.
+    unsafe impl Send for AlignedBuf {}
+
+    type DropLog = Arc<Mutex<Vec<&'static str>>>;
+
+    #[derive(Clone)]
+    enum ExportMode {
+        Fail(&'static str),
+        Memfd,
+    }
+
+    struct MockCoherentRing {
+        buf: AlignedBuf,
+        len: usize,
+        export: ExportMode,
+        drop_log: Option<DropLog>,
+    }
+
+    impl MockCoherentRing {
+        fn new(len: usize, export: ExportMode, drop_log: Option<DropLog>) -> Self {
+            Self {
+                buf: AlignedBuf::new(len),
+                len,
+                export,
+                drop_log,
+            }
+        }
+    }
+
+    impl std::fmt::Debug for MockCoherentRing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MockCoherentRing")
+                .field("len", &self.len)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl CoherentArRing for MockCoherentRing {
+        fn len(&self) -> usize {
+            self.len
+        }
+
+        fn host_ptr(&self) -> *const u8 {
+            self.buf.ptr.cast_const()
+        }
+
+        fn try_export_dmabuf(&self) -> std::result::Result<OwnedFd, String> {
+            match &self.export {
+                ExportMode::Fail(reason) => Err((*reason).to_owned()),
+                ExportMode::Memfd => create_memfd_for_mr(self.len, "mock-coherent-ring-export"),
+            }
+        }
+    }
+
+    impl Drop for MockCoherentRing {
+        fn drop(&mut self) {
+            if let Some(log) = &self.drop_log {
+                log.lock().unwrap().push("coherent-ring-drop");
+            }
+        }
+    }
+
+    struct MockCoherentRingFactory {
+        export: ExportMode,
+        create_error: Option<&'static str>,
+        drop_log: Option<DropLog>,
+        calls: std::cell::RefCell<Vec<usize>>,
+    }
+
+    impl MockCoherentRingFactory {
+        fn new(export: ExportMode) -> Self {
+            Self {
+                export,
+                create_error: None,
+                drop_log: None,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn with_create_error(mut self, reason: &'static str) -> Self {
+            self.create_error = Some(reason);
+            self
+        }
+    }
+
+    impl CoherentArRingFactory for MockCoherentRingFactory {
+        fn create(&self, len: usize) -> std::result::Result<Box<dyn CoherentArRing>, String> {
+            self.calls.borrow_mut().push(len);
+            if let Some(reason) = self.create_error {
+                return Err(reason.to_owned());
+            }
+            Ok(Box::new(MockCoherentRing::new(
+                len,
+                self.export.clone(),
+                self.drop_log.clone(),
+            )))
+        }
+    }
+
+    struct TrackedMr {
+        name: &'static str,
+        events: DropLog,
+    }
+
+    impl std::fmt::Debug for TrackedMr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.name)
+        }
+    }
+
+    impl Drop for TrackedMr {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push(self.name);
+        }
+    }
+
+    #[test]
+    fn coherent_ar_ring_rejects_zero_and_over_cap_before_factory() {
+        let backend = MockRegistrar::new(true, true, true);
+        let factory = MockCoherentRingFactory::new(ExportMode::Fail("unused"));
+        for len in [0usize, MAX_COHERENT_AR_RING_BYTES + 1] {
+            let err =
+                alloc_ar_mr_with_coherent_ring(&backend, len, test_access(), None, Some(&factory))
+                    .unwrap_err();
+            assert!(matches!(err, DistError::InvalidArg(_)));
+        }
+        assert!(factory.calls.borrow().is_empty());
+        assert!(backend.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn coherent_ar_ring_direct_host_registration_with_export_fallback_telemetry() {
+        let backend = MockRegistrar::new(true, true, true);
+        let factory = MockCoherentRingFactory::new(ExportMode::Fail(
+            "hsa_amd_portable_export_dmabuf unavailable",
+        ));
+        let path =
+            alloc_ar_mr_with_coherent_ring(&backend, 4096, test_access(), None, Some(&factory))
+                .unwrap();
+        assert_eq!(path.mode(), ArRingMode::CoherentHostRing);
+        assert_eq!(path.mode().as_str(), "coherent-host-ring");
+        assert_eq!(path.len(), 4096);
+        assert_eq!(path.payload_offset(), AR_RING_MAILBOX_BYTES);
+        let reason = path.fallback_reason().expect("fallback reason recorded");
+        assert!(reason.contains("DMA-BUF export unavailable"));
+        assert!(reason.contains("hsa_amd_portable_export_dmabuf unavailable"));
+        assert_eq!(*factory.calls.borrow(), vec![4096]);
+        assert_eq!(*backend.calls.borrow(), vec!["local"]);
+    }
+
+    #[test]
+    fn coherent_ar_ring_dmabuf_export_uses_reg_mr_dmabuf() {
+        let backend = MockRegistrar::new(true, true, true);
+        let factory = MockCoherentRingFactory::new(ExportMode::Memfd);
+        let path =
+            alloc_ar_mr_with_coherent_ring(&backend, 4096, test_access(), None, Some(&factory))
+                .unwrap();
+        assert_eq!(path.mode(), ArRingMode::ExternalDmaBuf);
+        assert_eq!(path.mode().as_str(), "external-dmabuf");
+        assert_eq!(path.len(), 4096);
+        assert!(path.fallback_reason().is_none());
+        assert_eq!(*backend.calls.borrow(), vec!["dmabuf"]);
+
+        // Caller-provided DMA-BUF FD takes precedence and skips coherent ring creation.
+        let backend = MockRegistrar::new(true, true, true);
+        let factory = MockCoherentRingFactory::new(ExportMode::Fail("unused"));
+        let fd = create_memfd_for_mr(4096, "caller-dmabuf").unwrap();
+        let path =
+            alloc_ar_mr_with_coherent_ring(&backend, 4096, test_access(), Some(fd), Some(&factory))
+                .unwrap();
+        assert_eq!(path.mode(), ArRingMode::ExternalDmaBuf);
+        assert!(factory.calls.borrow().is_empty());
+        assert_eq!(*backend.calls.borrow(), vec!["dmabuf"]);
+    }
+
+    #[test]
+    fn coherent_ar_ring_falls_back_to_shared_mr_chain_with_reasons() {
+        let backend = MockRegistrar::new(true, true, true).with_local_ok(false);
+        let factory = MockCoherentRingFactory::new(ExportMode::Fail("no dma-buf export"));
+        let path =
+            alloc_ar_mr_with_coherent_ring(&backend, 4096, test_access(), None, Some(&factory))
+                .unwrap();
+        assert_eq!(path.mode(), ArRingMode::ExternalFd);
+        let reason = path.fallback_reason().expect("fallback reason recorded");
+        assert!(reason.contains("coherent ring DMA-BUF export unavailable"));
+        assert!(reason.contains("coherent host MR registration failed"));
+        assert_eq!(*backend.calls.borrow(), vec!["local", "memfd", "fd"]);
+
+        // Coherent ring creation failure still records an explicit fallback reason.
+        let backend = MockRegistrar::new(true, true, true);
+        let factory = MockCoherentRingFactory::new(ExportMode::Memfd)
+            .with_create_error("hipHostMalloc unavailable");
+        let path =
+            alloc_ar_mr_with_coherent_ring(&backend, 4096, test_access(), None, Some(&factory))
+                .unwrap();
+        assert_eq!(path.mode(), ArRingMode::ExternalFd);
+        let reason = path.fallback_reason().expect("fallback reason recorded");
+        assert!(reason.contains("hipHostMalloc unavailable"));
+        assert_eq!(*backend.calls.borrow(), vec!["memfd", "fd"]);
+    }
+
+    #[test]
+    fn coherent_teardown_unregisters_then_drops_ring_then_backing_mr() {
+        let events: DropLog = Arc::new(Mutex::new(Vec::new()));
+        let key = MrKey {
+            send_hptr: 0x4100_0000,
+            send_len: 4096,
+            recv_hptr: 0x4200_0000,
+            recv_len: 4096,
+        };
+        cleanup_mr_registrations(Some(key), |phase| {
+            if phase == MrTeardownPhase::UnregisterHipHostRegistrations {
+                events.lock().unwrap().push("unregister_rdma_mr");
+            }
+        });
+        let slot = CoherentHostRingSlot {
+            coherent_ring: Box::new(MockCoherentRing::new(
+                4096,
+                ExportMode::Fail("unused"),
+                Some(events.clone()),
+            )),
+            local_mr: TrackedMr {
+                name: "backing-mr",
+                events: events.clone(),
+            },
+            len: 4096,
+            fallback_reason: None,
+            payload_offset: AR_RING_MAILBOX_BYTES,
+        };
+        drop(slot);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["unregister_rdma_mr", "backing-mr", "coherent-ring-drop"]
+        );
+
+        // Shared DMA-BUF allocation also drops its coherent ring guard before the MR.
+        let shared_events: DropLog = Arc::new(Mutex::new(Vec::new()));
+        let alloc = ArMrAllocation {
+            coherent_guard: Some(Box::new(MockCoherentRing::new(
+                4096,
+                ExportMode::Fail("unused"),
+                Some(shared_events.clone()),
+            ))),
+            mr: TrackedMr {
+                name: "shared-backing-mr",
+                events: shared_events.clone(),
+            },
+            mode: ArRingMode::ExternalDmaBuf,
+            len: 4096,
+            fallback_reason: None,
+            payload_offset: AR_RING_MAILBOX_BYTES,
+        };
+        drop(alloc);
+        assert_eq!(
+            *shared_events.lock().unwrap(),
+            vec!["coherent-ring-drop", "shared-backing-mr"]
+        );
     }
 }

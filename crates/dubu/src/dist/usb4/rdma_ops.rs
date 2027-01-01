@@ -43,7 +43,36 @@ pub(super) fn tp2_zero_copy_ar_eligible(
     if send_addr.checked_add(nbytes).is_none() || recv_addr.checked_add(nbytes).is_none() {
         return false;
     }
-    send_addr % alignment == 0 && recv_addr % alignment == 0
+    send_addr.is_multiple_of(alignment) && recv_addr.is_multiple_of(alignment)
+}
+
+/// Bounds-checked eligibility for sending a TP2 AllReduce chunk from an AR staging
+/// ring's payload region. Returns `(payload_offset, available_bytes)` when eligible.
+pub(super) fn tp2_ar_ring_send_range_eligible(
+    world_size: usize,
+    nbytes: usize,
+    ring_base: *const u8,
+    ring_len: usize,
+    payload_offset: usize,
+    recv_ptr: *const u8,
+    recv_len: usize,
+    alignment: usize,
+) -> Option<(usize, usize)> {
+    if alignment == 0 || !alignment.is_power_of_two() || !payload_offset.is_multiple_of(alignment) {
+        return None;
+    }
+    let available = ring_len.checked_sub(payload_offset)?;
+    let send_ptr = ring_base.wrapping_add(payload_offset);
+    tp2_zero_copy_ar_eligible(
+        world_size, nbytes, send_ptr, available, recv_ptr, recv_len, alignment,
+    )
+    .then_some((payload_offset, available))
+}
+
+/// Borrowed send MR slice plus byte offset for the active coherent AR ring path.
+pub(super) enum ArRingSendView<'a> {
+    Shared { mr: &'a OwnedMr, offset: usize },
+    Coherent { mr: &'a BorrowedMr, offset: usize },
 }
 
 /// Read-only ABI view of the GPU-published AllReduce timeout sentinel mailbox.
@@ -126,6 +155,96 @@ impl Default for TimeoutMailboxAbi {
 }
 
 impl Usb4Inner {
+    /// Eligibility check for staging a TP2 AllReduce chunk through the active
+    /// `<= 2 MiB` coherent AR ring instead of `send_mr`.
+    pub(super) fn tp2_ar_ring_send_view(&self, nbytes: usize) -> Option<ArRingSendView<'_>> {
+        if self.world_size != 2 || nbytes == 0 || nbytes > MAX_COHERENT_AR_RING_BYTES {
+            return None;
+        }
+        let recv_ptr = self.recv_mr.as_ptr();
+        match self.ar_ring.as_ref()? {
+            ArRingPath::Shared(alloc) => {
+                let (offset, _) = tp2_ar_ring_send_range_eligible(
+                    self.world_size,
+                    nbytes,
+                    alloc.mr.as_ptr(),
+                    alloc.len,
+                    alloc.payload_offset,
+                    recv_ptr,
+                    self.tp2_half_cap,
+                    TP2_ZERO_COPY_AR_ALIGN,
+                )?;
+                Some(ArRingSendView::Shared {
+                    mr: &alloc.mr,
+                    offset,
+                })
+            }
+            ArRingPath::Coherent(slot) => {
+                let (offset, _) = tp2_ar_ring_send_range_eligible(
+                    self.world_size,
+                    nbytes,
+                    slot.coherent_ring.host_ptr(),
+                    slot.len,
+                    slot.payload_offset,
+                    recv_ptr,
+                    self.tp2_half_cap,
+                    TP2_ZERO_COPY_AR_ALIGN,
+                )?;
+                Some(ArRingSendView::Coherent {
+                    mr: &slot.local_mr,
+                    offset,
+                })
+            }
+        }
+    }
+
+    /// Stage an AllReduce chunk into the coherent AR ring payload (rounding in place
+    /// exactly like the `send_mr` path) when the ring path is eligible.
+    pub(super) fn stage_tp2_ar_chunk_via_ring(
+        &self,
+        chunk: &mut [f32],
+        wire: WireDType,
+    ) -> Result<Option<ArRingSendView<'_>>> {
+        let nbytes = chunk.len().saturating_mul(wire_elem_bytes(wire));
+        let Some(view) = self.tp2_ar_ring_send_view(nbytes) else {
+            if let Some(ring) = self.ar_ring.as_ref()
+                && self.world_size == 2
+                && nbytes > 0
+            {
+                tracing::debug!(
+                    "usb4 TP2 AR payload {nbytes} B is not eligible for the coherent AR ring (len={} B, cap={} B); falling back to send_mr staging",
+                    ring.len(),
+                    MAX_COHERENT_AR_RING_BYTES
+                );
+            }
+            return Ok(None);
+        };
+        match &view {
+            ArRingSendView::Shared { mr, offset } => {
+                // Honor DMA_BUF_IOCTL_SYNC write boundaries on shared/DMA-BUF MRs via
+                // `OwnedMr::write_bytes` instead of writing through a raw mutable pointer.
+                if nbytes <= 16 * 1024 {
+                    let mut staged = [0u8; 16 * 1024];
+                    pack_and_round_wire_floats_in_place(chunk, wire, &mut staged[..nbytes]);
+                    mr.write_bytes(*offset, &staged[..nbytes])
+                        .map_err(map_rdma_err)?;
+                } else {
+                    let mut staged = vec![0u8; nbytes];
+                    pack_and_round_wire_floats_in_place(chunk, wire, &mut staged);
+                    mr.write_bytes(*offset, &staged).map_err(map_rdma_err)?;
+                }
+            }
+            ArRingSendView::Coherent { mr, offset } => {
+                let base = mr.as_mut_ptr();
+                // SAFETY: `op_lock` serializes TP2 AR staging; `view` eligibility verified
+                // the payload range is in bounds and 16-byte aligned for the coherent host ring.
+                let dst = unsafe { std::slice::from_raw_parts_mut(base.add(*offset), nbytes) };
+                pack_and_round_wire_floats_in_place(chunk, wire, dst);
+            }
+        }
+        Ok(Some(view))
+    }
+
     /// True when this endpoint can use the direct zero-copy TP2 AR fast path for
     /// `send_mr[send_off..] -> peer recv slot`.
     #[inline]
@@ -239,6 +358,7 @@ impl Usb4Inner {
         let remote_off = self.next_pingpong_offset(half_cap);
         let t0 = Instant::now();
         let wr_send = self.alloc_wr();
+        p.ensure_send_healthy()?;
         // Direct MR slice posting: `send_mr` is already populated (GPU or host) and the peer
         // writes straight into our registered `recv_mr` slot without any host bounce copy.
         p.qp.post_rdma_write_imm(
@@ -302,6 +422,7 @@ impl Usb4Inner {
         }
         let t0 = Instant::now();
         let p = self.peer(dst_rank)?;
+        p.ensure_send_healthy()?;
         let wr = self.alloc_wr();
         p.qp.post_send(wr, &self.send_mr, 0..nbytes, tag)
             .map_err(map_rdma_err)?;
@@ -445,22 +566,25 @@ impl Usb4Inner {
         spin_budget: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
         if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+            p.mark_send_poisoned();
             return Err(err);
         }
         let mut s_done: Option<WorkCompletion> = p.pop_overflow_send();
         let mut r_done: Option<WorkCompletion> = p.pop_overflow_recv();
         if let (Some(sw), Some(rw)) = (s_done, r_done) {
-            return Ok((
-                check_wc(sw, "rdma_write_imm send")?,
-                check_wc(rw, "rdma_write_imm recv")?,
-            ));
+            let sw = check_wc(sw, "rdma_write_imm send").inspect_err(|_| p.mark_send_poisoned())?;
+            let rw = check_wc(rw, "rdma_write_imm recv").inspect_err(|_| p.mark_send_poisoned())?;
+            return Ok((sw, rw));
         }
         let start = Instant::now();
         let mut spins = 0u32;
         let mut batch = [empty_wc(); 4];
 
         loop {
-            let n = p.cq.poll(&mut batch).map_err(map_rdma_err)?;
+            let n =
+                p.cq.poll(&mut batch)
+                    .map_err(map_rdma_err)
+                    .inspect_err(|_| p.mark_send_poisoned())?;
             for wc in batch.iter().copied().take(n) {
                 if is_send_opcode(wc.opcode) {
                     if s_done.is_none() {
@@ -476,23 +600,27 @@ impl Usb4Inner {
             }
             if let (Some(sw), Some(rw)) = (s_done, r_done) {
                 if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+                    p.mark_send_poisoned();
                     return Err(err);
                 }
-                return Ok((
-                    check_wc(sw, "rdma_write_imm send")?,
-                    check_wc(rw, "rdma_write_imm recv")?,
-                ));
+                let sw =
+                    check_wc(sw, "rdma_write_imm send").inspect_err(|_| p.mark_send_poisoned())?;
+                let rw =
+                    check_wc(rw, "rdma_write_imm recv").inspect_err(|_| p.mark_send_poisoned())?;
+                return Ok((sw, rw));
             }
             spins = spins.wrapping_add(1);
             // Bounded sentinel check every 16 spins (acquire-loaded coherent mailbox).
             if (spins & 15) == 0
                 && let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error)
             {
+                p.mark_send_poisoned();
                 return Err(err);
             }
             if (spins & 31) == 0 {
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
+                    p.mark_send_poisoned();
                     return Err(DistError::Timeout(
                         "usb4-rdma collective poll timed out".into(),
                     ));
@@ -523,7 +651,13 @@ impl Usb4Inner {
         what: &str,
         sentinel: Option<&TimeoutMailboxAbi>,
     ) -> Result<WorkCompletion> {
+        let poison_if_send = |p: &PeerRdma| {
+            if expect_send {
+                p.mark_send_poisoned();
+            }
+        };
         if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+            poison_if_send(p);
             return Err(err);
         }
         if let Some(wc) = if expect_send {
@@ -531,7 +665,7 @@ impl Usb4Inner {
         } else {
             p.pop_overflow_recv()
         } {
-            return check_wc(wc, what);
+            return check_wc(wc, what).inspect_err(|_| poison_if_send(p));
         }
         let start = Instant::now();
         let spin_budget = resolve_spin_budget();
@@ -539,7 +673,10 @@ impl Usb4Inner {
         let mut spins = 0u32;
         let mut batch = [empty_wc(); 4];
         loop {
-            let n = p.cq.poll(&mut batch).map_err(map_rdma_err)?;
+            let n =
+                p.cq.poll(&mut batch)
+                    .map_err(map_rdma_err)
+                    .inspect_err(|_| poison_if_send(p))?;
             let mut matched: Option<WorkCompletion> = None;
             for wc in batch.iter().copied().take(n) {
                 if matched.is_none() && is_send_opcode(wc.opcode) == expect_send {
@@ -550,14 +687,16 @@ impl Usb4Inner {
             }
             if let Some(wc) = matched {
                 if let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error) {
+                    poison_if_send(p);
                     return Err(err);
                 }
-                return check_wc(wc, what);
+                return check_wc(wc, what).inspect_err(|_| poison_if_send(p));
             }
             spins = spins.wrapping_add(1);
             if (spins & 15) == 0
                 && let Some(err) = sentinel.and_then(TimeoutMailboxAbi::check_error)
             {
+                poison_if_send(p);
                 return Err(err);
             }
             if (spins & 31) == 0 {
@@ -565,6 +704,7 @@ impl Usb4Inner {
                 if let Some(limit) = timeout
                     && elapsed >= limit
                 {
+                    poison_if_send(p);
                     return Err(DistError::Timeout(format!("{what} timed out")));
                 }
                 let action = if elapsed >= spin_budget {
@@ -753,5 +893,147 @@ mod tests {
 
         assert!(FAST_AR_POLL_SPIN_BUDGET >= Duration::from_millis(5));
         assert!(FAST_AR_POLL_SPIN_BUDGET <= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn tp2_ar_ring_send_range_enforces_cap_alignment_and_bounds() {
+        let ring = vec![0u128; 16];
+        let ring_ptr = ring.as_ptr().cast::<u8>();
+        let ring_len = ring.len() * std::mem::size_of::<u128>();
+        let recv = 0x2000_0000usize as *const u8;
+        let align = TP2_ZERO_COPY_AR_ALIGN;
+        let cap = MAX_COHERENT_AR_RING_BYTES;
+
+        let (offset, available) =
+            tp2_ar_ring_send_range_eligible(2, 8, ring_ptr, ring_len, 64, recv, cap, align)
+                .expect("aligned ring payload should be eligible");
+        assert_eq!(offset, 64);
+        assert_eq!(available, ring_len - 64);
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 1, ring_ptr, ring_len, 64, recv, cap, align)
+                .is_some()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 192, ring_ptr, ring_len, 64, recv, cap, align)
+                .is_some()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 193, ring_ptr, ring_len, 64, recv, cap, align)
+                .is_none()
+        );
+        // Cap applies to payload size even when the ring advertises more room.
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, cap, ring_ptr, cap + 64, 64, recv, cap, align)
+                .is_some()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(
+                2,
+                cap + 1,
+                ring_ptr,
+                cap + 128,
+                64,
+                recv,
+                cap + 1,
+                align,
+            )
+            .is_none()
+        );
+        // Reject zero payload, non-TP2 world sizes, and undersized recv slots.
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 0, ring_ptr, ring_len, 64, recv, cap, align)
+                .is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(1, 8, ring_ptr, ring_len, 64, recv, cap, align)
+                .is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(3, 8, ring_ptr, ring_len, 64, recv, cap, align)
+                .is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 8, ring_ptr, ring_len, 64, recv, 4, align).is_none()
+        );
+        // Reject misaligned payload offsets, misaligned base/recv pointers, and bad align.
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 8, ring_ptr, ring_len, 63, recv, cap, align)
+                .is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 8, ring_ptr, ring_len, 128, recv, cap, 0).is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 8, ring_ptr, ring_len, 128, recv, cap, 3).is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(
+                2,
+                8,
+                ring_ptr.wrapping_add(1),
+                ring_len,
+                64,
+                recv,
+                cap,
+                align,
+            )
+            .is_none()
+        );
+        assert!(
+            tp2_ar_ring_send_range_eligible(
+                2,
+                8,
+                ring_ptr,
+                ring_len,
+                64,
+                (0x2000_0004usize) as *const u8,
+                cap,
+                align,
+            )
+            .is_none()
+        );
+        // Reject payload offsets past the ring end.
+        assert!(
+            tp2_ar_ring_send_range_eligible(2, 8, ring_ptr, ring_len, ring_len, recv, cap, align)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tp2_ar_ring_staging_preserves_exact_f32_sum() {
+        let mut local = vec![1.5f32, -2.25, 3.0, 0.0];
+        let peer = vec![2.5f32, 4.25, -1.0, 0.0];
+        let wire = WireDType::F32;
+        let nbytes = local.len() * wire_elem_bytes(wire);
+        let mut ring = vec![0u128; 256];
+        let ring_ptr = ring.as_mut_ptr().cast::<u8>();
+        let ring_len = ring.len() * std::mem::size_of::<u128>();
+        let recv_ptr = 0x2000_0000usize as *const u8;
+        let (offset, available) = tp2_ar_ring_send_range_eligible(
+            2,
+            nbytes,
+            ring_ptr,
+            ring_len,
+            AR_RING_MAILBOX_BYTES,
+            recv_ptr,
+            2048,
+            TP2_ZERO_COPY_AR_ALIGN,
+        )
+        .expect("ring payload eligible");
+        assert_eq!(offset, AR_RING_MAILBOX_BYTES);
+        assert!(available >= nbytes);
+
+        // SAFETY: offset/nbytes were bounds-checked by the eligibility helper above.
+        let staged = unsafe { std::slice::from_raw_parts_mut(ring_ptr.add(offset), nbytes) };
+        pack_and_round_wire_floats_in_place(&mut local, wire, staged);
+        let mut staged_f32 = vec![0.0f32; local.len()];
+        unpack_wire_floats(staged, wire, &mut staged_f32);
+        assert_eq!(staged_f32, vec![1.5, -2.25, 3.0, 0.0]);
+
+        let mut peer_wire = vec![0u8; nbytes];
+        let mut peer_rounded = peer;
+        pack_and_round_wire_floats_in_place(&mut peer_rounded, wire, &mut peer_wire);
+        add_wire_floats(&peer_wire, wire, &mut local);
+        assert_eq!(local, vec![4.0, 2.0, 2.0, 0.0]);
     }
 }
