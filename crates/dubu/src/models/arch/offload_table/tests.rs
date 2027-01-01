@@ -253,3 +253,149 @@ fn ssd_offload_shard_f8_e8m0_matches_mmap_and_prefetch() {
     drop(shard);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn ssd_offload_sub4k_q8_0_engram_sidecar_64_random_rows_and_eof_tail() {
+    // Mirror hy4.1-flash `engram.dubu`: 96-column Q8_0 rows => 102 bytes/row (three 34 B blocks),
+    // strictly sub-4 KiB. Direct I/O must use 4 KiB-aligned fixed-buffer slabs without corrupting
+    // rows, and the final row whose aligned page crosses EOF must fall back to buffered pread.
+    let rows = 1024usize;
+    let cols = 96usize;
+    let row_bytes = DType::Q8_0.row_bytes(cols).unwrap();
+    assert_eq!(row_bytes, 102);
+
+    let mut raw = Vec::with_capacity(rows * row_bytes);
+    let mut expected_rows = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row: Vec<f32> = (0..cols)
+            .map(|c| {
+                let phase = (r * 37 + c * 11) as f32 * 0.017;
+                (phase.sin() * 1.5) + (phase.cos() * 0.35)
+            })
+            .collect();
+        let q = quantize_q8_0_row(&row).unwrap();
+        expected_rows.push(cpu_dequant_slice(DType::Q8_0, &q, 1, cols).unwrap());
+        raw.extend_from_slice(&q);
+    }
+
+    let path = std::env::temp_dir().join(format!(
+        "dubu_engram_sub4k_q8_0_{}_{:?}.dubu",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut w = ShardWriter::create(
+        &path,
+        "hy_v4_flash",
+        0,
+        1,
+        "replicated",
+        "budget",
+        serde_json::json!({"kind": "engram"}),
+    )
+    .unwrap();
+    w.add_tensor(
+        "per_layer_token_embd.weight",
+        DType::Q8_0,
+        vec![rows, cols],
+        rows,
+        None,
+        &[("data", &raw)],
+    )
+    .unwrap();
+    w.finish().unwrap();
+
+    let shard = ShardFile::open(&path).unwrap();
+    let mmap_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
+        &shard,
+        &["per_layer_token_embd.weight"],
+        &SsdOffloadConfig {
+            mode: SsdOffloadMode::Off,
+            ..SsdOffloadConfig::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let ssd_tbl = HostEmbeddingTable::load_shard_opt_any_with_opts(
+        &shard,
+        &["per_layer_token_embd.weight"],
+        &SsdOffloadConfig {
+            mode: SsdOffloadMode::Always,
+            dram_cache_bytes: (4 * row_bytes) as u64,
+            io_threads: 2,
+            coalesce_gap_bytes: 0,
+            max_coalesced_read_bytes: row_bytes,
+            ..SsdOffloadConfig::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(ssd_tbl.is_ssd_offloaded());
+
+    let mut tokens: Vec<u32> = (0..80u32).map(|i| (i * 37 + 5) % 1023).collect();
+    tokens.push(0);
+    tokens.push(17);
+    tokens.push(17);
+    tokens.push((rows - 1) as u32);
+    tokens.push((rows - 2) as u32);
+    assert!(tokens.len() >= 64);
+
+    let expected = mmap_tbl.lookup_rows_scaled(&tokens, 1.0).unwrap();
+    let got = ssd_tbl.lookup_rows_scaled(&tokens, 1.0).unwrap();
+    assert_eq!(got, expected);
+
+    for row_idx in [0usize, rows - 1, rows - 2] {
+        let direct = cpu_dequant_slice(
+            DType::Q8_0,
+            &raw[row_idx * row_bytes..(row_idx + 1) * row_bytes],
+            1,
+            cols,
+        )
+        .unwrap();
+        assert_eq!(direct, expected_rows[row_idx]);
+        let hit_pos = tokens.iter().position(|&t| t as usize == row_idx).unwrap();
+        assert_eq!(
+            &got[hit_pos * cols..(hit_pos + 1) * cols],
+            expected_rows[row_idx].as_slice()
+        );
+    }
+
+    let st = ssd_tbl.stats().unwrap();
+    assert!(
+        st.ssd_reads >= 32,
+        "expected many random SSD reads, got {st:?}"
+    );
+    assert!(st.batch_dedup_hits >= 1);
+    let backend = st.ssd_backend.expect("runtime SSD backend");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            st.direct_io_active,
+            "expected O_DIRECT active for sub-4K rows on Linux, stats={st:?}"
+        );
+        if backend.is_io_uring() {
+            assert!(matches!(
+                backend,
+                crate::core::AsyncBlockStoreBackend::LinuxIoUringSqpollIopoll
+                    | crate::core::AsyncBlockStoreBackend::LinuxIoUringSqpoll
+                    | crate::core::AsyncBlockStoreBackend::LinuxIoUring
+            ));
+        } else {
+            // Restricted CI sandboxes can deny io_uring syscalls; the reader must still report
+            // the genuine fallback backend rather than claiming io_uring.
+            assert_eq!(
+                backend,
+                crate::core::AsyncBlockStoreBackend::DirectBlockPool
+            );
+        }
+    }
+    assert_ne!(backend, crate::core::AsyncBlockStoreBackend::MacOsMtlIo);
+    eprintln!(
+        "sub4k engram sidecar: backend={:?} direct_io={} reads={} bytes={}",
+        st.ssd_backend, st.direct_io_active, st.ssd_reads, st.ssd_bytes_read
+    );
+
+    drop(mmap_tbl);
+    drop(ssd_tbl);
+    drop(shard);
+    let _ = std::fs::remove_file(&path);
+}

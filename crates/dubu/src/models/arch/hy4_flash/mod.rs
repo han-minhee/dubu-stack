@@ -12,6 +12,33 @@ use super::{
 use crate::kernels::backend::GpuBuffer;
 use crate::models::scratch::WeightMatrix;
 
+/// Per-row dynamic FP8 E4M3 round-trip applied to Engram embeddings before per-head RMSNorm,
+/// matching `HYV4FlashEngramLayer` `_fp8_round_trip` in the reference implementation.
+pub(super) fn hy4_engram_fp8_round_trip(rows: &mut [f32], row_dim: usize) {
+    if row_dim == 0 || rows.is_empty() {
+        return;
+    }
+    const FP8_E4M3_MAX: f32 = 448.0;
+    for row in rows.chunks_mut(row_dim) {
+        let amax = row.iter().fold(
+            0.0f32,
+            |m, &v| {
+                if v.is_finite() { m.max(v.abs()) } else { m }
+            },
+        );
+        let scale = amax.max(1.0e-12) / FP8_E4M3_MAX;
+        if !scale.is_finite() || scale <= 0.0 {
+            continue;
+        }
+        let inv = 1.0 / scale;
+        for v in row.iter_mut() {
+            let normalized = (*v * inv).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX);
+            let encoded = crate::kv::gdn_checkpoint::fp8_e4m3_encode(normalized);
+            *v = crate::kv::gdn_checkpoint::fp8_e4m3_decode(encoded) * scale;
+        }
+    }
+}
+
 #[cfg(test)]
 mod cpu;
 mod ffn;
