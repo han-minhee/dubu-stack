@@ -708,3 +708,209 @@ fn q8_1_sums_and_q4k_chunk_scale_math_reference() {
     assert_eq!((packed_hi >> 16) & 0xFF, 2);
     assert_eq!((packed_hi >> 24) & 0xFF, 3);
 }
+
+#[test]
+fn q4k_dp4a_exact_i32_parity_clamp_nibbles_and_large_sums() {
+    use super::exact::scalar::*;
+
+    // Negative activation at the -128 boundary must clamp to -127 and never emit 0x80.
+    assert_eq!(clamp_q8_scaled(-128.0), -127);
+    assert_eq!(clamp_q8_scaled(-128.75), -127);
+    assert_eq!(clamp_q8_scaled(-512.0), -127);
+    assert_eq!(clamp_q8_scaled(127.0), 127);
+    assert_eq!(clamp_q8_scaled(255.0), 127);
+    assert_eq!(clamp_q8_scaled(f32::NAN), 0);
+    assert_eq!(clamp_q8_scaled(f32::INFINITY), 0);
+
+    let mut x = [1.0f32; 32];
+    x[0] = -1.0;
+    let rms = row_rms(&x);
+    let block = quantize_block(&x, rms);
+    assert_eq!(block.q[0], -127);
+    assert!(block.q.iter().all(|&v| (-127..=127).contains(&v)));
+    for word in pack_q8_block(&block.q) {
+        for lane in 0..4 {
+            let byte = ((word >> (lane * 8)) & 0xFF) as u8;
+            assert_ne!(byte, 0x80, "must never emit -128 byte");
+        }
+    }
+
+    // Full signed nibble range [-8, +7] matches the strict scalar i32 oracle bit-for-bit,
+    // including maximal magnitude block sums (32 * -8 * -127 = 32512).
+    let mut w_signed = [0i32; 32];
+    let mut w_u4 = [0u32; 32];
+    for i in 0..32 {
+        let q = (i as u32 * 5 + 3) % 16;
+        w_u4[i] = q;
+        w_signed[i] = signed_nibble(q);
+    }
+    assert!(w_signed.iter().any(|&s| s == -8));
+    assert!(w_signed.iter().any(|&s| s == 7));
+    let mut q_extreme = [0i32; 32];
+    for i in 0..32 {
+        q_extreme[i] = if i % 2 == 0 { 127 } else { -127 };
+    }
+    let w_packed = pack_w_block(&w_signed);
+    let q_packed = pack_q8_block(&q_extreme);
+    let kernel_dot = kernel_dot_block_i32(&w_packed, &q_packed);
+    let oracle_dot = oracle_dot_block_i32(&w_signed, &q_extreme);
+    assert_eq!(kernel_dot, oracle_dot);
+    let kernel_sum = oracle_sum_i32(&q_extreme);
+    assert_eq!(kernel_sum, q_extreme.iter().sum::<i32>());
+
+    // Verify exact equivalence between signed centered dot + (8d-m) bias and unsigned Q4_K.
+    let dot_u = oracle_dot_unsigned_nibbles(&w_u4.map(|v| v as i32), &q_extreme);
+    assert_eq!(kernel_dot + 8 * kernel_sum, dot_u);
+
+    let x_scale = 0.013_671_875f32;
+    let d = 0.03125f32;
+    let m = 0.000_976_562_5f32;
+    let kernel_term = kernel_block_term(x_scale, d, m, kernel_dot, kernel_sum);
+    let oracle_term = oracle_block_term(x_scale, d, m, oracle_dot, oracle_sum_i32(&q_extreme));
+    assert_eq!(
+        kernel_term.to_bits(),
+        oracle_term.to_bits(),
+        "kernel/oracle two-level i32 term must be 0-bit delta"
+    );
+    let expected_unsigned = x_scale * d * dot_u as f32 - m * (x_scale * kernel_sum as f32);
+    assert!(
+        (kernel_term - expected_unsigned).abs() <= 1e-4,
+        "signed centered + bias {kernel_term} vs unsigned {expected_unsigned}"
+    );
+
+    // Maximal magnitude all-negative block sum: 32 * (-8) * (-127) = 32512.
+    let w_neg8 = [-8i32; 32];
+    let q_neg127 = [-127i32; 32];
+    let max_dot = kernel_dot_block_i32(&pack_w_block(&w_neg8), &pack_q8_block(&q_neg127));
+    assert_eq!(max_dot, 32 * 8 * 127);
+    assert_eq!(oracle_dot_block_i32(&w_neg8, &q_neg127), max_dot);
+    // Signed-centered + bias equals the unsigned Q4_K dot with q_u4 = 0 for every lane.
+    assert_eq!(
+        max_dot + 8 * oracle_sum_i32(&q_neg127),
+        oracle_dot_unsigned_nibbles(&[0i32; 32], &q_neg127)
+    );
+
+    // Multi-block accumulation stays within the single-promote non-contracted rule.
+    let mut kernel_acc = 0.0f32;
+    let mut oracle_acc = 0.0f32;
+    for blk in 0..8usize {
+        let mut wb = [0i32; 32];
+        let mut qb = [0i32; 32];
+        for i in 0..32 {
+            let q = ((blk * 7 + i * 3) % 16) as u32;
+            wb[i] = signed_nibble(q);
+            qb[i] = if (i + blk) % 3 == 0 {
+                -127
+            } else {
+                127 - ((i * blk) % 11) as i32
+            };
+        }
+        let dk = 0.0078125f32 * (blk as f32 + 1.0);
+        let mk = 0.000_244_140_625f32 * (blk as f32 + 1.0);
+        let xsk = 0.003_906_25f32 * (blk as f32 + 1.0);
+        let kd = kernel_dot_block_i32(&pack_w_block(&wb), &pack_q8_block(&qb));
+        let od = oracle_dot_block_i32(&wb, &qb);
+        let ks = oracle_sum_i32(&qb);
+        kernel_acc = kernel_acc + kernel_block_term(xsk, dk, mk, kd, ks);
+        oracle_acc = oracle_acc + oracle_block_term(xsk, dk, mk, od, ks);
+        assert_eq!(kernel_acc.to_bits(), oracle_acc.to_bits(), "blk={blk}");
+    }
+}
+
+#[test]
+fn q4k_dp4a_outlier_sideband_exact_and_no_double_count() {
+    use super::exact::scalar::*;
+
+    // Non-finite / zero RMS guards must never classify lanes as outliers.
+    assert!(!is_outlier(100.0, 0.0));
+    assert!(!is_outlier(100.0, f32::NAN));
+    assert!(!is_outlier(100.0, f32::INFINITY));
+    assert!(!is_outlier(f32::NAN, 1.0));
+    assert!(!is_outlier(f32::INFINITY, 1.0));
+    assert!(is_outlier(12.0, 1.0));
+    assert!(!is_outlier(11.999_9, 1.0));
+
+    // Row of 512 lanes: mostly 1.0 with one 100.0 outlier at lane 7 of block 0.
+    // RMS ~= 4.53, ratio ~= 22 >= 12.
+    let mut row = [1.0f32; 512];
+    row[7] = 100.0;
+    let rms = row_rms(&row);
+    assert!(is_outlier(row[7], rms));
+    assert!(!is_outlier(row[6], rms));
+
+    let row_block: [f32; 32] = row[0..32].try_into().unwrap();
+    let row_q = quantize_block(&row_block, rms);
+    assert_eq!(row_q.outlier_mask, 1u32 << 7);
+    assert_eq!(
+        row_q.q[7], 0,
+        "outlier lane must be zeroed in quantized i8 path"
+    );
+    assert_eq!(
+        row_q.sum,
+        row_q.q.iter().sum::<i32>(),
+        "block sum must exclude outlier lane"
+    );
+    assert!(
+        row_q
+            .q
+            .iter()
+            .filter(|&&v| v != 0)
+            .all(|&v| (-127..=127).contains(&v))
+    );
+    // All normal lanes quantize to about +-127 because the outlier was excluded from amax.
+    assert!(row_q.q[0].abs() >= 120);
+
+    // Full signed nibble weights covering [-8, 7].
+    let mut w_signed = [0i32; 32];
+    let mut q_u4 = [0u32; 32];
+    for i in 0..32 {
+        let q = ((i * 11 + 5) % 16) as u32;
+        q_u4[i] = q;
+        w_signed[i] = signed_nibble(q);
+    }
+    let d = 0.015625f32;
+    let m = 0.000_488_281_25f32;
+    let x_scale = row_q.scale;
+    let dot_s = kernel_dot_block_i32(&pack_w_block(&w_signed), &pack_q8_block(&row_q.q));
+    let oracle_dot = oracle_dot_block_i32(&w_signed, &row_q.q);
+    assert_eq!(dot_s, oracle_dot);
+    let quant_term = kernel_block_term(x_scale, d, m, dot_s, row_q.sum);
+    assert_eq!(
+        quant_term.to_bits(),
+        oracle_block_term(x_scale, d, m, oracle_dot, oracle_sum_i32(&row_q.q)).to_bits()
+    );
+
+    // Sideband exactness: sparse FMA loop matches strict scalar oracle bit-for-bit.
+    let x_block: [f32; 32] = row[0..32].try_into().unwrap();
+    let side_kernel = kernel_outlier_block(quant_term, &x_block, &q_u4, d, m, row_q.outlier_mask);
+    let side_oracle = oracle_outlier_block(quant_term, &x_block, &q_u4, d, m, row_q.outlier_mask);
+    assert_eq!(side_kernel.to_bits(), side_oracle.to_bits());
+    let total = side_kernel;
+
+    // Zero double-counting: the quantized path contributes nothing for the outlier lane,
+    // so the full exact contribution is `quant_term + w_dequant(row7) * row[7]`.
+    let w_out = dequant_weight(q_u4[7], d, m);
+    let outlier_exact = w_out.mul_add(row[7], 0.0);
+    assert_eq!(total.to_bits(), (quant_term + outlier_exact).to_bits());
+    // If double-counting were attempted with a non-zero quantized outlier lane, it differs.
+    let double_count_probe = quant_term
+        + kernel_block_term(x_scale, d, m, signed_nibble(q_u4[7]) * 127, 127)
+        + outlier_exact;
+    assert_ne!(total.to_bits(), double_count_probe.to_bits());
+    // Sideband must be nonzero and material for a 100.0 outlier.
+    assert!((total - quant_term).abs() > 1.0);
+
+    // Non-finite and all-zero inputs produce clean zero masks / zero lanes.
+    let nan_block = [f32::NAN; 32];
+    let nan_q = quantize_block(&nan_block, 1.0);
+    assert_eq!(nan_q.outlier_mask, 0);
+    assert!(nan_q.q.iter().all(|&v| v == 0));
+    let zero_row = [0.0f32; 512];
+    let zero_rms = row_rms(&zero_row);
+    assert_eq!(zero_rms, 0.0);
+    let zero_block: [f32; 32] = zero_row[0..32].try_into().unwrap();
+    let zero_q = quantize_block(&zero_block, zero_rms);
+    assert_eq!(zero_q.outlier_mask, 0);
+    assert_eq!(zero_q.sum, 0);
+    assert_eq!(zero_q.scale, 0.0);
+}

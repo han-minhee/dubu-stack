@@ -463,8 +463,20 @@ fn q4k_dp4a_adaptive_gpu_outlier_accuracy() {
     let gx_qs_lo = dev.empty_u32(q_u32_len);
     let gx_sc_lo = dev.empty_f32(x_blocks);
     let gx_sums_lo = dev.empty_u32(x_blocks);
+    let gx_row_rms = dev.empty_f32(batch);
+    let gx_out_mask = dev.empty_u32(x_blocks);
     let q_cubes = (x_blocks as u32).div_ceil(128).max(1);
+    let rms_cubes = (batch as u32).div_ceil(128).max(1);
     unsafe {
+        compute_q4k_activation_row_rms_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rms_cubes, 1, 1),
+            CubeDim::new_1d(128),
+            gx.as_vec4_arg(),
+            gx_row_rms.as_arg(),
+            batch as u32,
+            cols as u32,
+        );
         quantize_f32_to_q8_1_adaptive_kernel::launch_unchecked(
             &dev.client,
             CubeCount::Static(q_cubes, 1, 1),
@@ -476,7 +488,10 @@ fn q4k_dp4a_adaptive_gpu_outlier_accuracy() {
             gx_qs_lo.as_vec4_arg(),
             gx_sc_lo.as_arg(),
             gx_sums_lo.as_arg(),
+            gx_row_rms.as_arg(),
+            gx_out_mask.as_arg(),
             x_blocks as u32,
+            cols as u32,
             6.25f32,
         );
     }
@@ -564,7 +579,7 @@ fn q4k_dp4a_adaptive_gpu_outlier_accuracy() {
             );
             gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel::launch_unchecked(
                 &dev.client,
-                count,
+                count.clone(),
                 CubeDim::new_1d(128),
                 g_qs.as_vec4_arg(),
                 g_sm.as_arg(),
@@ -574,6 +589,21 @@ fn q4k_dp4a_adaptive_gpu_outlier_accuracy() {
                 gx_qs_lo.as_vec4_arg(),
                 gx_sc_lo.as_arg(),
                 gx_sums_lo.as_arg(),
+                g_out_adapt.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                compact,
+            );
+            let side_cubes = ((batch * rows) as u32).div_ceil(128).max(1);
+            q4k_dp4a_outlier_sideband_kernel::launch_unchecked(
+                &dev.client,
+                CubeCount::Static(side_cubes, 1, 1),
+                CubeDim::new_1d(128),
+                g_qs.as_vec4_arg(),
+                g_sm.as_arg(),
+                gx.as_vec4_arg(),
+                gx_out_mask.as_arg(),
                 g_out_adapt.as_arg(),
                 batch as u32,
                 rows as u32,
