@@ -13,7 +13,7 @@
   - Adds square resolutions (`768x768`, `1024x1024`) alongside widescreen/portrait presets.
   - Supports `generate_audio: false` and the `fl2v-turbo-4step` LoRA (`"loras": [{"name": "fl2v-turbo-4step"}]`) for fast 360° orbits.
 
-This powers the end-to-end 3D asset workflow in `dubu-3d` (concept → clay base mesh, depth, normal → 360° FL2VA turntable → 24 views → mesh reconstruction → UV & texture baking).
+This powers the end-to-end 3D asset workflow in [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi 3d` and its **3D** WebUI workspace: concept → clay base mesh, depth, normal → 360° FL2VA turntable → 24 views → mesh reconstruction → UV & texture baking).
 
 ## 2. Native MiniMax H3 Engine (`dubu::research::models::diffusion`)
 

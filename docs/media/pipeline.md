@@ -1,6 +1,6 @@
 # Media, Audio & Video Pipeline
 
-`dubu-server::media` runs image, video, TTS, and STT orchestration in pure Rust inside `dubu serve --media` or `dubu cluster appliance` (`[media] enabled = true`).
+`dubu-server::media` runs image, video, TTS, and STT orchestration in pure Rust inside `dubu serve --media` or `dubu cluster appliance` (`[media] enabled = true`). For a complete browser UI covering media, ComfyUI/A1111/OpenAI-compatible backends, Realtime Voice, 3D Studio, and agent workflows, use [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`).
 
 ## Multiple ComfyUI workers
 
