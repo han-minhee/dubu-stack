@@ -182,49 +182,52 @@ pub fn exact_matrix_bytes(rows: usize, cols: usize, dt: DType) -> u64 {
             rows * (qs_u32 + sc_u32) * 4
         }
         DType::DQ4 => {
-            let pr = rows.div_ceil(4) * 4;
-            let bpr = cols / 32;
-            (pr * bpr * 4 + rows.div_ceil(4) * bpr) * 4
+            let rq = rows.div_ceil(4);
+            let pr = rq * 4;
+            let bpr = cols.div_ceil(32);
+            (pr * bpr * 4 + rq * bpr) * 4
         }
         DType::DQ2 => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 8 + rq * bpr) * 4
         }
         DType::DQ2_64 => {
             let rq = rows.div_ceil(4);
-            let bpr32 = cols / 32;
-            let bpr64 = cols / 64;
+            // Each 64-weight scale covers two packed 32-weight plane blocks, so the
+            // plane block count must round to even (2 per padded 64-weight block).
+            let bpr64 = cols.div_ceil(64);
+            let bpr32 = bpr64 * 2;
             (rq * bpr32 * 8 + rq * bpr64) * 4
         }
         DType::DQ3 => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 12 + rq * bpr) * 4
         }
         DType::DQ3X => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 13 + rq * 4 * crate::core::rowquad::SPQ3_LDLQ_OUTLIERS_PER_ROW) * 4
         }
         DType::DQ4R => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 18) * 4
         }
         DType::DQ5 => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 20 + rq * bpr) * 4
         }
         DType::DQ6 => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 24 + rq * bpr) * 4
         }
         DType::DQ8 => {
             let rq = rows.div_ceil(4);
-            let bpr = cols / 32;
+            let bpr = cols.div_ceil(32);
             (rq * bpr * 32 + rq * bpr) * 4
         }
         _ => dt.matrix_bytes(rows, cols).unwrap_or(rows * cols),
@@ -296,5 +299,88 @@ pub(super) fn is_dtype_valid_for_shape(dt: DType, rows: usize, cols: usize) -> b
         | DType::DQ8 => rows >= 4 && cols.is_multiple_of(32),
         DType::DQ2_64 => rows >= 4 && cols.is_multiple_of(64),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        quantize_u2_i8, quantize_u2_i8_64, quantize_u3_sliced, quantize_u8_h, quantize_uprog24,
+        quantize_uprog45, quantize_uprog46, quantize_ures24, quantize_uspq3_ldlq,
+    };
+
+    fn padded_weights(rows: usize, cols: usize) -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| {
+                let v = ((i * 17 + 3) % 29) as f32 - 14.0;
+                v * 0.01
+            })
+            .collect()
+    }
+
+    fn padded_cols(cols: usize, block: usize) -> usize {
+        cols.div_ceil(block) * block
+    }
+
+    #[test]
+    fn rowquad_exact_matrix_bytes_match_packed_sizes_on_non_multiple_columns() {
+        let rows = 5usize;
+        for &cols in &[33usize, 48, 65, 96] {
+            let cols32 = padded_cols(cols, 32);
+            let w32 = padded_weights(rows, cols32);
+            let check = |dt: DType, actual_words: usize| {
+                assert_eq!(
+                    exact_matrix_bytes(rows, cols, dt),
+                    (actual_words * 4) as u64,
+                    "dt={dt:?} rows={rows} cols={cols} padded_cols={cols32}"
+                );
+            };
+
+            check(
+                DType::DQ4,
+                quantize_uprog24(&w32, rows, cols32)
+                    .unwrap()
+                    .full_byte_len()
+                    / 4,
+            );
+            check(
+                DType::DQ2,
+                quantize_u2_i8(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+            check(
+                DType::DQ3,
+                quantize_u3_sliced(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+            check(
+                DType::DQ3X,
+                quantize_uspq3_ldlq(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+            check(
+                DType::DQ4R,
+                quantize_ures24(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+            check(
+                DType::DQ5,
+                quantize_uprog45(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+            check(
+                DType::DQ6,
+                quantize_uprog46(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+            check(
+                DType::DQ8,
+                quantize_u8_h(&w32, rows, cols32).unwrap().byte_len() / 4,
+            );
+
+            let cols64 = padded_cols(cols, 64);
+            let w64 = padded_weights(rows, cols64);
+            let actual_dq2_64 = quantize_u2_i8_64(&w64, rows, cols64).unwrap().byte_len();
+            assert_eq!(
+                exact_matrix_bytes(rows, cols, DType::DQ2_64),
+                actual_dq2_64 as u64,
+                "dt=DQ2_64 rows={rows} cols={cols} padded_cols={cols64}"
+            );
+        }
     }
 }

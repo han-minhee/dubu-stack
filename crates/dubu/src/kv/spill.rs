@@ -108,6 +108,67 @@ pub(super) fn cascade_key((lora_scope, block_hash): PrefixKey) -> u64 {
     }
 }
 
+fn cascade_contains_exact(
+    cascade: &TieredBlockCascade,
+    key_by_cascade: &HashMap<u64, PrefixKey>,
+    key: PrefixKey,
+) -> bool {
+    let ck = cascade_key(key);
+    key_by_cascade.get(&ck) == Some(&key) && cascade.contains(ck)
+}
+
+fn cascade_put_exact(
+    cascade: &TieredBlockCascade,
+    key_by_cascade: &mut HashMap<u64, PrefixKey>,
+    key: PrefixKey,
+    payload: Vec<u8>,
+) -> Result<bool> {
+    let ck = cascade_key(key);
+    if cascade.contains(ck) && key_by_cascade.get(&ck) != Some(&key) {
+        return Ok(false);
+    }
+    cascade
+        .put(ck, Arc::new(payload))
+        .map_err(|e| KvError::SpillIo(e.to_string()))?;
+    if cascade.contains(ck) {
+        key_by_cascade.insert(ck, key);
+    } else {
+        key_by_cascade.remove(&ck);
+    }
+    let live_blocks: usize = cascade
+        .stats()
+        .iter()
+        .map(|s| s.stored_blocks)
+        .fold(0usize, usize::saturating_add);
+    if key_by_cascade.len() > live_blocks.saturating_mul(2).saturating_add(64) {
+        key_by_cascade.retain(|&candidate, _| cascade.contains(candidate));
+    }
+    Ok(true)
+}
+
+fn cascade_take_exact(
+    cascade: &TieredBlockCascade,
+    key_by_cascade: &mut HashMap<u64, PrefixKey>,
+    key: PrefixKey,
+) -> Result<Option<Arc<Vec<u8>>>> {
+    let ck = cascade_key(key);
+    if key_by_cascade.get(&ck) != Some(&key) {
+        return Ok(None);
+    }
+    let payload = cascade
+        .get(ck)
+        .map_err(|e| KvError::SpillIo(e.to_string()))?;
+    let Some((_tier_idx, payload)) = payload else {
+        key_by_cascade.remove(&ck);
+        return Ok(None);
+    };
+    let _ = cascade
+        .remove(ck)
+        .map_err(|e| KvError::SpillIo(e.to_string()))?;
+    key_by_cascade.remove(&ck);
+    Ok(Some(payload))
+}
+
 /// Hint the OS that pages strictly inside `bytes` are cold and may be reclaimed without
 /// discarding contents. Returns the number of page-aligned bytes advised.
 pub(crate) fn advise_host_bytes_cold(bytes: &[u8]) -> u64 {
@@ -809,6 +870,7 @@ pub(super) fn build_layer_layouts(
 
 pub(super) struct KvTieredSpillStore {
     pub(super) cascade: TieredBlockCascade,
+    pub(super) key_by_cascade: HashMap<u64, PrefixKey>,
     pub(super) page_cache_ctrl: PageCacheBudgetController,
     pub(super) layouts: Vec<LayerBlockLayout>,
     pub(super) record_bytes: usize,
@@ -851,6 +913,7 @@ impl KvTieredSpillStore {
         let staging_buf = dev.empty_u32(total_words.max(1));
         Ok(Some(Self {
             cascade,
+            key_by_cascade: HashMap::new(),
             page_cache_ctrl: PageCacheBudgetController::default(),
             layouts,
             record_bytes,
@@ -917,7 +980,7 @@ impl KvSpillBackend {
     pub(super) fn contains_key(&self, key: PrefixKey) -> bool {
         match self {
             Self::SingleSsd(s) => s.contains_key(key),
-            Self::Tiered(t) => t.cascade.contains(cascade_key(key)),
+            Self::Tiered(t) => cascade_contains_exact(&t.cascade, &t.key_by_cascade, key),
         }
     }
 
@@ -1008,16 +1071,14 @@ impl KvSpillBackend {
                     .iter()
                     .map(|s| s.tbw_suppressed_puts)
                     .sum();
-                t.cascade
-                    .put(cascade_key(key), Arc::new(payload))
-                    .map_err(|e| KvError::SpillIo(e.to_string()))?;
+                let accepted = cascade_put_exact(&t.cascade, &mut t.key_by_cascade, key, payload)?;
                 let after: u64 = t
                     .cascade
                     .stats()
                     .iter()
                     .map(|s| s.tbw_suppressed_puts)
                     .sum();
-                Ok(after == before)
+                Ok(accepted && after == before)
             }
         }
     }
@@ -1140,16 +1201,9 @@ impl KvSpillBackend {
                 let layouts = store.layouts.clone();
                 let record_bytes = store.record_bytes;
                 for &k in keys {
-                    let ck = cascade_key(k);
-                    if let Some((_tier_idx, payload)) = store
-                        .cascade
-                        .get(ck)
-                        .map_err(|e| KvError::SpillIo(e.to_string()))?
+                    if let Some(payload) =
+                        cascade_take_exact(&store.cascade, &mut store.key_by_cascade, k)?
                     {
-                        let _ = store
-                            .cascade
-                            .remove(ck)
-                            .map_err(|e| KvError::SpillIo(e.to_string()))?;
                         restored_payloads.insert(k, payload);
                     }
                 }
@@ -1249,5 +1303,71 @@ mod tests {
             );
         }
         assert!(validate_write_payload_len(64, 64).is_ok());
+    }
+
+    fn collide_block_hash_for_scope_one(target_block_hash: u64) -> u64 {
+        // cascade_key((0, h)) == h; invert cascade_key((1, h2)) == target.
+        let scope_mix = (1u64 ^ 0x9e37_79b9_7f4a_7c15u64).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+        (target_block_hash ^ scope_mix).rotate_right(17)
+    }
+
+    #[test]
+    fn tiered_cascade_collision_is_scope_safe() {
+        let tier = SpillTierConfig {
+            id: "ram".to_owned(),
+            kind: crate::core::SpillTierKind::SlowRam,
+            access: Some(crate::core::SpillAccessPath::BufferedFileIo),
+            capacity_gib: Some(1.0 / 1024.0),
+            bandwidth_gbs: None,
+            latency_us: None,
+            path: None,
+            cache_mb: None,
+            io_threads: None,
+            direct_io: None,
+            daily_tbw_budget_gb: None,
+            enabled: Some(true),
+        };
+        let cascade = TieredBlockCascade::new(
+            vec![Box::new(crate::core::RamLruChannel::new(&tier, 1 << 20))],
+            PromotionPolicy::None,
+        );
+
+        let k1: PrefixKey = (0, 0x1234_5678_9abc_def0);
+        let k2: PrefixKey = (1, collide_block_hash_for_scope_one(k1.1));
+        assert_ne!(k1, k2);
+        assert_eq!(cascade_key(k1), cascade_key(k2));
+
+        let mut key_by_cascade = HashMap::new();
+        let p1 = vec![0xA1u8; 64];
+        let p2 = vec![0xB2u8; 64];
+
+        assert!(cascade_put_exact(&cascade, &mut key_by_cascade, k1, p1.clone()).unwrap());
+        assert!(cascade_contains_exact(&cascade, &key_by_cascade, k1));
+        assert!(!cascade_contains_exact(&cascade, &key_by_cascade, k2));
+
+        // Colliding scope cannot overwrite or alias the existing owner.
+        assert!(!cascade_put_exact(&cascade, &mut key_by_cascade, k2, p2.clone()).unwrap());
+        assert!(
+            cascade_take_exact(&cascade, &mut key_by_cascade, k2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(cascade_contains_exact(&cascade, &key_by_cascade, k1));
+
+        let restored_k1 = cascade_take_exact(&cascade, &mut key_by_cascade, k1)
+            .unwrap()
+            .expect("owner payload must remain intact");
+        assert_eq!(*restored_k1, p1);
+        assert!(!cascade.contains(cascade_key(k1)));
+        assert!(!cascade_contains_exact(&cascade, &key_by_cascade, k1));
+
+        // Once the owner is removed, the freed cascade slot can be reused safely.
+        assert!(cascade_put_exact(&cascade, &mut key_by_cascade, k2, p2.clone()).unwrap());
+        assert!(cascade_contains_exact(&cascade, &key_by_cascade, k2));
+        assert!(!cascade_contains_exact(&cascade, &key_by_cascade, k1));
+        let restored_k2 = cascade_take_exact(&cascade, &mut key_by_cascade, k2)
+            .unwrap()
+            .expect("reused slot must leak only its own scope");
+        assert_eq!(*restored_k2, p2);
     }
 }
