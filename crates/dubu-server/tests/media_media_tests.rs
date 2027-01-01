@@ -1751,3 +1751,154 @@ async fn comfyui_mode_bypasses_native_and_native_mode_errors_without_backend() {
     assert_eq!(err["error"]["code"], json!("native_backend_unavailable"));
     native_svc.shutdown();
 }
+
+#[cfg(all(
+    feature = "model-tinyasr",
+    feature = "model-groova-music",
+    feature = "model-drama3",
+    feature = "model-dreamlite2"
+))]
+#[tokio::test]
+async fn real_native_dubu_models_engines_serve_over_http_without_comfyui() {
+    use dubu_models::models::audio::drama3::{
+        Drama3AudioDecoderMtp, Drama3CodecConfig, Drama3CodecDecoder, Drama3Config,
+        Drama3TextBackbone,
+    };
+    use dubu_models::models::audio::groova_music::{
+        GroovaFlowHead, GroovaMusicConfig, GroovaMusicProducer, MsvaeBigVganConfig,
+        MsvaeBigVganDecoder,
+    };
+    use dubu_models::models::audio::tinyasr::{
+        TinyAsrArch, TinyAsrConfig, TinyAsrDecoder, TinyAsrEncoder,
+    };
+    use dubu_models::models::diffusion::dreamlite2::{
+        DreamLite2Config, DreamLite2HostModel, Taef2Config, Taef2HostModel,
+    };
+    use dubu_server::media::{
+        Drama3NativeBackend, DreamLite2NativeBackend, GroovaMusicNativeBackend,
+        TinyAsrNativeBackend,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = catalog_media_dir();
+    let cfg = MediaConfig::native_only(
+        tmp.path().join("state"),
+        media_dir.join("models.json"),
+        media_dir.join("workflows"),
+    );
+    let svc = MediaService::new(cfg, None, None).unwrap();
+
+    let asr_cfg = TinyAsrConfig::tiny_for_test(TinyAsrArch::Zipformer2);
+    svc.register_backend(Arc::new(TinyAsrNativeBackend::new(
+        Arc::new(TinyAsrEncoder::new_synthetic(asr_cfg.clone(), 1)),
+        Arc::new(TinyAsrDecoder::new_synthetic(asr_cfg, 2)),
+        Arc::new(vec!["<blk>".into(), "hello".into(), "dubu".into()]),
+    )));
+
+    let groova_cfg = GroovaMusicConfig::tiny_for_test();
+    svc.register_backend(Arc::new(GroovaMusicNativeBackend::new(
+        Arc::new(GroovaMusicProducer::new_synthetic(groova_cfg.clone(), 11)),
+        Arc::new(GroovaFlowHead::new_synthetic(groova_cfg, 22)),
+        Arc::new(MsvaeBigVganDecoder::new_synthetic(
+            MsvaeBigVganConfig::tiny_for_test(),
+            33,
+        )),
+        48_000,
+        4,
+    )));
+
+    let drama_cfg = Drama3Config::tiny_for_test();
+    svc.register_backend(Arc::new(Drama3NativeBackend::new(
+        Arc::new(Drama3TextBackbone::new_synthetic(drama_cfg.clone(), 55)),
+        Arc::new(Drama3AudioDecoderMtp::new_synthetic(drama_cfg, 66)),
+        Arc::new(Drama3CodecDecoder::new_synthetic(
+            Drama3CodecConfig::tiny_for_test(),
+            77,
+        )),
+        44_100,
+        3,
+    )));
+
+    svc.register_backend(Arc::new(DreamLite2NativeBackend::new(
+        Arc::new(DreamLite2HostModel::new_synthetic(
+            DreamLite2Config::tiny_for_test(),
+            42,
+        )),
+        Arc::new(Taef2HostModel::new_synthetic(
+            Taef2Config::tiny_for_test(),
+            7,
+        )),
+        4,
+        4,
+    )));
+
+    let addr = spawn_media_router(Arc::clone(&svc)).await;
+
+    // TinyASR STT
+    let wav_in = pcm16_to_wav(&vec![0u8; 3200], 16_000, 1);
+    let stt_req = serde_json::to_vec(&json!({
+        "model": "tinyasr",
+        "audio_b64": BASE64.encode(&wav_in),
+        "filename": "tone.wav",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/audio/transcriptions",
+        None,
+        Some(&stt_req),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let stt_json: Value = serde_json::from_slice(&body).unwrap();
+    assert!(stt_json.get("text").and_then(Value::as_str).is_some());
+
+    // Groova-Music
+    let music_req = serde_json::to_vec(&json!({
+        "model": "groova-music",
+        "prompt": "calm synth pad",
+        "steps": 2,
+        "response_format": "wav",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(addr, "POST", "/v1/audio/music", None, Some(&music_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let (sr, ch, _bps) = parse_wav_header(&body).unwrap();
+    assert_eq!(sr, 48_000);
+    assert_eq!(ch, 2);
+
+    // Drama-3 TTS
+    let tts_req = serde_json::to_vec(&json!({
+        "model": "drama-3",
+        "input": "<|speaker:0|> hello native speech",
+        "response_format": "wav",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(addr, "POST", "/v1/audio/speech", None, Some(&tts_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let (sr, ch, _bps) = parse_wav_header(&body).unwrap();
+    assert_eq!(sr, 44_100);
+    assert_eq!(ch, 1);
+
+    // DreamLite2 Image
+    let img_req = serde_json::to_vec(&json!({
+        "model": "dreamlite2-mobile",
+        "prompt": "minimal ceramic lamp",
+        "steps": 2,
+        "seed": 9,
+    }))
+    .unwrap();
+    let (st, _hdr, body) =
+        raw_http(addr, "POST", "/v1/images/generations", None, Some(&img_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let img_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(img_json["data"][0]["backend"], json!("native-dreamlite2"));
+    let png = BASE64
+        .decode(img_json["data"][0]["b64_json"].as_str().unwrap())
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png.windows(4).any(|w| w == b"IHDR"));
+    assert!(png.windows(4).any(|w| w == b"IEND"));
+    svc.shutdown();
+}

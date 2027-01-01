@@ -7,6 +7,7 @@ pub mod errors;
 pub mod jobs;
 pub mod models;
 pub mod native;
+pub mod native_engines;
 pub mod router;
 pub mod service;
 pub mod speed;
@@ -32,6 +33,14 @@ pub use models::{
     verify_model_root,
 };
 pub use native::{NativeCompiledModel, NativeMediaBackend, compiled_native_models};
+#[cfg(feature = "model-drama3")]
+pub use native_engines::Drama3NativeBackend;
+#[cfg(feature = "model-dreamlite2")]
+pub use native_engines::DreamLite2NativeBackend;
+#[cfg(feature = "model-groova-music")]
+pub use native_engines::GroovaMusicNativeBackend;
+#[cfg(feature = "model-tinyasr")]
+pub use native_engines::TinyAsrNativeBackend;
 pub use router::{build_router, handle_with_state};
 pub use service::{AdmissionHook, MediaConfig, MediaService, YieldHook, is_hex64};
 pub use speed::{
