@@ -18,4 +18,5 @@ pub const HIPRTC_KERNEL_SRC: &str = concat!(
     include_str!("src/14_cdna_mfma.hip"),
     include_str!("src/15_deltanet_b1.hip"),
     include_str!("src/16_xdna_bfp16.hip"),
+    include_str!("src/17_w4a4_arcquant.hip"),
 );
