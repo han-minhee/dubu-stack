@@ -2,13 +2,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use dubu::tooling::catalog::{ModelRegistry, Paths};
-use dubu::tooling::core::{DubuConfig, NpuCapability};
-use dubu::tooling::dist::{DistConfig, ParallelMode};
-use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams};
-use dubu::tooling::kernels::Device;
-use dubu::tooling::kv::KvDType;
-use dubu::tooling::models::LoadOptions;
+use dubu_catalog::catalog::{ModelRegistry, Paths};
+use dubu_core::core::{DubuConfig, NpuCapability};
+use dubu_dist::dist::{DistConfig, ParallelMode};
+use dubu_engine::engine::{Engine, EngineConfig, GenerateParams};
+use dubu_kernels::kernels::Device;
+use dubu_kv::kv::KvDType;
+use dubu_models::models::LoadOptions;
 use dubu_server::auth::read_secret_file;
 use dubu_server::media::{MediaConfig, MediaService};
 use dubu_server::{CatalogModel, MediaUpstream, ModelRole, ServerDefaults, ServerState};
@@ -114,8 +114,8 @@ fn wire_server_integrations(
 
     #[cfg(target_os = "linux")]
     if stack.admission.enabled {
-        let render = dubu::tooling::core::host::linux::render_path(&stack.media.render_device)?;
-        let limits = dubu::tooling::core::AdmissionLimits {
+        let render = dubu_core::core::host::linux::render_path(&stack.media.render_device)?;
+        let limits = dubu_core::core::AdmissionLimits {
             reserve_bytes: stack
                 .admission
                 .os_reserve_gib
@@ -123,16 +123,16 @@ fn wire_server_integrations(
             max_junction_c: stack.admission.max_junction_c,
         };
         let hook =
-            Arc::new(move || {
-                match dubu::tooling::core::host::linux::sample_memory_snapshot(&render) {
-                    Ok(snap) => dubu::tooling::core::evaluate_admission(&snap, &limits, 0),
-                    Err(err) => dubu::tooling::core::AdmissionDecision::Denied {
+            Arc::new(
+                move || match dubu_core::core::host::linux::sample_memory_snapshot(&render) {
+                    Ok(snap) => dubu_core::core::evaluate_admission(&snap, &limits, 0),
+                    Err(err) => dubu_core::core::AdmissionDecision::Denied {
                         code: "telemetry_unavailable",
                         reason: err.to_string(),
                         retry_after_s: 5,
                     },
-                }
-            });
+                },
+            );
         state = state.with_admission(hook, stack.admission.coordination_file.clone());
     }
 
@@ -153,8 +153,8 @@ fn apply_model_preset(
     KvDType,
     bool,
     String,
-    dubu::tooling::core::SsdOffloadConfig,
-    dubu::tooling::core::NpuOffloadConfig,
+    dubu_core::core::SsdOffloadConfig,
+    dubu_core::core::NpuOffloadConfig,
     ModelRole,
 ) {
     let mut ctx = default_ctx;
@@ -221,7 +221,7 @@ pub(crate) fn build_local_server_state(
     kv_dt: KvDType,
     repack_soa: bool,
     lazy: bool,
-    loras: Vec<dubu::tooling::engine::LoraLoadSpec>,
+    loras: Vec<dubu_engine::engine::LoraLoadSpec>,
     server_defaults: ServerDefaults,
     dist_cfg: &DistConfig,
 ) -> Result<Option<ServerState>> {
@@ -293,7 +293,7 @@ pub(crate) fn build_local_server_state(
     {
         return Ok(None);
     }
-    if engine.model.config.arch == dubu::tooling::models::ModelArch::MiniMaxM3 {
+    if engine.model.config.arch == dubu_models::models::ModelArch::MiniMaxM3 {
         let warmup_params = GenerateParams {
             max_tokens: 2,
             temperature: 0.0,
@@ -378,7 +378,7 @@ pub(crate) async fn cmd_serve(
     repack_soa: bool,
     lazy: bool,
     enable_media: bool,
-    lora_specs: Vec<dubu::tooling::engine::LoraLoadSpec>,
+    lora_specs: Vec<dubu_engine::engine::LoraLoadSpec>,
     server_defaults: ServerDefaults,
     dist_cfg: DistConfig,
 ) -> Result<()> {

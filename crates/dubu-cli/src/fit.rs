@@ -1,16 +1,16 @@
 use std::path::Path;
 
 #[cfg(test)]
-pub(crate) use dubu::tooling::catalog::fit::assess_model;
-pub(crate) use dubu::tooling::catalog::fit::{
+pub(crate) use dubu_catalog::catalog::fit::assess_model;
+pub(crate) use dubu_catalog::catalog::fit::{
     FitVerdict, HardwareSnapshot, LiveModelRef, ModelAssessment, TierSnapshot, assess_catalog,
     infer_size_tier,
 };
-use dubu::tooling::catalog::{
+use dubu_catalog::catalog::{
     CatalogModelEntry, Paths, hub::discover_catalog, resolve_selected_hub,
 };
-use dubu::tooling::core::{DubuConfig, MemoryBudget, MemoryTopology, apply_memory_config_to_graph};
-use dubu::tooling::kernels::{BackendPreference, Device};
+use dubu_core::core::{DubuConfig, MemoryBudget, MemoryTopology, apply_memory_config_to_graph};
+use dubu_kernels::kernels::{BackendPreference, Device};
 
 use crate::server_client::LiveModelInfo;
 
@@ -48,9 +48,9 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> Hardw
         ),
     };
 
-    let npu = dubu::tooling::npu::probe_npu();
-    let npu_deps = dubu::tooling::npu::check_npu_dependencies();
-    let usb4_links = dubu::tooling::dist::net::discover_usb4_interfaces().len();
+    let npu = dubu_npu::npu::probe_npu();
+    let npu_deps = dubu_npu::npu::check_npu_dependencies();
+    let usb4_links = dubu_dist::dist::net::discover_usb4_interfaces().len();
     let mut stack = DubuConfig::default();
     let paths = Paths::resolve();
     if paths.config_path.is_file()
@@ -60,7 +60,7 @@ pub(crate) fn probe_hardware_snapshot_with_device(dev: Option<&Device>) -> Hardw
     }
     let mut graph = dev
         .map(Device::resource_graph)
-        .unwrap_or_else(dubu::tooling::topo::discover_host_graph);
+        .unwrap_or_else(dubu_core::topo::discover_host_graph);
     let _ = apply_memory_config_to_graph(&mut graph, &stack.memory, &stack.ssd);
     let memory_tiers: Vec<TierSnapshot> = graph
         .backing_groups

@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::serving::{ChatMessage, GenerateParams, KvCompactionMode, TokenEvent};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use dubu::serving::{ChatMessage, GenerateParams, KvCompactionMode, TokenEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -155,7 +155,7 @@ pub(crate) async fn apply_template_handler(
 }
 
 pub(crate) fn format_fim_prompt_from_engine(
-    engine: &dubu::serving::Engine,
+    engine: &crate::serving::Engine,
     prefix: &str,
     suffix: &str,
 ) -> String {
@@ -284,7 +284,7 @@ pub(crate) async fn infill_handler(
     if req.stream {
         let (tx, mut rx) = mpsc::unbounded_channel::<TokenEvent>();
         let (stats_tx, stats_rx) = tokio::sync::oneshot::channel::<
-            std::result::Result<dubu::serving::GenerationStats, String>,
+            std::result::Result<crate::serving::GenerationStats, String>,
         >();
         let (ev_tx, ev_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -520,7 +520,7 @@ pub(crate) async fn props_handler(State(state): State<Arc<ServerState>>) -> Json
             "supports_prefix_cache": true,
             "supports_compaction": true,
         },
-        "webui_enabled": crate::webui::webui_enabled(),
+        "webui_enabled": false,
         "sleep_idle_seconds": crate::idle::sleep_idle_ttl_from_env().map(|d| d.as_secs()),
         "models": models,
     }))

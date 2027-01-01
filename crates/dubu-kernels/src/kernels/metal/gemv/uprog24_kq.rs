@@ -1,0 +1,512 @@
+use super::*;
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_uprog24_rowpair_u4_f4_metal_kernel(
+    plane_hi: &[Vector<u32, Const<4>>],
+    plane_lo: &[Vector<u32, Const<4>>],
+    scales: &[Vector<u32, Const<2>>],
+    x_rot: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let rp = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = rp * 2usize;
+    let row1 = row0 + 1usize;
+    let rq = row0 / 4usize;
+    let sc_sh0 = ((row0 & 3usize) * 8usize) as u32;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let pairs_per_row = cols_u / 64usize;
+
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+
+    if row1 < rows_u {
+        let r0_off = row0 * pairs_per_row;
+        let r1_off = row1 * pairs_per_row;
+        let sc_row = rq * pairs_per_row;
+
+        let mut p_idx = lane;
+        while p_idx < pairs_per_row {
+            let sc_pair = scales[sc_row + p_idx];
+            let hv0 = plane_hi[r0_off + p_idx];
+            let lv0 = plane_lo[r0_off + p_idx];
+            let hv1 = plane_hi[r1_off + p_idx];
+            let lv1 = plane_lo[r1_off + p_idx];
+
+            #[unroll]
+            for blk_in_pair in 0..2usize {
+                let s_word = sc_pair.extract(blk_in_pair) >> sc_sh0;
+                let s0 = unpack_ue5m3(s_word);
+                let s1 = unpack_ue5m3(s_word >> 8u32);
+
+                let mut d0 = 0.0f32;
+                let mut d1 = 0.0f32;
+                let mut sum_x_v = Vector::<f32, Const<4>>::new(0.0f32);
+
+                #[unroll]
+                for half in 0..2usize {
+                    let w_idx = blk_in_pair * 2usize + half;
+                    let h0 = hv0.extract(w_idx);
+                    let l0 = lv0.extract(w_idx);
+                    let h1 = hv1.extract(w_idx);
+                    let l1 = lv1.extract(w_idx);
+                    let xb = (p_idx * 2usize + blk_in_pair) * 8usize + half * 4usize;
+
+                    #[unroll]
+                    for k4 in 0..4usize {
+                        let xv = x_rot[xb + k4];
+                        sum_x_v = sum_x_v + xv;
+                        let sh8 = (k4 * 8usize) as u32;
+                        d0 = uprog24_dot4_scalar(h0 >> sh8, l0 >> sh8, xv, d0);
+                        d1 = uprog24_dot4_scalar(h1 >> sh8, l1 >> sh8, xv, d1);
+                    }
+                }
+
+                let bias = 7.5f32 * hsum_vec4(sum_x_v);
+                a0 = fma(s0, d0 - bias, a0);
+                a1 = fma(s1, d1 - bias, a1);
+            }
+            p_idx += stride;
+        }
+    }
+
+    let r0 = plane_sum(a0);
+    let r1 = plane_sum(a1);
+    if UNIT_POS_PLANE == 0u32 && row1 < rows_u {
+        out[row0] = r0;
+        out[row1] = r1;
+    }
+}
+
+/// Launch the 128-bit `uint4`/`float4` dual-row Metal `U_PROG24` decode GEMV when eligible.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemv_uprog24_metal_u4_f4(
+    dev: &Device,
+    plane_hi: &GpuBuffer,
+    plane_lo: &GpuBuffer,
+    scales: &GpuBuffer,
+    x_rot: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if dev.profile.backend_name != "metal-native"
+        || !rows.is_multiple_of(2)
+        || !cols.is_multiple_of(64)
+        || !plane_hi.len.is_multiple_of(4)
+        || !plane_lo.len.is_multiple_of(4)
+        || !scales.len.is_multiple_of(2)
+        || !x_rot.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    static CFG: std::sync::OnceLock<(bool, Option<u32>)> = std::sync::OnceLock::new();
+    let (enabled, cdim_override) = *CFG.get_or_init(|| {
+        let off = matches!(
+            std::env::var("DUBU_METAL_UPROG_U4")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0") | Some("off")
+        );
+        let rpp_is_4 = matches!(
+            std::env::var("DUBU_METAL_UPROG_RPP")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("4")
+        );
+        let c = std::env::var("DUBU_METAL_UPROG_CDIM")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| matches!(v, 64 | 128 | 256 | 512));
+        (!off && !rpp_is_4, c)
+    });
+    if !enabled {
+        return false;
+    }
+    let cdim = metal_gemv_cdim_for_tier(
+        rows,
+        dev.profile.estimated_bandwidth_gbs,
+        dev.profile.last_level_cache_bytes,
+        cdim_override,
+    );
+    let (cube_dim, cubes_x, cubes_y) = rq_grid_cdim(dev, rows / 2, cdim);
+    unsafe {
+        gemv_uprog24_rowpair_u4_f4_metal_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            plane_hi.as_vec4_arg(),
+            plane_lo.as_vec4_arg(),
+            scales.as_vec2_arg(),
+            x_rot.as_vec4_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+/// Apple Silicon `metal-native` dual-row-per-simdgroup `Q6_K` SoA decode GEMV (`B=1`).
+///
+/// Uses 128-bit `uint4` (`ql`), 64-bit `uint2` (`qh`), and 128-bit `float4` (`x`) loads shared
+/// across 2 output rows per simdgroup, halving activation bandwidth and `qh` load instructions
+/// relative to scalar-`qh` `rpp=1`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q6k_soa_rowpair_vec4_metal_kernel(
+    ql: &[Vector<u32, Const<4>>],
+    qh: &[Vector<u32, Const<2>>],
+    scales: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] compact: bool,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let rp = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = rp * 2usize;
+    let row1 = row0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 256usize;
+    let v_end = blocks_per_row * 8usize;
+    let sc_row = blocks_per_row * if compact { 5usize } else { 8usize };
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+
+    if has_r0 {
+        let r0_v = row0 * v_end;
+        let r1_v = select(has_r1, row1 * v_end, r0_v);
+        let r0_sc = row0 * sc_row;
+        let r1_sc = select(has_r1, row1 * sc_row, r0_sc);
+
+        let mut v_idx = lane;
+        while v_idx < v_end {
+            let (s0_a, s1_a) = if compact {
+                unpack_q6k_compact_pair(scales, r0_sc + (v_idx >> 3usize) * 5usize, v_idx & 7usize)
+            } else {
+                let sc = scales[r0_sc + v_idx];
+                (unpack_f16_lo(sc), unpack_f16_hi(sc))
+            };
+            let (s0_b, s1_b) = if compact {
+                unpack_q6k_compact_pair(scales, r1_sc + (v_idx >> 3usize) * 5usize, v_idx & 7usize)
+            } else {
+                let sc = scales[r1_sc + v_idx];
+                (unpack_f16_lo(sc), unpack_f16_hi(sc))
+            };
+
+            let ql_a = ql[r0_v + v_idx];
+            let qh_a = qh[r0_v + v_idx];
+            let ql_b = ql[r1_v + v_idx];
+            let qh_b = qh[r1_v + v_idx];
+            let xv_base = v_idx * 8usize;
+
+            #[unroll]
+            for half in 0..2usize {
+                let da = select(half == 0usize, s0_a, s1_a);
+                let db = select(half == 0usize, s0_b, s1_b);
+                let hwa = qh_a.extract(half);
+                let hwb = qh_b.extract(half);
+                let mut x_sum = 0.0f32;
+                let mut qda = 0.0f32;
+                let mut qdb = 0.0f32;
+
+                #[unroll]
+                for sub in 0..2usize {
+                    let wi = half * 2usize + sub;
+                    let lwa = ql_a.extract(wi);
+                    let lwb = ql_b.extract(wi);
+                    let xv0 = x[xv_base + wi * 2usize];
+                    let xv1 = x[xv_base + wi * 2usize + 1usize];
+
+                    #[unroll]
+                    for ni in 0..4usize {
+                        let xf = xv0.extract(ni);
+                        x_sum += xf;
+                        let sh4 = (ni * 4usize) as u32;
+                        let sh2 = ((sub * 8usize + ni) * 2usize) as u32;
+                        let qa = ((lwa >> sh4) & 0x0Fu32) | (((hwa >> sh2) & 3u32) << 4u32);
+                        let qb = ((lwb >> sh4) & 0x0Fu32) | (((hwb >> sh2) & 3u32) << 4u32);
+                        qda = fma(f32::cast_from(qa), xf, qda);
+                        qdb = fma(f32::cast_from(qb), xf, qdb);
+                    }
+                    #[unroll]
+                    for ni in 0..4usize {
+                        let xf = xv1.extract(ni);
+                        x_sum += xf;
+                        let sh4 = ((ni + 4usize) * 4usize) as u32;
+                        let sh2 = ((sub * 8usize + ni + 4usize) * 2usize) as u32;
+                        let qa = ((lwa >> sh4) & 0x0Fu32) | (((hwa >> sh2) & 3u32) << 4u32);
+                        let qb = ((lwb >> sh4) & 0x0Fu32) | (((hwb >> sh2) & 3u32) << 4u32);
+                        qda = fma(f32::cast_from(qa), xf, qda);
+                        qdb = fma(f32::cast_from(qb), xf, qdb);
+                    }
+                }
+                let bias = 32.0f32 * x_sum;
+                acc0 = fma(da, qda - bias, acc0);
+                acc1 = fma(db, qdb - bias, acc1);
+            }
+            v_idx += stride;
+        }
+    }
+
+    let r0 = plane_sum(acc0);
+    let r1 = plane_sum(acc1);
+    if UNIT_POS_PLANE == 0u32 {
+        if has_r0 {
+            out[row0] = r0;
+        }
+        if has_r1 {
+            out[row1] = r1;
+        }
+    }
+}
+
+/// Launch the dual-row `uint4`/`uint2`/`float4` Metal `Q6_K` SoA decode GEMV.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemv_q6k_metal_rowpair(
+    dev: &Device,
+    ql: &GpuBuffer,
+    qh: &GpuBuffer,
+    scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    compact: bool,
+) -> bool {
+    if dev.profile.backend_name != "metal-native"
+        || rows < 32
+        || cols < 256
+        || !cols.is_multiple_of(256)
+        || !ql.len.is_multiple_of(4)
+        || !qh.len.is_multiple_of(2)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let cdim_override = std::env::var("DUBU_METAL_Q6K_CDIM")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| matches!(v, 64 | 128 | 256 | 512));
+    let cdim = metal_gemv_cdim_for_tier(
+        rows,
+        dev.profile.estimated_bandwidth_gbs,
+        dev.profile.last_level_cache_bytes,
+        cdim_override,
+    );
+    let (cube_dim, cubes_x, cubes_y) = metal_gemv_grid_rpp(dev, rows, cdim, 2);
+    unsafe {
+        gemv_q6k_soa_rowpair_vec4_metal_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            ql.as_vec4_arg(),
+            qh.as_vec2_arg(),
+            scales.as_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+            compact,
+        );
+    }
+    dev.record_launch();
+    true
+}
+
+/// Apple Silicon `metal-native` dual-row-per-simdgroup `Q4_K` SoA decode GEMV (`B=1`).
+///
+/// Shares 128-bit `float4` activation loads across 2 rows per simdgroup with 128-bit `uint4`
+/// weight loads and branchless `u4_to_f32_magic` FMA accumulation (both compact 148 B and
+/// legacy 160 B scale layouts).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q4k_soa_rowpair_vec4_metal_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    cubes_x: u32,
+    #[comptime] compact: bool,
+) {
+    let n_planes = CUBE_DIM_X / PLANE_DIM;
+    let rp = ((CUBE_POS_Y * cubes_x + CUBE_POS_X) * n_planes + PLANE_POS) as usize;
+    let row0 = rp * 2usize;
+    let row1 = row0 + 1usize;
+    let lane = UNIT_POS_PLANE as usize;
+    let stride = PLANE_DIM as usize;
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let blocks_per_row = cols_u / 256usize;
+    let v_end = blocks_per_row * 8usize;
+    let sm_stride = if compact { 5usize } else { 8usize };
+    let sm_row = blocks_per_row * sm_stride;
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let has_r0 = row0 < rows_u;
+    let has_r1 = row1 < rows_u;
+
+    if has_r0 {
+        let rq0 = row0 * v_end;
+        let rq1 = select(has_r1, row1 * v_end, rq0);
+        let rsm0 = row0 * sm_row;
+        let rsm1 = select(has_r1, row1 * sm_row, rsm0);
+
+        let mut v_idx = lane;
+        while v_idx < v_end {
+            let b_idx = v_idx >> 3usize;
+            let local_v = v_idx & 7usize;
+            let chunk = local_v >> 1usize;
+            let half = local_v & 1usize;
+            let xv_base = b_idx * 64usize + chunk * 16usize + half * 4usize;
+
+            let (d1_a, m1_a, d2_a, m2_a) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm0 + b_idx * 5usize, chunk)
+            } else {
+                let sm0 = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize];
+                let sm1 = scales_mins[rsm0 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0),
+                    unpack_f16_hi(sm0),
+                    unpack_f16_lo(sm1),
+                    unpack_f16_hi(sm1),
+                )
+            };
+            let (d1_b, m1_b, d2_b, m2_b) = if compact {
+                unpack_q4k_compact_chunk(scales_mins, rsm1 + b_idx * 5usize, chunk)
+            } else {
+                let sm0 = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize];
+                let sm1 = scales_mins[rsm1 + b_idx * 8usize + chunk * 2usize + 1usize];
+                (
+                    unpack_f16_lo(sm0),
+                    unpack_f16_hi(sm0),
+                    unpack_f16_lo(sm1),
+                    unpack_f16_hi(sm1),
+                )
+            };
+
+            let qv_a = qs[rq0 + v_idx];
+            let qv_b = qs[rq1 + v_idx];
+
+            let mut x_lo_sum_v = Vector::<f32, Const<4>>::new(0.0f32);
+            let mut x_hi_sum_v = Vector::<f32, Const<4>>::new(0.0f32);
+            let mut qd0_lo = 0.0f32;
+            let mut qd0_hi = 0.0f32;
+            let mut qd1_lo = 0.0f32;
+            let mut qd1_hi = 0.0f32;
+
+            #[unroll]
+            for wi in 0..4usize {
+                let xlo = x[xv_base + wi];
+                let xhi = x[xv_base + 8usize + wi];
+                x_lo_sum_v = x_lo_sum_v + xlo;
+                x_hi_sum_v = x_hi_sum_v + xhi;
+                let qa = qv_a.extract(wi);
+                let qb = qv_b.extract(wi);
+
+                #[unroll]
+                for bi in 0..4usize {
+                    let sh = (bi * 8usize) as u32;
+                    let xl = xlo.extract(bi);
+                    let xh = xhi.extract(bi);
+
+                    let ba = (qa >> sh) & 0xFFu32;
+                    qd0_lo = fma(u4_to_f32_magic(ba & 0x0Fu32), xl, qd0_lo);
+                    qd0_hi = fma(u4_to_f32_magic(ba >> 4u32), xh, qd0_hi);
+
+                    let bb = (qb >> sh) & 0xFFu32;
+                    qd1_lo = fma(u4_to_f32_magic(bb & 0x0Fu32), xl, qd1_lo);
+                    qd1_hi = fma(u4_to_f32_magic(bb >> 4u32), xh, qd1_hi);
+                }
+            }
+
+            let x_lo_sum = hsum_vec4(x_lo_sum_v);
+            let x_hi_sum = hsum_vec4(x_hi_sum_v);
+            acc0 += (d1_a * qd0_lo - m1_a * x_lo_sum) + (d2_a * qd0_hi - m2_a * x_hi_sum);
+            acc1 += (d1_b * qd1_lo - m1_b * x_lo_sum) + (d2_b * qd1_hi - m2_b * x_hi_sum);
+            v_idx += stride;
+        }
+    }
+
+    let r0 = plane_sum(acc0);
+    let r1 = plane_sum(acc1);
+    if UNIT_POS_PLANE == 0u32 {
+        if has_r0 {
+            out[row0] = r0;
+        }
+        if has_r1 {
+            out[row1] = r1;
+        }
+    }
+}
+
+/// Launch the dual-row `uint4`/`float4` Metal `Q4_K` SoA decode GEMV when eligible.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemv_q4k_metal_rowpair(
+    dev: &Device,
+    qs: &GpuBuffer,
+    scales_mins: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    rows: usize,
+    cols: usize,
+    compact: bool,
+) -> bool {
+    if dev.profile.backend_name != "metal-native"
+        || rows < 32
+        || cols < 256
+        || !cols.is_multiple_of(256)
+        || !qs.len.is_multiple_of(4)
+        || !x.len.is_multiple_of(4)
+    {
+        return false;
+    }
+    let cdim = metal_gemv_cdim_for_tier(
+        rows,
+        dev.profile.estimated_bandwidth_gbs,
+        dev.profile.last_level_cache_bytes,
+        None,
+    );
+    let (cube_dim, cubes_x, cubes_y) = metal_gemv_grid_rpp(dev, rows, cdim, 2);
+    unsafe {
+        gemv_q4k_soa_rowpair_vec4_metal_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(cubes_x, cubes_y, 1),
+            CubeDim::new_1d(cube_dim),
+            qs.as_vec4_arg(),
+            scales_mins.as_arg(),
+            x.as_vec4_arg(),
+            out.as_arg(),
+            rows as u32,
+            cols as u32,
+            cubes_x,
+            compact,
+        );
+    }
+    dev.record_launch();
+    true
+}

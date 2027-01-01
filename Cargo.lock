@@ -1263,31 +1263,58 @@ name = "dubu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dubu-core",
+ "dubu-dist",
+ "dubu-engine",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-models",
+ "dubu-npu",
+ "dubu-tokenizer",
+ "tokio",
+]
+
+[[package]]
+name = "dubu-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "axum",
- "bytemuck",
- "bytes",
- "dubu",
- "dubu-cubecl",
- "fs2",
+ "dubu-core",
+ "dubu-dist",
+ "dubu-engine",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-models",
+ "dubu-npu",
+ "dubu-tokenizer",
  "half",
+ "rayon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "dubu-catalog"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dubu-core",
+ "fs2",
  "hex",
  "libc",
- "memmap2",
- "rayon",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "socket2",
  "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
  "tracing",
- "usb4-rdma-core",
  "uuid",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1299,7 +1326,18 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "dubu",
+ "dubu-bench",
+ "dubu-catalog",
+ "dubu-core",
+ "dubu-dist",
+ "dubu-engine",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-models",
+ "dubu-npu",
+ "dubu-quant",
  "dubu-server",
+ "dubu-tokenizer",
  "futures-util",
  "ratatui",
  "reqwest",
@@ -1310,6 +1348,25 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing-subscriber",
  "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "dubu-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "half",
+ "hex",
+ "libc",
+ "memmap2",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -1797,6 +1854,145 @@ dependencies = [
 ]
 
 [[package]]
+name = "dubu-dist"
+version = "0.1.0"
+dependencies = [
+ "dubu-core",
+ "dubu-cubecl",
+ "dubu-kernels",
+ "half",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "socket2",
+ "thiserror 2.0.21",
+ "tracing",
+ "usb4-rdma-core",
+ "uuid",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "dubu-engine"
+version = "0.1.0"
+dependencies = [
+ "dubu-core",
+ "dubu-dist",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-models",
+ "dubu-npu",
+ "dubu-tokenizer",
+ "half",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "dubu-kernels"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "bytes",
+ "dubu-core",
+ "dubu-cubecl",
+ "half",
+ "hex",
+ "libc",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "dubu-kv"
+version = "0.1.0"
+dependencies = [
+ "dubu-core",
+ "dubu-kernels",
+ "half",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "dubu-models"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "dubu-core",
+ "dubu-cubecl",
+ "dubu-dist",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-npu",
+ "half",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "dubu-npu"
+version = "0.1.0"
+dependencies = [
+ "dubu-core",
+ "dubu-cubecl",
+ "dubu-kernels",
+ "half",
+ "hex",
+ "libc",
+ "rayon",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "dubu-quant"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "dubu-bench",
+ "dubu-core",
+ "dubu-dist",
+ "dubu-engine",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-models",
+ "dubu-tokenizer",
+ "half",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "dubu-server"
 version = "0.1.0"
 dependencies = [
@@ -1805,6 +2001,15 @@ dependencies = [
  "base64 0.23.1",
  "bytemuck",
  "dubu",
+ "dubu-catalog",
+ "dubu-core",
+ "dubu-dist",
+ "dubu-engine",
+ "dubu-kernels",
+ "dubu-kv",
+ "dubu-models",
+ "dubu-npu",
+ "dubu-tokenizer",
  "futures-core",
  "futures-util",
  "hex",
@@ -1819,6 +2024,16 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "dubu-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "dubu-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6991,7 +7206,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "dubu",
+ "dubu-catalog",
  "serde",
  "serde_json",
  "toml 1.2.3+spec-1.1.0",

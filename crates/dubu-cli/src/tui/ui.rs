@@ -177,6 +177,8 @@ pub(crate) fn render(frame: &mut Frame, app: &mut AppState) {
 
     if app.input_mode == InputMode::PullCustom {
         render_pull_modal(frame, &app.pull_input);
+    } else if let Some(ref palette) = app.palette {
+        render_palette_modal(frame, palette);
     } else if app.show_help {
         render_help_modal(frame, app.help_scroll);
     }
@@ -1067,10 +1069,18 @@ fn render_footer(frame: &mut Frame, app: &AppState, area: Rect) {
         InputMode::ChatInput => "Enter send  Esc exit  Alt+1-4 tabs  Ctrl+U clear",
         InputMode::ConfirmDelete(_) => "y confirm  n/Esc cancel",
         InputMode::Normal => match app.tab {
-            Tab::Home => "1-4 tabs  j/k move  Enter act  p pull  s serve  c chat  ? help  q quit",
-            Tab::Models => "j/k move  / search  f filter  P pull HF  Enter act  d delete  q quit",
-            Tab::Chat => "i type  m model  t think  h hide think  x clear  j/k scroll  q quit",
-            Tab::System => "1-4 tabs  j/k select  ←/→/Enter change  r refresh  ? help  q quit",
+            Tab::Home => {
+                "1-4 tabs  Ctrl+K palette  j/k move  Enter act  p pull  s serve  ? help  q quit"
+            }
+            Tab::Models => {
+                "Ctrl+K palette  j/k move  / search  f filter  P pull  Enter act  d del  q quit"
+            }
+            Tab::Chat => {
+                "Ctrl+K palette  i type  m model  t think  h hide  x clear  j/k scroll  q quit"
+            }
+            Tab::System => {
+                "Ctrl+K palette  1-4 tabs  j/k select  ←/→/Enter change  r refresh  q quit"
+            }
         },
     };
     frame.render_widget(
@@ -1149,6 +1159,55 @@ fn render_pull_modal(frame: &mut Frame, input: &str) {
     );
 }
 
+fn render_palette_modal(frame: &mut Frame, palette: &super::palette::PaletteState) {
+    let outer = frame.area();
+    let w = 60u16.min(outer.width.saturating_sub(4)).max(30);
+    let items = palette.filtered();
+    let max_rows = items.len().clamp(1, 12) as u16;
+    let h = (max_rows + 5).min(outer.height.saturating_sub(2)).max(6);
+    let area = Rect::new(
+        outer.x + outer.width.saturating_sub(w) / 2,
+        outer.y + outer.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, area);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("> ", theme::title()),
+            Span::styled(&palette.query, theme::value()),
+            Span::styled("▏", theme::title()),
+        ]),
+        Line::from(Span::styled(
+            "─".repeat(usize::from(w.saturating_sub(4))),
+            theme::divider(),
+        )),
+    ];
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No matching commands",
+            theme::label(),
+        )));
+    } else {
+        let sel = palette.selected.min(items.len().saturating_sub(1));
+        for (idx, item) in items.iter().take(usize::from(max_rows)).enumerate() {
+            let style = if idx == sel {
+                theme::row_selected()
+            } else {
+                theme::value()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:<36}", item.label), style),
+                Span::styled(format!("{:>8}", item.hint), theme::key_hint()),
+            ]));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(theme::rounded_block(" Command Palette (Ctrl+K) ", true)),
+        area,
+    );
+}
+
 fn render_help_modal(frame: &mut Frame, scroll: u16) {
     let outer = frame.area();
     let w = 62u16.min(outer.width.saturating_sub(4)).max(24);
@@ -1161,14 +1220,15 @@ fn render_help_modal(frame: &mut Frame, scroll: u16) {
     let lines = vec![
         Line::from(Span::styled("Global", theme::title())),
         Line::from("  1-4 / Tab        Switch tabs (Alt+1-4 in input)"),
+        Line::from("  Ctrl+K           Open fuzzy command palette"),
         Line::from("  r / ? / q        Refresh / Help / Quit"),
-        Line::from(Span::styled("Home", theme::title())),
+        Line::from(Span::styled("Status", theme::title())),
         Line::from("  j/k / Enter      Select / Act on catalog row"),
-        Line::from("  p / s / c / m    Pull / Serve / Chat / Models"),
+        Line::from("  p / s / c / m    Pull / Serve / Console / Models"),
         Line::from(Span::styled("Models", theme::title())),
         Line::from("  j/k / / / f      Move / Search / Filter"),
         Line::from("  Enter / p / P /d Act / Pull / Pull HF / Delete"),
-        Line::from(Span::styled("Chat", theme::title())),
+        Line::from(Span::styled("Console", theme::title())),
         Line::from("  i / m / t / h    Type / Model / Think / Hide"),
         Line::from("  /clear /think    Inline slash commands"),
         Line::from(Span::styled("System", theme::title())),

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use dubu::tooling::core::{DubuConfig, NpuVendor};
-use dubu::tooling::dist::TransportKind;
+use dubu_core::core::{DubuConfig, NpuVendor};
+use dubu_dist::dist::TransportKind;
 
 use super::*;
 
@@ -101,8 +101,18 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
         Some(Commands::Run { ref args, .. }) if args == &["Hello world"]
     ));
     assert!(matches!(
-        Cli::try_parse_from(["dubu", "chat", "qwen3-0.6b"])?.command,
-        Some(Commands::Chat(_))
+        Cli::try_parse_from(["dubu", "run", "-i", "qwen3-0.6b"])?.command,
+        Some(Commands::Run {
+            interactive: true,
+            ref args,
+            ..
+        }) if args == &["qwen3-0.6b"]
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "models", "pull", "qwen3-0.6b"])?.command,
+        Some(Commands::Models {
+            action: Some(setup_cmd::ModelsAction::Pull(_))
+        })
     ));
     assert!(matches!(
         Cli::try_parse_from(["dubu", "cluster", "gateway", "nodes.json"])?.command,
@@ -248,12 +258,16 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
         "repack",
         "worker",
         "completion",
+        "chat",
+        "profile",
+        "admin",
     ] {
         assert!(
             Cli::try_parse_from(["dubu", retired]).is_err(),
             "retired top-level command '{retired}' should not parse"
         );
     }
+    assert!(Cli::try_parse_from(["dubu", "bench", "ingest", "run.json"]).is_err());
 
     // Flattened bench flags moved to config/-s must be rejected.
     assert!(
@@ -348,9 +362,9 @@ fn set_overrides_and_cluster_conversion_work() -> Result<()> {
 
 #[test]
 fn quantize_size_and_output_defaults_work() -> Result<()> {
-    let single = dubu::tooling::core::parse_size_spec_gib("28gb")?;
-    let two_node = dubu::tooling::core::parse_size_spec_gib("200gb-2node")?;
-    let four_node = dubu::tooling::core::parse_size_spec_gib("400gb-4node")?;
+    let single = dubu_core::core::parse_size_spec_gib("28gb")?;
+    let two_node = dubu_core::core::parse_size_spec_gib("200gb-2node")?;
+    let four_node = dubu_core::core::parse_size_spec_gib("400gb-4node")?;
     assert_eq!(resolve_quantize_tp(None, Some(single)), 1);
     assert_eq!(resolve_quantize_tp(None, Some(two_node)), 2);
     assert_eq!(resolve_quantize_tp(None, Some(four_node)), 4);
@@ -373,20 +387,25 @@ fn cli_has_exact_command_count_and_no_legacy_flags() {
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
     assert_eq!(
         names.len(),
-        13,
-        "expected exactly 13 top-level commands, got {names:?}"
+        11,
+        "expected exactly 11 top-level commands, got {names:?}"
     );
-    assert!(names.contains(&"admin"));
-    assert!(names.contains(&"profile"));
+    assert!(names.contains(&"server"));
+    assert!(names.contains(&"models"));
+    assert!(!names.contains(&"admin"));
+    assert!(!names.contains(&"profile"));
+    assert!(!names.contains(&"chat"));
 }
 
 #[test]
-fn parses_admin_profile_and_power_user_flags() {
-    assert!(Cli::try_parse_from(["dubu", "admin", "status"]).is_ok());
+fn parses_server_and_power_user_flags() {
+    assert!(Cli::try_parse_from(["dubu", "server", "status"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "server", "load", "qwen3-0.6b"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "server", "unload", "qwen3-0.6b"]).is_ok());
     assert!(
         Cli::try_parse_from([
             "dubu",
-            "admin",
+            "server",
             "sleep",
             "qwen3-0.6b",
             "--level",
@@ -396,37 +415,14 @@ fn parses_admin_profile_and_power_user_flags() {
         ])
         .is_ok()
     );
-    assert!(Cli::try_parse_from(["dubu", "admin", "wake", "qwen3-0.6b"]).is_ok());
-    assert!(Cli::try_parse_from(["dubu", "admin", "loras", "list", "qwen3-0.6b"]).is_ok());
-    assert!(Cli::try_parse_from(["dubu", "admin", "kv", "save", "0", "--path", "s0.kv"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "server", "wake", "qwen3-0.6b"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "server", "loras", "list", "qwen3-0.6b"]).is_ok());
+    assert!(Cli::try_parse_from(["dubu", "server", "kv", "save", "0", "--path", "s0.kv"]).is_ok());
     assert!(
         Cli::try_parse_from([
             "dubu",
-            "profile",
-            "create",
-            "coder",
-            "--model",
-            "qwen3-0.6b",
-            "--min-p",
-            "0.05",
-            "--dry-multiplier",
-            "0.8",
-            "--reasoning-effort",
-            "medium",
-            "--ttl",
-            "5m"
-        ])
-        .is_ok()
-    );
-    assert!(Cli::try_parse_from(["dubu", "profile", "list"]).is_ok());
-    assert!(Cli::try_parse_from(["dubu", "profile", "show", "coder"]).is_ok());
-    assert!(Cli::try_parse_from(["dubu", "profile", "delete", "coder"]).is_ok());
-    assert!(
-        Cli::try_parse_from([
-            "dubu",
-            "chat",
-            "--profile",
-            "coder",
+            "run",
+            "-i",
             "--schema",
             "{}",
             "--grammar",

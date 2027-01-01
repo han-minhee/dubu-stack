@@ -3,21 +3,22 @@ use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
-use dubu::tooling::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
+use dubu_engine::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
 
-use crate::{admin_cmd, bench_media_cmd, chat_cmd, eval, output, profile_cmd, setup_cmd};
+use crate::{admin_cmd, bench_media_cmd, eval, output, setup_cmd};
 
 const AFTER_HELP: &str = "\
 Quick start:
-  dubu                        Open the interactive TUI (in a terminal)
+  dubu                        Open the interactive Ops TUI (in a terminal)
   dubu init --pull            Initialize dubu.toml and download qwen3-0.6b
   dubu pull qwen3-0.6b        Download a catalog or Hugging Face model
-  dubu serve                  Start OpenAI-compatible Router Mode server on 127.0.0.1:13828
-  dubu chat                   Stream a conversation with a running server
-  dubu run \"Hello!\"           Run one-shot local inference
+  dubu serve                  Start headless OpenAI-compatible server on 127.0.0.1:13828
+  dubu run \"Hello!\"           Run one-shot inference (pass -i for interactive REPL)
+  dubu models                 List installed models (also: pull, fit, show, rm, verify)
+  dubu server status          Control live server (load, unload, sleep, wake, loras, kv)
   dubu doctor                 Show server status, hardware readiness, and workspace
   dubu config show            Inspect effective layered dubu.toml configuration
-  dubu config keys            List all optional override keys for -s KEY=VALUE
+  dubu config completions bash
 ";
 
 #[derive(Parser)]
@@ -38,7 +39,7 @@ pub(crate) struct Cli {
     /// Compute backend override: auto, wgpu, vulkan, dx12, metal, metal-native, hip, cuda, cpu
     #[arg(long, global = true)]
     pub backend: Option<String>,
-    /// Dubu server URL (shared by TUI, chat, models, and doctor)
+    /// Dubu server URL (shared by TUI, run -i, models, server, and doctor)
     #[arg(long, global = true)]
     pub url: Option<String>,
     /// Optional local `catalog/` directory override for TUI and catalog lookups
@@ -75,11 +76,8 @@ Optional overrides via -s/--set (run `dubu config keys` for all keys):
 
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct PowerUserArgs {
-    /// Load defaults from a saved local profile (`dubu profile list`)
-    #[arg(long, help_heading = "Sampling & Profiles")]
-    pub profile: Option<String>,
     /// Reasoning effort level: off, low, medium, high, xhigh
-    #[arg(long, help_heading = "Sampling & Profiles")]
+    #[arg(long, help_heading = "Sampling & Constraints")]
     pub reasoning_effort: Option<String>,
     /// Constrain output with a JSON Schema (file path or inline JSON object)
     #[arg(long, help_heading = "Sampling & Profiles")]
@@ -324,8 +322,6 @@ pub(crate) enum BenchAction {
     Compare(eval::CompareArgs),
     /// Compute the multi-objective Pareto frontier across 2+ benchmark run artifacts
     Frontier(eval::FrontierArgs),
-    /// Ingest external harness results (lm-eval, EvalPlus, LiveCodeBench) into a run JSON
-    Ingest(eval::IngestArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -414,7 +410,7 @@ pub(crate) enum Commands {
     Init(setup_cmd::InitArgs),
     /// Download and verify a GGUF or .dubu model from Hugging Face or the catalog
     Pull(setup_cmd::PullArgs),
-    /// Generate text once from a GGUF, .dubu, or installed model
+    /// Generate text once from a model, or pass `-i` for an interactive streaming REPL
     #[command(after_help = RUN_AFTER_HELP)]
     Run {
         /// Optional positional `[PROMPT]` or `[MODEL] [PROMPT]` shorthand
@@ -426,6 +422,9 @@ pub(crate) enum Commands {
         /// Prompt text (reads stdin when piped and omitted)
         #[arg(short = 'p', long)]
         prompt: Option<String>,
+        /// Launch a lightweight interactive streaming chat REPL against a running server
+        #[arg(short = 'i', long, default_value_t = false)]
+        interactive: bool,
         /// Maximum tokens to generate
         #[arg(short = 'n', long, default_value_t = 128)]
         max_tokens: usize,
@@ -446,9 +445,7 @@ pub(crate) enum Commands {
         #[command(flatten)]
         lora: LoraCliArgs,
     },
-    /// Interactive streaming chat against a running Dubu server
-    Chat(chat_cmd::ChatArgs),
-    /// Start the OpenAI-compatible HTTP server (zero-arg = Router Mode)
+    /// Start the headless OpenAI-compatible HTTP server (zero-arg = Router Mode)
     #[command(after_help = SERVE_AFTER_HELP)]
     Serve {
         /// Optional local model path or installed model ID (omit for Router Mode)
@@ -600,15 +597,10 @@ pub(crate) enum Commands {
         #[arg(long)]
         topology: Option<PathBuf>,
     },
-    /// Manage live server models, sleep/wake, LoRAs, and KV cache
-    Admin {
+    /// Manage a live server's models, load/unload, sleep/wake, LoRAs, and KV cache
+    Server {
         #[command(subcommand)]
         action: admin_cmd::AdminAction,
-    },
-    /// Manage saved local Modelfile-style inference profiles
-    Profile {
-        #[command(subcommand)]
-        action: profile_cmd::ProfileAction,
     },
     /// Bootstrap appliances, run distributed workers, or manage Compose stacks
     Cluster {

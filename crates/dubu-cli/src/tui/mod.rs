@@ -1,3 +1,4 @@
+mod palette;
 mod state;
 mod theme;
 mod ui;
@@ -17,7 +18,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use dubu::tooling::catalog::{
+use dubu_catalog::catalog::{
     CatalogSnapshot, HubConfig, ModelRegistry, ModelSpec, Paths, PullOptions,
     load_selected_catalog_local, pull_model, refresh_remote_catalog, resolve_selected_hub,
 };
@@ -104,7 +105,7 @@ fn refresh_catalog_async(paths: Paths, hub: HubConfig, tx: mpsc::UnboundedSender
 
 fn build_system_sections(
     hw: &HardwareSnapshot,
-    stack: &dubu::tooling::core::DubuConfig,
+    stack: &dubu_core::core::DubuConfig,
     url: &str,
     catalog_label: &str,
 ) -> Vec<(String, Vec<(String, String)>)> {
@@ -262,8 +263,8 @@ pub(crate) async fn run_tui(
     }
     let hub = resolve_selected_hub(&paths, hf_repo.as_deref(), None)?;
 
-    let dev = dubu::tooling::kernels::BackendPreference::parse(backend_arg)
-        .and_then(dubu::tooling::kernels::Device::init)
+    let dev = dubu_kernels::kernels::BackendPreference::parse(backend_arg)
+        .and_then(dubu_kernels::kernels::Device::init)
         .ok();
     let hw = fit::probe_hardware_snapshot_with_device(dev.as_ref());
     let initial_status = client.fetch_status().await;
@@ -596,6 +597,46 @@ pub(crate) async fn run_tui(
                                     t.send(BgEvent::ModelOpDone(format!("Unloaded '{id}'"), res));
                             });
                         }
+                        Action::SleepModel(id) => {
+                            app.set_toast(format!("Sleeping '{id}'…"), false);
+                            let c = client.clone();
+                            let t = tx.clone();
+                            tokio::spawn(async move {
+                                let path = format!("/admin/v1/models/{id}/sleep?level=1");
+                                let res = c
+                                    .admin_post_json(&path, &serde_json::json!({}))
+                                    .await
+                                    .and_then(|(status, body)| {
+                                        if status.is_success() {
+                                            Ok(())
+                                        } else {
+                                            Err(anyhow::anyhow!("HTTP {status}: {body}"))
+                                        }
+                                    })
+                                    .map_err(|e| format!("{e:#}"));
+                                let _ = t.send(BgEvent::ModelOpDone(format!("Slept '{id}'"), res));
+                            });
+                        }
+                        Action::WakeModel(id) => {
+                            app.set_toast(format!("Waking '{id}'…"), false);
+                            let c = client.clone();
+                            let t = tx.clone();
+                            tokio::spawn(async move {
+                                let path = format!("/admin/v1/models/{id}/wake");
+                                let res = c
+                                    .admin_post_json(&path, &serde_json::json!({}))
+                                    .await
+                                    .and_then(|(status, body)| {
+                                        if status.is_success() {
+                                            Ok(())
+                                        } else {
+                                            Err(anyhow::anyhow!("HTTP {status}: {body}"))
+                                        }
+                                    })
+                                    .map_err(|e| format!("{e:#}"));
+                                let _ = t.send(BgEvent::ModelOpDone(format!("Woke '{id}'"), res));
+                            });
+                        }
                         Action::StartLocalServer(model) => {
                             if managed_child.is_none() {
                                 let is_file = Path::new(&model).is_file();
@@ -832,7 +873,7 @@ mod tests {
                 None,
             ),
         ];
-        let cfg = dubu::tooling::core::DubuConfig::default();
+        let cfg = dubu_core::core::DubuConfig::default();
         let system_sections =
             build_system_sections(&hw, &cfg, "http://127.0.0.1:13828", "dubu-stack/catalog");
         AppState::new(
@@ -1172,5 +1213,19 @@ mod tests {
                 value: "off".to_owned(),
             })
         );
+
+        // Ctrl+K toggles command palette and Enter switches tabs.
+        let ctrl_k = crossterm::event::KeyEvent::new(
+            KeyCode::Char('k'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_eq!(app.handle_key(ctrl_k), None);
+        assert!(app.palette.is_some());
+        for ch in "console".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), None);
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
+        assert!(app.palette.is_none());
+        assert_eq!(app.tab, Tab::Chat);
     }
 }

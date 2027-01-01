@@ -1,13 +1,13 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use dubu::tooling::core::{
+use dubu_core::core::{
     ClusterStackConfig, ConfigProvenance, ConfigSource, DubuConfig, MemoryBudget, MemoryTopology,
     NpuCapability,
 };
-use dubu::tooling::dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
-use dubu::tooling::kernels::Device;
-use dubu::tooling::kv::KvDType;
+use dubu_dist::dist::{DistConfig, HeteroPolicy, ParallelMode, TransportKind, WireDType};
+use dubu_kernels::kernels::Device;
+use dubu_kv::kv::KvDType;
 
 use crate::args::DoctorFixArg;
 use crate::output;
@@ -15,7 +15,7 @@ use crate::output;
 /// Read a profile for commands that must not initialize a compute device.
 pub(crate) fn profile_config(config: Option<&Path>, sets: &[String]) -> Result<DubuConfig> {
     let mut cfg = DubuConfig::default();
-    let path = dubu::tooling::catalog::Paths::resolve().config_path;
+    let path = dubu_catalog::catalog::Paths::resolve().config_path;
     if let Some(file) = config.or_else(|| path.is_file().then_some(path.as_path())) {
         cfg.merge_partial(DubuConfig::load_toml_patch(file)?, None);
     }
@@ -24,7 +24,7 @@ pub(crate) fn profile_config(config: Option<&Path>, sets: &[String]) -> Result<D
         cfg.apply_set(s, None)?;
     }
     cfg.validate()?;
-    dubu::tooling::npu::set_auto_deps_enabled(cfg.runtime.auto_deps);
+    dubu_npu::npu::set_auto_deps_enabled(cfg.runtime.auto_deps);
     Ok(cfg)
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn resolve_stack_config(
     sets: &[String],
     backend_override: Option<&str>,
 ) -> Result<(DubuConfig, ConfigProvenance, NpuCapability)> {
-    let npu = dubu::tooling::npu::probe_npu();
+    let npu = dubu_npu::npu::probe_npu();
     let topo = MemoryTopology::detect();
     let cores = std::thread::available_parallelism()
         .map(usize::from)
@@ -42,7 +42,7 @@ pub(crate) fn resolve_stack_config(
     let mut stack = DubuConfig::for_hardware_with_topology(&dev.profile, &npu, &topo, cores);
     let mut prov = ConfigProvenance::default();
 
-    let default_cfg = dubu::tooling::catalog::Paths::resolve().config_path;
+    let default_cfg = dubu_catalog::catalog::Paths::resolve().config_path;
     let cfg_file = config_path.or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
     if let Some(path) = cfg_file {
         let patch = DubuConfig::load_toml_patch(path)?;
@@ -57,7 +57,7 @@ pub(crate) fn resolve_stack_config(
         prov.record("runtime.backend", ConfigSource::Cli);
     }
     stack.validate()?;
-    dubu::tooling::npu::set_auto_deps_enabled(stack.runtime.auto_deps);
+    dubu_npu::npu::set_auto_deps_enabled(stack.runtime.auto_deps);
     Ok((stack, prov, npu))
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn peek_backend_preference(
         return b.to_owned();
     }
     let mut cfg = DubuConfig::default();
-    let default_cfg = dubu::tooling::catalog::Paths::resolve().config_path;
+    let default_cfg = dubu_catalog::catalog::Paths::resolve().config_path;
     let cfg_file = config_path.or_else(|| default_cfg.is_file().then_some(default_cfg.as_path()));
     if let Some(path) = cfg_file
         && let Ok(patch) = DubuConfig::load_toml_patch(path)
@@ -350,7 +350,7 @@ pub(crate) fn cmd_config_show(
 
 pub(crate) fn cmd_config_keys(filter: Option<&str>, json: bool) -> Result<()> {
     let needle = filter.map(|s| s.trim().to_ascii_lowercase());
-    let refs: Vec<&dubu::tooling::core::ConfigKeyDoc> = DubuConfig::schema_keys()
+    let refs: Vec<&dubu_core::core::ConfigKeyDoc> = DubuConfig::schema_keys()
         .iter()
         .filter(|k| {
             needle.as_deref().is_none_or(|n| {
@@ -373,16 +373,12 @@ pub(crate) fn cmd_config_keys(filter: Option<&str>, json: bool) -> Result<()> {
         return Ok(());
     }
     let cols = [
-        output::TableColumn::new("KEY", |k: &&dubu::tooling::core::ConfigKeyDoc| {
-            k.key.to_owned()
-        }),
-        output::TableColumn::new("ENV", |k: &&dubu::tooling::core::ConfigKeyDoc| {
-            k.env.to_owned()
-        }),
-        output::TableColumn::new("TYPE", |k: &&dubu::tooling::core::ConfigKeyDoc| {
+        output::TableColumn::new("KEY", |k: &&dubu_core::core::ConfigKeyDoc| k.key.to_owned()),
+        output::TableColumn::new("ENV", |k: &&dubu_core::core::ConfigKeyDoc| k.env.to_owned()),
+        output::TableColumn::new("TYPE", |k: &&dubu_core::core::ConfigKeyDoc| {
             k.kind.to_owned()
         }),
-        output::TableColumn::new("DESCRIPTION", |k: &&dubu::tooling::core::ConfigKeyDoc| {
+        output::TableColumn::new("DESCRIPTION", |k: &&dubu_core::core::ConfigKeyDoc| {
             k.description.to_owned()
         }),
     ];
@@ -399,7 +395,7 @@ pub(crate) fn save_config_pairs(
 ) -> Result<std::path::PathBuf> {
     let path = config_path
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
+        .unwrap_or_else(|| dubu_catalog::catalog::Paths::resolve().config_path);
 
     let mut cfg = DubuConfig::default();
     let mut doc: toml::Table = if path.is_file() {
@@ -446,11 +442,11 @@ pub(crate) fn cmd_config_recipes(
     stack: &DubuConfig,
     json: bool,
 ) -> Result<()> {
-    let fallback = dubu::tooling::core::DeviceProfile::detect("cpu", "cpu", 1, 16384, false, false);
+    let fallback = dubu_core::core::DeviceProfile::detect("cpu", "cpu", 1, 16384, false, false);
     let gpu = dev.map_or(&fallback, |d| &d.profile);
     let mem_topo =
-        dubu::tooling::core::MemoryTopology::detect_with_override(stack.memory.channels.as_deref());
-    let auto_resolved = dubu::tooling::core::ExecutionRecipe::resolve_for_host(
+        dubu_core::core::MemoryTopology::detect_with_override(stack.memory.channels.as_deref());
+    let auto_resolved = dubu_core::core::ExecutionRecipe::resolve_for_host(
         "auto",
         gpu,
         mem_topo.total_reported_bytes,
@@ -460,13 +456,13 @@ pub(crate) fn cmd_config_recipes(
     )
     .ok();
     let mut rows = Vec::new();
-    for &name in dubu::tooling::core::BUILTIN_EXECUTION_RECIPES {
-        if let Some(r) = dubu::tooling::core::ExecutionRecipe::builtin(name, gpu) {
+    for &name in dubu_core::core::BUILTIN_EXECUTION_RECIPES {
+        if let Some(r) = dubu_core::core::ExecutionRecipe::builtin(name, gpu) {
             rows.push(r);
         }
     }
     for name in stack.recipes.keys() {
-        if let Ok(r) = dubu::tooling::core::ExecutionRecipe::resolve_for_host(
+        if let Ok(r) = dubu_core::core::ExecutionRecipe::resolve_for_host(
             name,
             gpu,
             mem_topo.total_reported_bytes,
@@ -609,7 +605,7 @@ pub(crate) fn cmd_config_unset(
 ) -> Result<()> {
     let path = config_path
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
+        .unwrap_or_else(|| dubu_catalog::catalog::Paths::resolve().config_path);
     if !path.is_file() {
         bail!("config file does not exist: {}", path.display());
     }
@@ -627,7 +623,7 @@ pub(crate) fn cmd_config_unset(
         }
     }
     let rendered = toml::to_string_pretty(&doc)?;
-    let patch: dubu::tooling::core::PartialDubuConfig = toml::from_str(&rendered)
+    let patch: dubu_core::core::PartialDubuConfig = toml::from_str(&rendered)
         .map_err(|e| anyhow::anyhow!("resulting config is invalid: {e}"))?;
     let mut cfg = DubuConfig::default();
     cfg.merge_partial(patch, None);
@@ -653,7 +649,7 @@ pub(crate) fn cmd_config_unset(
 pub(crate) fn cmd_config_validate(path: Option<&Path>, json: bool) -> Result<()> {
     let resolved = path
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| dubu::tooling::catalog::Paths::resolve().config_path);
+        .unwrap_or_else(|| dubu_catalog::catalog::Paths::resolve().config_path);
     let mut cfg = DubuConfig::default();
     let patch = DubuConfig::load_toml_patch(&resolved)?;
     cfg.merge_partial(patch, None);
@@ -706,7 +702,7 @@ pub(crate) fn build_hardware_sections(
         #[cfg(all(target_os = "linux", feature = "hip"))]
         if p.backend_name.contains("hip") || p.backend_name.contains("HIP") {
             let render = std::path::Path::new("/dev/dri/renderD128");
-            if let Some(sclk) = dubu::tooling::core::host::linux::check_amdgpu_sclk(render) {
+            if let Some(sclk) = dubu_core::core::host::linux::check_amdgpu_sclk(render) {
                 let note = if sclk.is_low() {
                     format!(
                         "{} / {} MHz (warning: <80% max; check GPU power profile)",
@@ -756,7 +752,7 @@ pub(crate) fn build_hardware_sections(
         ),
         ("Topology source".to_owned(), topo.source.clone()),
     ];
-    if let Some(wddm) = dubu::tooling::core::WddmMemoryInfo::detect() {
+    if let Some(wddm) = dubu_core::core::WddmMemoryInfo::detect() {
         let backend_name = dev.map_or("wgpu", |d| d.profile.backend_name.as_str());
         let vk_cap = wddm.effective_gpu_heap_cap_bytes(backend_name);
         let overflow = wddm.overflow_host_ram_budget_bytes(backend_name);
@@ -781,12 +777,9 @@ pub(crate) fn build_hardware_sections(
     let mem_cfg = profile_config(config_path, sets).unwrap_or_default();
     let mut graph = dev
         .map(Device::resource_graph)
-        .unwrap_or_else(dubu::tooling::topo::discover_host_graph);
-    let _ = dubu::tooling::core::apply_memory_config_to_graph(
-        &mut graph,
-        &mem_cfg.memory,
-        &mem_cfg.ssd,
-    );
+        .unwrap_or_else(dubu_core::topo::discover_host_graph);
+    let _ =
+        dubu_core::core::apply_memory_config_to_graph(&mut graph, &mem_cfg.memory, &mem_cfg.ssd);
     let eff_policy = mem_cfg.memory.effective_policy(&topo);
     mem_fields.push((
         "SSD offload".to_owned(),
@@ -850,11 +843,11 @@ pub(crate) fn build_hardware_sections(
     let npu = match npu_override {
         Some(n) => n,
         None => {
-            probed = dubu::tooling::npu::probe_npu();
+            probed = dubu_npu::npu::probe_npu();
             &probed
         }
     };
-    let npu_deps = dubu::tooling::npu::check_npu_dependencies();
+    let npu_deps = dubu_npu::npu::check_npu_dependencies();
     let mut npu_fields = vec![
         (
             "Status".to_owned(),
@@ -880,7 +873,7 @@ pub(crate) fn build_hardware_sections(
         ),
     ];
     for check in &npu_deps.checks {
-        if !matches!(check.status, dubu::tooling::npu::DepStatus::Ok) {
+        if !matches!(check.status, dubu_npu::npu::DepStatus::Ok) {
             npu_fields.push((
                 format!("Check: {}", check.name),
                 format!("[{}] {}", check.status.as_str(), check.detail),
@@ -889,7 +882,7 @@ pub(crate) fn build_hardware_sections(
     }
     sections.push(("NPU".to_owned(), npu_fields));
 
-    let usb4_ifaces = dubu::tooling::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
+    let usb4_ifaces = dubu_dist::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
     let mut net_fields = vec![(
         "Host".to_owned(),
         format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -937,7 +930,7 @@ pub(crate) async fn cmd_doctor(
             DoctorFixArg::Ttm => {
                 #[cfg(target_os = "linux")]
                 {
-                    dubu::tooling::core::host::linux::check_and_optionally_write_ttm(
+                    dubu_core::core::host::linux::check_and_optionally_write_ttm(
                         render_device,
                         !reset,
                     )
@@ -950,10 +943,8 @@ pub(crate) async fn cmd_doctor(
                 }
             }
             DoctorFixArg::Npu => {
-                let rep = dubu::tooling::npu::apply_npu_fixes(
-                    &dubu::tooling::npu::NpuFixOptions::default(),
-                )
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let rep = dubu_npu::npu::apply_npu_fixes(&dubu_npu::npu::NpuFixOptions::default())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
@@ -979,13 +970,13 @@ pub(crate) async fn cmd_doctor(
                 Ok(())
             }
             DoctorFixArg::Deps => {
-                let rep = dubu::tooling::npu::apply_stack_dep_fixes(false)
+                let rep = dubu_npu::npu::apply_stack_dep_fixes(false)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
                     match rep.memlock {
-                        dubu::tooling::npu::MemlockAdjustResult::Raised {
+                        dubu_npu::npu::MemlockAdjustResult::Raised {
                             from_bytes,
                             to_bytes,
                         } => {
@@ -999,7 +990,7 @@ pub(crate) async fn cmd_doctor(
                                 from_bytes / (1024 * 1024)
                             );
                         }
-                        dubu::tooling::npu::MemlockAdjustResult::HardLimitTooLow {
+                        dubu_npu::npu::MemlockAdjustResult::HardLimitTooLow {
                             soft_bytes,
                             hard_bytes,
                         } => {
@@ -1009,8 +1000,8 @@ pub(crate) async fn cmd_doctor(
                                 hard_bytes / (1024 * 1024)
                             );
                         }
-                        dubu::tooling::npu::MemlockAdjustResult::AlreadySufficient { .. }
-                        | dubu::tooling::npu::MemlockAdjustResult::Unsupported => {}
+                        dubu_npu::npu::MemlockAdjustResult::AlreadySufficient { .. }
+                        | dubu_npu::npu::MemlockAdjustResult::Unsupported => {}
                     }
                     println!("Runtime root: {}", rep.after.managed_runtime_root.display());
                     if rep.npu_fixes.is_empty() {
@@ -1046,8 +1037,8 @@ pub(crate) async fn cmd_doctor(
         Ok((_, client)) => client.fetch_status().await,
         Err(err) => crate::server_client::LiveServerStatus::offline("", Some(err.to_string())),
     };
-    let paths = dubu::tooling::catalog::Paths::resolve();
-    let reg = dubu::tooling::catalog::ModelRegistry::load(&paths.registry_path).unwrap_or_default();
+    let paths = dubu_catalog::catalog::Paths::resolve();
+    let reg = dubu_catalog::catalog::ModelRegistry::load(&paths.registry_path).unwrap_or_default();
     let installed_models = reg.models.len();
     let resolved_cfg_path = config_path
         .map(Path::to_path_buf)
@@ -1056,21 +1047,21 @@ pub(crate) async fn cmd_doctor(
     let saved_default_model = mem_cfg.runtime.default_model.clone();
     let topo = MemoryTopology::detect();
     let budget = MemoryBudget::for_topology(&topo);
-    let npu_deps = dubu::tooling::npu::check_npu_dependencies();
-    let stack_deps = dubu::tooling::npu::check_stack_dependencies(mem_cfg.media.enabled);
+    let npu_deps = dubu_npu::npu::check_npu_dependencies();
+    let stack_deps = dubu_npu::npu::check_stack_dependencies(mem_cfg.media.enabled);
     let probed;
     let npu = match npu_override {
         Some(n) => n,
         None => {
-            probed = dubu::tooling::npu::probe_npu();
+            probed = dubu_npu::npu::probe_npu();
             &probed
         }
     };
-    let usb4_ifaces = dubu::tooling::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
+    let usb4_ifaces = dubu_dist::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
     let mut host_graph = dev
         .map(Device::resource_graph)
-        .unwrap_or_else(dubu::tooling::topo::discover_host_graph);
-    let _ = dubu::tooling::core::apply_memory_config_to_graph(
+        .unwrap_or_else(dubu_core::topo::discover_host_graph);
+    let _ = dubu_core::core::apply_memory_config_to_graph(
         &mut host_graph,
         &mem_cfg.memory,
         &mem_cfg.ssd,
@@ -1079,7 +1070,7 @@ pub(crate) async fn cmd_doctor(
     let validated_topology = if let Some(path) = topology_path {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("read topology file {}", path.display()))?;
-        let (parsed_graph, _policies) = dubu::tooling::topo::parse_topology_toml(&raw)
+        let (parsed_graph, _policies) = dubu_core::topo::parse_topology_toml(&raw)
             .map_err(|e| anyhow::anyhow!("invalid topology TOML {}: {e}", path.display()))?;
         parsed_graph
             .validate(false)
@@ -1137,7 +1128,7 @@ pub(crate) async fn cmd_doctor(
                 "peak_bandwidth_gbs": d.profile.estimated_bandwidth_gbs,
                 "max_alloc_gib": d.max_alloc_bytes as f64 / GIB_F,
             })),
-            "wddm": dubu::tooling::core::WddmMemoryInfo::detect().map(|w| serde_json::json!({
+            "wddm": dubu_core::core::WddmMemoryInfo::detect().map(|w| serde_json::json!({
                 "avail_phys_bytes": w.avail_phys_bytes,
                 "shared_system_bytes": w.dxgi_shared_system_bytes,
                 "recommended_commit_pct": w.recommended_commit_limit_pct(),
@@ -1343,12 +1334,12 @@ pub(crate) async fn cmd_doctor(
             output::render_table(&server.models, &cols, output::terminal_width())
         );
     }
-    let non_ok_stack: Vec<&dubu::tooling::npu::DepCheck> = stack_deps
+    let non_ok_stack: Vec<&dubu_npu::npu::DepCheck> = stack_deps
         .gpu_checks
         .iter()
         .chain(stack_deps.host_checks.iter())
         .chain(stack_deps.media_checks.iter())
-        .filter(|c| c.status != dubu::tooling::npu::DepStatus::Ok)
+        .filter(|c| c.status != dubu_npu::npu::DepStatus::Ok)
         .collect();
     if !non_ok_stack.is_empty() {
         println!();
@@ -1371,7 +1362,7 @@ pub(crate) async fn cmd_doctor(
         println!("\nTip: run `dubu init --pull` to write dubu.toml and download qwen3-0.6b.");
     }
     if npu_deps.checks.iter().any(|c| {
-        c.status != dubu::tooling::npu::DepStatus::Ok
+        c.status != dubu_npu::npu::DepStatus::Ok
             && c.hint.as_deref().is_some_and(|h| h.contains("--fix"))
     }) || !non_ok_stack.is_empty()
     {
@@ -1384,17 +1375,17 @@ pub(crate) async fn cmd_doctor(
 
 fn run_wddm_fix(percent: Option<u32>, reset: bool) -> Result<()> {
     if reset {
-        dubu::tooling::core::reset_wddm_commit_limit().map_err(|e| anyhow::anyhow!("{e}"))?;
+        dubu_core::core::reset_wddm_commit_limit().map_err(|e| anyhow::anyhow!("{e}"))?;
         println!(
             "Cleared HKLM WDDM dxgmms2 commit-limit override. Reboot Windows to restore driver defaults."
         );
         return Ok(());
     }
-    let Some(info) = dubu::tooling::core::WddmMemoryInfo::detect() else {
+    let Some(info) = dubu_core::core::WddmMemoryInfo::detect() else {
         bail!("--fix wddm is only supported on Windows hosts");
     };
     let target = percent.unwrap_or_else(|| info.recommended_commit_limit_pct());
-    dubu::tooling::core::apply_wddm_commit_limit_pct(target).map_err(|e| anyhow::anyhow!("{e}"))?;
+    dubu_core::core::apply_wddm_commit_limit_pct(target).map_err(|e| anyhow::anyhow!("{e}"))?;
     println!(
         "Applied HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager SystemPartitionCommitLimitPercentage={target}%. Reboot Windows to take effect."
     );

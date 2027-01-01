@@ -1,37 +1,90 @@
-//! Local inference for GGUF and native Dubu models.
+//! Local inference SDK for GGUF and native `.dubu` models.
 //!
-//! Use [Model] for text generation and enable the research feature for inspection.
+//! Use [`Model::load`] for default settings, [`Model::builder`] for explicit backend, context,
+//! KV cache, or execution-recipe tuning, and enable the `research` feature for low-level tensor,
+//! activation, adapter, and distributed access (e.g. `dubu-jjigae`).
 
-use engine::EngineConfig;
-pub use engine::{GenerateParams, GenerationStats, TokenEvent};
-pub use kernels::BackendPreference;
-use kernels::Device;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use dubu_core::core::KvDType;
+use dubu_engine::engine::{Engine, EngineConfig};
+pub use dubu_engine::engine::{GenerateParams, GenerationStats, TokenEvent};
+pub use dubu_kernels::kernels::BackendPreference;
+use dubu_kernels::kernels::Device;
 
 /// A loaded model with a reusable inference session.
-pub struct Model(
-    std::sync::Arc<engine::Engine>,
-    #[cfg(feature = "_server")] std::path::PathBuf,
-);
+pub struct Model {
+    engine: Arc<Engine>,
+    path: PathBuf,
+}
+
+/// Fluent builder for configuring and loading a [`Model`].
+pub struct ModelBuilder {
+    path: PathBuf,
+    backend: BackendPreference,
+    config: EngineConfig,
+}
+
+impl ModelBuilder {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            backend: BackendPreference::Auto,
+            config: EngineConfig::default(),
+        }
+    }
+
+    /// Select the compute backend (`Auto`, `Wgpu`, `Vulkan`, `Metal`, `MetalNative`, `Hip`, `Cuda`, `Cpu`).
+    pub fn backend(mut self, backend: BackendPreference) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Override maximum context length in tokens.
+    pub fn max_context_len(mut self, max_context_len: usize) -> Self {
+        self.config.max_context_len = max_context_len;
+        self
+    }
+
+    /// Override KV cache dtype (`f16`, `q8`, `q4`, `k4v3`, `k4v2`).
+    pub fn kv_dtype(mut self, kv_dtype: KvDType) -> Self {
+        self.config.kv_dtype = kv_dtype;
+        self
+    }
+
+    /// Override maximum prefill/batch scratch size.
+    pub fn max_batch(mut self, max_batch: usize) -> Self {
+        self.config.max_batch = max_batch;
+        self
+    }
+
+    /// Load the model with the configured settings.
+    pub fn load(self) -> anyhow::Result<Model> {
+        dubu_npu::npu::register_topo_probe();
+        let device = Device::init(self.backend)?;
+        let engine = Arc::new(Engine::load(device, &self.path, self.config)?);
+        Ok(Model {
+            engine,
+            path: self.path,
+        })
+    }
+}
 
 impl Model {
+    /// Create a fluent [`ModelBuilder`] for `path`.
+    pub fn builder(path: impl AsRef<Path>) -> ModelBuilder {
+        ModelBuilder::new(path.as_ref().to_owned())
+    }
+
     /// Load with automatic device selection and default inference settings.
-    pub fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
-        let device = Device::init(BackendPreference::Auto)?;
-        let path = path.as_ref().to_owned();
-        Ok(Self(
-            std::sync::Arc::new(engine::Engine::load(
-                device,
-                &path,
-                EngineConfig::default(),
-            )?),
-            #[cfg(feature = "_server")]
-            path,
-        ))
+    pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::builder(path).load()
     }
 
     /// Generate a completion for a prompt.
     pub fn generate(&self, prompt: &str, params: &GenerateParams) -> anyhow::Result<String> {
-        Ok(self.0.generate_text(prompt, params)?.0)
+        Ok(self.engine.generate_text(prompt, params)?.0)
     }
 
     /// Stream generated tokens into an unbounded channel.
@@ -42,88 +95,37 @@ impl Model {
         tx: tokio::sync::mpsc::UnboundedSender<TokenEvent>,
     ) -> anyhow::Result<GenerationStats> {
         let tokens = self
-            .0
+            .engine
             .tokenizer
-            .encode(prompt, self.0.tokenizer.add_bos_token);
-        Ok(self.0.generate_tokens(&tokens, params, Some(tx))?.1)
+            .encode(prompt, self.engine.tokenizer.add_bos_token);
+        Ok(self.engine.generate_tokens(&tokens, params, Some(tx))?.1)
     }
 
-    /// Access tensor, activation and adapter operations.
+    /// Return the underlying [`Engine`] handle (used by `dubu-server` and embedding hosts).
+    pub fn engine_arc(&self) -> Arc<Engine> {
+        Arc::clone(&self.engine)
+    }
+
+    /// Return the model path used to load this session.
+    pub fn model_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Access tensor, activation, and adapter operations (requires the `research` feature).
     #[cfg(feature = "research")]
-    pub fn research(&self) -> &engine::Engine {
-        &self.0
+    pub fn research(&self) -> &Engine {
+        &self.engine
     }
 }
 
-// Keep implementation modules private even when Cargo unifies features.
-#[cfg(any(feature = "_tooling", feature = "research"))]
-macro_rules! expose_modules {
-    ($($name:ident),* $(,)?) => {
-        $(pub mod $name { pub use crate::$name::*; })*
-    };
-}
-
+/// Low-level research APIs exposed under the `research` Cargo feature (consumed by `dubu-jjigae`).
 #[cfg(feature = "research")]
 pub mod research {
-    expose_modules!(dist, engine, gguf, kernels, kv, models, tokenizer);
+    pub use dubu_core::gguf;
+    pub use dubu_dist::dist;
+    pub use dubu_engine::engine;
+    pub use dubu_kernels::kernels;
+    pub use dubu_kv::kv;
+    pub use dubu_models::models;
+    pub use dubu_tokenizer::tokenizer;
 }
-
-#[cfg(feature = "_tooling")]
-#[doc(hidden)]
-pub mod tooling {
-    expose_modules!(
-        bench, catalog, core, dist, engine, gguf, hal, kernels, kv, ledger, models, npu, objects,
-        plan, quant, residency, sched, sim, tokenizer, topo
-    );
-}
-
-#[cfg(feature = "_server")]
-#[doc(hidden)]
-pub mod serving;
-
-// The CLI exercises the full module tree. Smaller consumers leave internal
-// helpers and re-exports unused. Workspace linting enables _tooling.
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod bench;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod catalog;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod core;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod dist;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod engine;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod gguf;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-pub(crate) mod grammar;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod hal;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod kernels;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod kv;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod ledger;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod models;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod npu;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod objects;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod plan;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod quant;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod residency;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod sched;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod sim;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-pub(crate) mod spec;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod tokenizer;
-#[cfg_attr(not(feature = "_tooling"), allow(dead_code, unused_imports))]
-mod topo;

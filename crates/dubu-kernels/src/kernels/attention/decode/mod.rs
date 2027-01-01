@@ -1,0 +1,26 @@
+mod base_kernels;
+mod dispatch;
+mod split_kv;
+
+pub use base_kernels::flash_attention_ex_kernel;
+pub use base_kernels::flash_attention_plane_kernel;
+pub use base_kernels::flash_attention_plane_narrow_kernel;
+pub use base_kernels::flash_attention_plane_q8_1_kernel;
+pub use dispatch::flash_attention;
+pub use dispatch::flash_attention_decode_batched;
+pub use dispatch::flash_attention_decode_q8_1;
+pub use dispatch::flash_attention_ex;
+pub use dispatch::flash_attention_ex_with_split;
+pub use dispatch::flash_attention_with_split;
+pub use dispatch::flash_attention_with_split_indirect;
+pub use split_kv::SPLIT_KV_MIN_KV_SPAN;
+pub use split_kv::choose_split_kv;
+pub use split_kv::flash_attention_split_kv_gqa4_w64_kernel;
+pub use split_kv::flash_attention_split_kv_narrow_kernel;
+pub use split_kv::flash_attention_split_reduce_exp2_kernel;
+pub use split_kv::flash_attention_split_reduce_kernel;
+pub use split_kv::flash_attention_split_reduce_narrow_exp2_kernel;
+pub use split_kv::flash_attention_split_reduce_narrow_kernel;
+pub use split_kv::flash_attention_split_reduce_q8_1_exp2_kernel;
+pub use split_kv::launch_split_kv_batched;
+pub use split_kv::launch_split_kv_pass1;

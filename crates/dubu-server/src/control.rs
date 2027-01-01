@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::serving::{LoraDtype, LoraExecMode};
 use anyhow::{Result, ensure};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -11,7 +12,6 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use dubu::serving::{LoraDtype, LoraExecMode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,7 +28,42 @@ use super::utility::{
     apply_template_handler, detokenize_handler, infill_handler, props_handler, slots_handler,
     tokenize_handler,
 };
-use super::webui::{webui_enabled, webui_handler};
+
+async fn root_info_handler() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        ],
+        Json(json!({
+            "service": "dubu-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "status": "ok",
+            "mode": "headless",
+            "endpoints": [
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/v1/completions",
+                "/v1/embeddings",
+                "/v1/realtime",
+                "/v1/media/jobs",
+                "/healthz",
+                "/readyz",
+                "/metrics"
+            ],
+            "webui": "Use `dubu-kimchi serve` for the unified WebUI (Agent, Media, Voice, 3D, Stack)."
+        })),
+    )
+}
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
     routes(state, true)
@@ -111,7 +146,8 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
             admin_auth_middleware,
         ));
 
-    let mut app = Router::new()
+    let app = Router::new()
+        .route("/", get(root_info_handler))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
@@ -119,9 +155,6 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/slots", get(slots_handler))
         .merge(v1_routes)
         .merge(if admin { admin_routes } else { Router::new() });
-    if webui_enabled() {
-        app = app.route("/", get(webui_handler));
-    }
     app.layer(DefaultBodyLimit::max(max_body))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -227,7 +260,7 @@ pub(super) async fn readyz(State(state): State<Arc<ServerState>>) -> Response {
         );
     }
     if let Some(ref hook) = state.admission_hook
-        && let dubu::serving::AdmissionDecision::Denied { code, reason, .. } = hook()
+        && let crate::serving::AdmissionDecision::Denied { code, reason, .. } = hook()
     {
         return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_busy", code, reason);
     }
@@ -366,7 +399,7 @@ pub(super) async fn get_model_handler(
 pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) -> Json<Value> {
     let npu = &state.cached_npu;
     let admission = state.admission_hook.as_ref().map(|hook| match hook() {
-        dubu::serving::AdmissionDecision::Admitted {
+        crate::serving::AdmissionDecision::Admitted {
             usable_bytes,
             headroom_bytes,
         } => json!({
@@ -374,7 +407,7 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             "usable_bytes": usable_bytes,
             "headroom_bytes": headroom_bytes,
         }),
-        dubu::serving::AdmissionDecision::Denied {
+        crate::serving::AdmissionDecision::Denied {
             code,
             reason,
             retry_after_s,

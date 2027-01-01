@@ -1,6 +1,6 @@
 //! OpenAI-compatible HTTP, SSE, realtime, and admin control server for DUBU.
 
-pub use dubu::serving::{
+pub use crate::serving::{
     AdmissionDecision, DubuConfig, MemoryBudget, NpuCapability, NpuMode, NpuOffloadConfig,
     ServerStackConfig, SsdOffloadConfig, SsdOffloadMode,
 };
@@ -16,13 +16,13 @@ mod metrics;
 mod parsing;
 mod realtime;
 mod responses;
+mod serving;
 mod state;
 pub mod supervisor;
 #[cfg(test)]
 mod tests;
 mod tool_parsers;
 mod utility;
-mod webui;
 
 pub use control::{build_router, serve};
 pub use state::{
@@ -44,14 +44,14 @@ pub mod media;
 
 /// Build an Axum router sharing an already loaded model.
 pub fn router(model: &dubu::Model, id: impl Into<String>) -> axum::Router {
-    let (engine, path) = dubu::serving::share(model);
+    let (engine, path) = crate::serving::share(model);
     let state = ServerState::with_loaded_engine_config(
         engine.dev.clone(),
         id,
         path,
         engine,
         DubuConfig::default(),
-        dubu::serving::probe_npu(),
+        crate::serving::probe_npu(),
     );
     control::routes(std::sync::Arc::new(state), false)
 }

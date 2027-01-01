@@ -43,14 +43,16 @@ async fn server_protocol_fixes_utility_prometheus_and_webui() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://{addr}");
 
-    // 1) Web UI at GET / with strict CSP + x-request-id + Server-Timing
-    let web = client.get(&base).send().await.unwrap();
-    assert_eq!(web.status(), 200);
-    assert!(web.headers().contains_key("content-security-policy"));
-    assert!(web.headers().contains_key("x-request-id"));
-    assert!(web.headers().contains_key("server-timing"));
-    let html = web.text().await.unwrap();
-    assert!(html.contains("DUBU Local Console"));
+    // 1) Headless service descriptor at GET / with security headers + x-request-id + Server-Timing
+    let root = client.get(&base).send().await.unwrap();
+    assert_eq!(root.status(), 200);
+    assert!(root.headers().contains_key("x-content-type-options"));
+    assert!(root.headers().contains_key("x-request-id"));
+    assert!(root.headers().contains_key("server-timing"));
+    let info: Value = root.json().await.unwrap();
+    assert_eq!(info["service"], "dubu-server");
+    assert_eq!(info["mode"], "headless");
+    assert!(info["webui"].as_str().unwrap_or("").contains("dubu-kimchi"));
 
     // 2) /v1/models includes created, owned_by, and capability flags
     let models: Value = client

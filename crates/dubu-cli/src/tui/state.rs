@@ -1,10 +1,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use dubu::tooling::core::{DubuConfig, SsdOffloadMode};
+use dubu_core::core::{DubuConfig, SsdOffloadMode};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
 use crate::fit::{FitVerdict, HardwareSnapshot, ModelAssessment};
 use crate::server_client::{ChatStreamEvent, ChatTurn, LiveServerStatus, format_turn_stats};
+use crate::tui::palette::{PaletteAction, PaletteState};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Tab {
@@ -28,9 +29,9 @@ impl Tab {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Tab::Home => "Home",
+            Tab::Home => "Status",
             Tab::Models => "Models",
-            Tab::Chat => "Chat",
+            Tab::Chat => "Console",
             Tab::System => "System",
         }
     }
@@ -244,6 +245,8 @@ pub(crate) enum Action {
     RemoveModel(String),
     LoadModel(String),
     UnloadModel(String),
+    SleepModel(String),
+    WakeModel(String),
     StartLocalServer(String),
     StopLocalServer,
     UpdateSetting {
@@ -271,6 +274,7 @@ pub(crate) struct AppState {
     pub tab: Tab,
     pub running: bool,
     pub show_help: bool,
+    pub palette: Option<PaletteState>,
     pub input_mode: InputMode,
     pub hardware: HardwareSnapshot,
     pub server: LiveServerStatus,
@@ -331,6 +335,7 @@ impl AppState {
             tab: Tab::Home,
             running: true,
             show_help: false,
+            palette: None,
             input_mode: InputMode::Normal,
             hardware,
             server,
@@ -693,6 +698,9 @@ impl AppState {
     }
 
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, _area: Rect) -> Option<Action> {
+        if self.palette.is_some() {
+            return None;
+        }
         if self.show_help {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
@@ -812,6 +820,55 @@ impl AppState {
             }
             self.running = false;
             return Some(Action::Quit);
+        }
+
+        // Always allow Ctrl+K to toggle the command palette.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+            if self.palette.is_some() {
+                self.palette = None;
+            } else {
+                self.show_help = false;
+                self.palette = Some(PaletteState::new());
+            }
+            return None;
+        }
+
+        if let Some(mut palette) = self.palette.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    return None;
+                }
+                KeyCode::Up => {
+                    palette.move_up();
+                    self.palette = Some(palette);
+                    return None;
+                }
+                KeyCode::Down => {
+                    palette.move_down();
+                    self.palette = Some(palette);
+                    return None;
+                }
+                KeyCode::Backspace => {
+                    palette.pop_char();
+                    self.palette = Some(palette);
+                    return None;
+                }
+                KeyCode::Enter => {
+                    if let Some(action) = palette.selected_action() {
+                        return self.run_palette_action(action);
+                    }
+                    return None;
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    palette.push_char(ch);
+                    self.palette = Some(palette);
+                    return None;
+                }
+                _ => {
+                    self.palette = Some(palette);
+                    return None;
+                }
+            }
         }
 
         if self.show_help {
@@ -1256,5 +1313,76 @@ impl AppState {
             }
         }
         None
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction) -> Option<Action> {
+        match action {
+            PaletteAction::SwitchStatus => {
+                self.switch_tab(Tab::Home);
+                None
+            }
+            PaletteAction::SwitchModels => {
+                self.switch_tab(Tab::Models);
+                None
+            }
+            PaletteAction::SwitchConsole => {
+                self.switch_tab(Tab::Chat);
+                None
+            }
+            PaletteAction::SwitchSystem => {
+                self.switch_tab(Tab::System);
+                None
+            }
+            PaletteAction::Refresh => Some(Action::Refresh),
+            PaletteAction::PullModel => {
+                self.pull_input.clear();
+                self.input_mode = InputMode::PullCustom;
+                None
+            }
+            PaletteAction::ToggleServer => {
+                if self.managed_server_pid.is_some() {
+                    Some(Action::StopLocalServer)
+                } else {
+                    let target = self
+                        .chat_model
+                        .clone()
+                        .or_else(|| {
+                            self.models
+                                .iter()
+                                .find(|m| m.installed)
+                                .map(|m| m.id.clone())
+                        })
+                        .unwrap_or_else(|| "qwen3-0.6b".to_owned());
+                    Some(Action::StartLocalServer(target))
+                }
+            }
+            PaletteAction::SleepLoaded => {
+                if let Some(m) = self.server.models.iter().find(|m| m.state == "loaded") {
+                    Some(Action::SleepModel(m.id.clone()))
+                } else {
+                    self.set_toast("No loaded model to sleep", true);
+                    None
+                }
+            }
+            PaletteAction::WakeLoaded => {
+                if let Some(m) = self.server.models.iter().find(|m| m.state == "sleeping") {
+                    Some(Action::WakeModel(m.id.clone()))
+                } else if let Some(m) = self.server.models.first() {
+                    Some(Action::WakeModel(m.id.clone()))
+                } else {
+                    self.set_toast("No server model to wake", true);
+                    None
+                }
+            }
+            PaletteAction::OpenHelp => {
+                self.show_help = true;
+                self.help_scroll = 0;
+                None
+            }
+            PaletteAction::Quit => {
+                self.running = false;
+                Some(Action::Quit)
+            }
+        }
     }
 }

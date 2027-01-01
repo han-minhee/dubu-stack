@@ -1,0 +1,193 @@
+//! Extensible model-family capability registry for LLM and native media architectures.
+//!
+//! New architectures plug in by implementing their module under `arch/<family>/` or
+//! `diffusion/<engine>/` and registering a [`ModelFamilySpec`] entry here.
+
+use serde::{Deserialize, Serialize};
+
+/// Orthogonal runtime capabilities supported by a model family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilityFlags {
+    pub npu_bridge: bool,
+    pub prefix_cache: bool,
+    pub mtp_spec: bool,
+    pub lora: bool,
+    pub tensor_parallel: bool,
+    pub pipeline_parallel: bool,
+    pub diffusion: bool,
+    pub audio: bool,
+}
+
+impl ModelCapabilityFlags {
+    /// Standard capability baseline for LLM architectures.
+    pub const fn llm_default() -> Self {
+        Self {
+            npu_bridge: true,
+            prefix_cache: true,
+            mtp_spec: false,
+            lora: true,
+            tensor_parallel: true,
+            pipeline_parallel: true,
+            diffusion: false,
+            audio: false,
+        }
+    }
+
+    /// Standard capability baseline for native diffusion DiT engines.
+    pub const fn diffusion_default() -> Self {
+        Self {
+            npu_bridge: true,
+            prefix_cache: false,
+            mtp_spec: false,
+            lora: true,
+            tensor_parallel: false,
+            pipeline_parallel: false,
+            diffusion: true,
+            audio: false,
+        }
+    }
+}
+
+/// Declarative registration entry for an LLM or native media model family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFamilySpec {
+    pub canonical_id: String,
+    pub aliases: Vec<String>,
+    pub display_name: String,
+    pub capabilities: ModelCapabilityFlags,
+}
+
+/// Registry mapping canonical IDs and aliases to model capabilities.
+#[derive(Debug, Clone, Default)]
+pub struct ModelFamilyRegistry {
+    families: Vec<ModelFamilySpec>,
+}
+
+impl ModelFamilyRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a registry pre-populated with all built-in `dubu-stack` model families.
+    pub fn builtin() -> Self {
+        let mut reg = Self::new();
+        let llm = ModelCapabilityFlags::llm_default();
+        let llm_mtp = ModelCapabilityFlags {
+            mtp_spec: true,
+            ..llm
+        };
+        let builtins_llm: &[(&str, &[&str], &str, ModelCapabilityFlags)] = &[
+            ("llama", &["llama3", "llama3.1", "llama3.2"], "Llama", llm),
+            ("qwen2", &["qwen2.5"], "Qwen 2", llm),
+            ("qwen3", &[], "Qwen 3", llm),
+            ("qwen3_moe", &["qwen3moe"], "Qwen 3 MoE", llm),
+            ("mixtral", &[], "Mixtral", llm),
+            ("qwen4", &["qwen4_moe", "qwen4-35b-a3b"], "Qwen 4", llm_mtp),
+            ("gemma4", &["gemma-4", "gemma4-31b"], "Gemma 4", llm),
+            (
+                "deepseek_v41",
+                &["deepseek41", "deepseek-v4.1-flash"],
+                "DeepSeek V4.1 Flash",
+                llm_mtp,
+            ),
+            ("inkling2", &["inkling2_loop"], "Inkling 2", llm),
+            ("minimax_m3", &["minimax-m3"], "MiniMax M3", llm),
+            ("hy4_flash", &["hy4-flash"], "HY4 Flash", llm),
+            ("ernie55", &["ernie-5.5"], "ERNIE 5.5", llm),
+            (
+                "nemochonk",
+                &["mistral5_nemochonk", "mistral-5-nano"],
+                "NemoChonk",
+                llm,
+            ),
+            ("muse_glimmer", &["muse-glimmer"], "Muse Glimmer", llm),
+            ("ling3", &["ling-3", "ling-3-3-flash"], "Ling 3", llm),
+        ];
+        for &(id, aliases, name, caps) in builtins_llm {
+            reg.register(ModelFamilySpec {
+                canonical_id: id.to_owned(),
+                aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+                display_name: name.to_owned(),
+                capabilities: caps,
+            });
+        }
+        let diff = ModelCapabilityFlags::diffusion_default();
+        for &(id, aliases, name) in &[
+            (
+                "flux3_klein",
+                &["flux3", "flux.3-klein"][..],
+                "FLUX.3 Klein",
+            ),
+            ("krea2_turbo", &["krea2"][..], "Krea 2 Turbo"),
+            ("magi2", &["magi-2"][..], "MAGI-2"),
+            ("minimax_h3", &["minimax-h3"][..], "MiniMax H3"),
+        ] {
+            reg.register(ModelFamilySpec {
+                canonical_id: id.to_owned(),
+                aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+                display_name: name.to_owned(),
+                capabilities: diff,
+            });
+        }
+        reg
+    }
+
+    /// Register or replace a model family specification.
+    pub fn register(&mut self, spec: ModelFamilySpec) {
+        if let Some(existing) = self
+            .families
+            .iter_mut()
+            .find(|f| f.canonical_id == spec.canonical_id)
+        {
+            *existing = spec;
+        } else {
+            self.families.push(spec);
+        }
+    }
+
+    /// Look up a model family by canonical ID or alias (case-insensitive).
+    pub fn find_by_alias(&self, name: &str) -> Option<&ModelFamilySpec> {
+        let needle = name.trim().to_ascii_lowercase();
+        self.families.iter().find(|f| {
+            f.canonical_id.to_ascii_lowercase() == needle
+                || f.aliases.iter().any(|a| a.to_ascii_lowercase() == needle)
+        })
+    }
+
+    /// Return all registered model families.
+    pub fn all(&self) -> &[ModelFamilySpec] {
+        &self.families
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_registry_resolves_aliases_and_allows_extensions() {
+        let mut reg = ModelFamilyRegistry::builtin();
+        let q4 = reg.find_by_alias("qwen4-35b-a3b").expect("qwen4 alias");
+        assert_eq!(q4.canonical_id, "qwen4");
+        assert!(q4.capabilities.mtp_spec);
+        assert!(q4.capabilities.npu_bridge);
+
+        let h3 = reg.find_by_alias("minimax-h3").expect("minimax-h3 alias");
+        assert!(h3.capabilities.diffusion);
+        assert!(!h3.capabilities.prefix_cache);
+
+        reg.register(ModelFamilySpec {
+            canonical_id: "future_arch_v1".into(),
+            aliases: vec!["future-1".into()],
+            display_name: "Future Arch V1".into(),
+            capabilities: ModelCapabilityFlags {
+                audio: true,
+                ..ModelCapabilityFlags::llm_default()
+            },
+        });
+        let custom = reg.find_by_alias("FUTURE-1").expect("custom alias");
+        assert_eq!(custom.canonical_id, "future_arch_v1");
+        assert!(custom.capabilities.audio);
+    }
+}

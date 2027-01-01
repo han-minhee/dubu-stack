@@ -1,16 +1,16 @@
+use crate::serving::ChatMessage;
+use crate::serving::Device;
+use crate::serving::KvDType;
+use crate::serving::LoadOptions;
+use crate::serving::{
+    BatcherConfig, BatcherScheduleOptions, ContinuousBatcher, Engine, EngineConfig, GenerateParams,
+    GenerationStats, KvCompactionMode, KvCompactionParams, suffix_batcher_requested,
+};
 use anyhow::{Context, Result};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::http::header::RETRY_AFTER;
 use axum::response::{IntoResponse, Response};
-use dubu::serving::ChatMessage;
-use dubu::serving::Device;
-use dubu::serving::KvDType;
-use dubu::serving::LoadOptions;
-use dubu::serving::{
-    BatcherConfig, BatcherScheduleOptions, ContinuousBatcher, Engine, EngineConfig, GenerateParams,
-    GenerationStats, KvCompactionMode, KvCompactionParams, suffix_batcher_requested,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -305,14 +305,14 @@ pub(super) async fn run_token_generation(
         let (out_ids, stats) =
             engine.generate_tokens_cancellable(&ids, &params, None, Some(cancel))?;
         let text = engine.tokenizer.decode(&out_ids, true);
-        Ok::<_, dubu::serving::EngineError>((text, out_ids, stats))
+        Ok::<_, crate::serving::EngineError>((text, out_ids, stats))
     })
     .await??)
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerDefaults {
-    pub speculative: dubu::serving::SpeculativeConfig,
+    pub speculative: crate::serving::SpeculativeConfig,
     pub kv_compaction: KvCompactionParams,
     pub live_model: Option<String>,
     pub tts_url: Option<String>,
@@ -446,7 +446,7 @@ pub(crate) fn validate_sampling_params(
 }
 
 pub(super) fn hardware_default_stack(dev: &Device) -> (DubuConfig, NpuCapability) {
-    let npu = dubu::serving::probe_npu();
+    let npu = crate::serving::probe_npu();
     let ram = MemoryBudget::detect_system_ram();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -761,7 +761,7 @@ impl ServerState {
     }
 
     pub fn with_config(dev: Device, catalog: Vec<CatalogModel>, stack: DubuConfig) -> Self {
-        let npu = dubu::serving::probe_npu();
+        let npu = crate::serving::probe_npu();
         Self::with_stack_and_npu(dev, catalog, stack, npu)
     }
 

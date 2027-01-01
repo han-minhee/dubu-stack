@@ -57,7 +57,18 @@ curl http://127.0.0.1:13828/v1/models
 - **Pure Rust & CubeCL:** Optimized GPU kernels for ROCm HIP, Metal, CUDA, and WGPU plus **4/4 live on-die NPU vendors** (Apple ANE, AMD XDNA 2, Intel NPU 5000, Qualcomm Hexagon V81) unified under `models/npu_bridge/` across all 11 LLM architectures and 4 native diffusion engines, with GPU-packed `PinnedHipStage` XDNA 2 (`DUBU_XDNA_CPU_PACK=1` opt-in), direct `5376` Intel NPU dispatch (`INTEL_MAX_DIRECT_DIM=5376`), unified `DUBU_NPU_PROFILE=1`, `76.5%` `Qwen3-4B` Tier 3 across `5/5` backends, grouped 4-token multi-ISA CPU MoE, `dubu bench hardware autotune`, `DUBU_ACCEL_ABI_V1` plugins, and automatic verified runtime setup (`runtime.auto_deps=true`, `dubu doctor --fix deps`) — no Python or C++ runtime.
 - **Enterprise `B=64` serving & clusters:** Continuous batching with batched GPU sampling, radix prefix reuse (incl. `qwen4` pinned-boundary snapshots: `66.2%–66.4%` hit, `47.0` `C=1` / `58.8` `C=4` `out_tok/s` @ `85W`), and bounded admission (`+62% C=1 / +30–33% C=4` vs `vLLM`/`SGLang` at `2.7×–3.0×` less VRAM); NVMe offload (`ssd.offload=auto`) and **Multi-node Clusters** ([usb4-rdma](https://github.com/han-minhee/usb4-rdma) / TCP; `+23.8%` TP2 decode & `−72.2%` launches on `ling-3-3-flash`).
 - **UMA & media quantization:** Native `.dubu` Row-Quad (`DQ2`–`DQ8`, `UE5M3`, `FWHT-32`, `--recipe dynamic-hq`, rotated KV), direct GGUF, and `W8A8 INT8 convrot` + `EasyCache` media speed (`−3%` to `−8%` faster than BF16 at `−50%` VRAM; `MAGI-2` `7.23×` DiT / `8.31×` TurboVAED).
-- **Serve or embed:** CLI, OpenAI/Responses/Realtime HTTP server (minimal standalone `/` smoke/admin console), `dubu cluster gateway`, native GPU diffusion engines (`MAGI-2`, `FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`), ComfyUI media, the `dubu` Rust crate, and the unified [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) WebUI (Agent, Media, ComfyUI/A1111/OpenAI compat, Voice, 3D Studio, and Stack control).
+- **Serve or embed:** CLI, headless OpenAI/Responses/Realtime HTTP server (`/` returns a JSON service descriptor), `dubu cluster gateway`, native GPU diffusion engines (`MAGI-2`, `FLUX.3-Klein`, `Krea 2 Turbo`, `MiniMax-H3`), ComfyUI media, the thin `dubu` Rust SDK crate, and the unified [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) WebUI (`dubu-kimchi serve`).
+
+## Dubu ecosystem
+
+| Repository | Role |
+| --- | --- |
+| `usb4-rdma` | Userspace RDMA transport over USB4/Thunderbolt (`usb4-rdmad`, `usb4-rdma-ctl`) |
+| `dubu-stack` | Pure-Rust inference runtime, headless OpenAI/Responses/Realtime/Media server, quantizer, catalog, cluster, engine/hardware benchmarks |
+| `dubu-kimchi` | Unified user app: Coding Agent, Deep Research, Unified WebUI & TUI Studio (Agent, Media, Voice, 3D, Stack Control) |
+| `dubu-jjigae` | Pure-Rust Heretic behavioral calibration & abliteration pipeline |
+| `dubu-elastic` | Python/PyTorch research lab: architecture, distillation, Engram grafting, macro LLM benchmarks & leaderboard |
+| `dubu-verify` | Pure-Rust + Lean 4 kernel/CubeCL/runtime verification pipeline |
 
 ## Hardware
 
@@ -83,7 +94,7 @@ Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, Ling-
 | --- | --- |
 | Getting started | [Install & setup](docs/setup.md) · [Why dubu-stack](docs/why-dubu.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Formats](docs/formats.md) |
 | Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
-| Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) · [Android (Snapdragon 8)](docs/engine/android.md) |
+| Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Extending](docs/extending.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) · [Android (Snapdragon 8)](docs/engine/android.md) |
 | Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [Citation](#citation) · [License](#license) |
 
 ## Citation

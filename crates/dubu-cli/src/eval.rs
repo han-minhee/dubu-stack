@@ -3,31 +3,29 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
-use dubu::tooling::bench::behavioral::RulerConfig;
-use dubu::tooling::bench::corpora::{default_greedy_prompts, resolve_corpora};
-use dubu::tooling::bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
-use dubu::tooling::bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
-use dubu::tooling::bench::layer_bench::{
+use dubu_bench::bench::behavioral::RulerConfig;
+use dubu_bench::bench::corpora::{default_greedy_prompts, resolve_corpora};
+use dubu_bench::bench::external::{ingest_evalplus, ingest_livecodebench, ingest_lm_eval};
+use dubu_bench::bench::gate::{GatePolicy, GatePreset, ProvenanceCheckOptions, compare_runs};
+use dubu_bench::bench::layer_bench::{
     EvalScope, LayerBenchConfig, LayerSelection, resolve_act_prompt_tokens,
     snapshot_layer_activations,
 };
-use dubu::tooling::bench::logits::LogitStorageMode;
-use dubu::tooling::bench::pareto::compute_memory_matched_pareto_frontier;
-use dubu::tooling::bench::perf::PerfConfig;
-use dubu::tooling::bench::quant_metrics::{QuantEvalConfig, snapshot_reference_logits};
-use dubu::tooling::bench::report::{
+use dubu_bench::bench::logits::LogitStorageMode;
+use dubu_bench::bench::pareto::compute_memory_matched_pareto_frontier;
+use dubu_bench::bench::perf::PerfConfig;
+use dubu_bench::bench::quant_metrics::{QuantEvalConfig, snapshot_reference_logits};
+use dubu_bench::bench::report::{
     load_json, render_comparison_markdown, render_frontier_markdown, render_run_markdown,
     save_json, write_markdown,
 };
-use dubu::tooling::bench::schema::{BenchmarkRun, SloConfig};
-use dubu::tooling::bench::target::{
-    HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget, Target,
-};
-use dubu::tooling::bench::{PipelineConfig, PipelineTiers, run_pipeline};
-use dubu::tooling::dist::DistConfig;
-use dubu::tooling::engine::{Engine, EngineConfig};
-use dubu::tooling::kernels::{BackendPreference, Device};
-use dubu::tooling::models::LoadOptions;
+use dubu_bench::bench::schema::{BenchmarkRun, SloConfig};
+use dubu_bench::bench::target::{HttpEndpointKind, HttpOpenAiTarget, NativeEngineTarget, Target};
+use dubu_bench::bench::{PipelineConfig, PipelineTiers, run_pipeline};
+use dubu_dist::dist::DistConfig;
+use dubu_engine::engine::{Engine, EngineConfig};
+use dubu_kernels::kernels::{BackendPreference, Device};
+use dubu_models::models::LoadOptions;
 
 use crate::{info_cmd, setup_cmd};
 
@@ -311,27 +309,13 @@ pub struct FrontierArgs {
     pub markdown: Option<PathBuf>,
 }
 
-#[derive(Args)]
-pub struct IngestArgs {
-    /// Target BenchmarkRun JSON artifact to enrich
-    pub run: PathBuf,
-    #[arg(long)]
-    pub lm_eval: Option<PathBuf>,
-    #[arg(long)]
-    pub evalplus: Option<PathBuf>,
-    #[arg(long)]
-    pub livecodebench: Option<PathBuf>,
-    #[arg(short = 'o', long)]
-    pub output: Option<PathBuf>,
-}
-
 fn resolve_default_model_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(m) = explicit {
         return Ok(setup_cmd::resolve_model_input(&m));
     }
-    let paths = dubu::tooling::catalog::Paths::resolve();
-    let saved = dubu::tooling::core::DubuConfig::load_toml_patch(&paths.config_path).ok();
-    let reg = dubu::tooling::catalog::ModelRegistry::load(&paths.registry_path).unwrap_or_default();
+    let paths = dubu_catalog::catalog::Paths::resolve();
+    let saved = dubu_core::core::DubuConfig::load_toml_patch(&paths.config_path).ok();
+    let reg = dubu_catalog::catalog::ModelRegistry::load(&paths.registry_path).unwrap_or_default();
     saved
         .and_then(|s| s.runtime?.default_model)
         .and_then(|id| reg.resolve_path(&id))
@@ -375,9 +359,9 @@ pub(crate) fn cmd_run_eval(
         )?;
         let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
         let speculative = stack.engine.speculative.clone();
-        return dubu::tooling::bench::micro::run_model_bench(
+        return dubu_bench::bench::micro::run_model_bench(
             dev,
-            &dubu::tooling::bench::micro::ModelBenchRequest {
+            &dubu_bench::bench::micro::ModelBenchRequest {
                 model_path,
                 repack_soa: stack.engine.repack_soa,
                 profile: args.profile,
@@ -970,33 +954,6 @@ pub(crate) fn cmd_frontier(args: FrontierArgs) -> Result<()> {
         write_markdown(md_path, &md)?;
     }
     println!("{md}");
-    Ok(())
-}
-
-pub(crate) fn cmd_ingest(args: IngestArgs) -> Result<()> {
-    let mut run: BenchmarkRun = load_json(&args.run)?;
-    let mut added = 0usize;
-    if let Some(ref p) = args.lm_eval {
-        run.external.push(ingest_lm_eval(p)?);
-        added += 1;
-    }
-    if let Some(ref p) = args.evalplus {
-        run.external.push(ingest_evalplus(p)?);
-        added += 1;
-    }
-    if let Some(ref p) = args.livecodebench {
-        run.external.push(ingest_livecodebench(p)?);
-        added += 1;
-    }
-    if added == 0 {
-        bail!("specify at least one external artifact (--lm-eval, --evalplus, --livecodebench)");
-    }
-    let out_path = args.output.unwrap_or(args.run);
-    save_json(&out_path, &run)?;
-    println!(
-        "updated {} with {added} external harness result(s)",
-        out_path.display()
-    );
     Ok(())
 }
 

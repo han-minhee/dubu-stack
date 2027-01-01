@@ -1,0 +1,48 @@
+[package]
+name = "dubu-npu"
+description = "On-die NPU probes, calibration, dependency provisioning, and hybrid offload backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["cubecl/wgpu", "dubu-kernels/wgpu"]
+vulkan = ["wgpu", "cubecl/vulkan", "dubu-kernels/vulkan"]
+metal = ["wgpu", "cubecl/wgpu-msl", "dubu-kernels/metal"]
+metal-native = ["cubecl/metal", "dubu-kernels/metal-native"]
+hip = ["cubecl/hip", "cubecl/hip-rocwmma", "dubu-kernels/hip"]
+cuda = ["cubecl/cuda", "dubu-kernels/cuda"]
+cpu = ["cubecl/cpu", "dubu-kernels/cpu"]
+
+[dependencies]
+dubu-core.workspace = true
+dubu-kernels.workspace = true
+cubecl.workspace = true
+half.workspace = true
+hex.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { workspace = true, features = ["blocking", "json", "native-tls"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

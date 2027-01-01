@@ -1,0 +1,42 @@
+[package]
+name = "dubu-engine"
+description = "Inference engine lifecycle, continuous batching, speculative decoding, and constrained grammars"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wgpu = ["dubu-kernels/wgpu", "dubu-dist/wgpu", "dubu-kv/wgpu", "dubu-npu/wgpu", "dubu-models/wgpu"]
+vulkan = ["wgpu", "dubu-kernels/vulkan", "dubu-dist/vulkan", "dubu-kv/vulkan", "dubu-npu/vulkan", "dubu-models/vulkan"]
+metal = ["wgpu", "dubu-kernels/metal", "dubu-dist/metal", "dubu-kv/metal", "dubu-npu/metal", "dubu-models/metal"]
+metal-native = ["dubu-kernels/metal-native", "dubu-dist/metal-native", "dubu-kv/metal-native", "dubu-npu/metal-native", "dubu-models/metal-native"]
+hip = ["dubu-kernels/hip", "dubu-dist/hip", "dubu-kv/hip", "dubu-npu/hip", "dubu-models/hip"]
+cuda = ["dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "dubu-npu/cuda", "dubu-models/cuda"]
+cpu = ["dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-npu/cpu", "dubu-models/cpu"]
+usb4-rdma = ["dubu-dist/usb4-rdma", "dubu-models/usb4-rdma"]
+
+[dependencies]
+dubu-core.workspace = true
+dubu-tokenizer.workspace = true
+dubu-kernels.workspace = true
+dubu-dist.workspace = true
+dubu-kv.workspace = true
+dubu-npu.workspace = true
+dubu-models.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

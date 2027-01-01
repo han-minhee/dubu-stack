@@ -1,18 +1,22 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use dubu::tooling::core::DubuConfig;
-use dubu::tooling::dist::{DistConfig, ParallelMode};
-use dubu::tooling::engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig, TokenEvent};
-use dubu::tooling::kernels::Device;
-use dubu::tooling::kv::KvDType;
-use dubu::tooling::models::LoadOptions;
+use dubu_core::core::DubuConfig;
+use dubu_dist::dist::{DistConfig, ParallelMode};
+use dubu_engine::engine::{Engine, EngineConfig, GenerateParams, SpeculativeConfig, TokenEvent};
+use dubu_kernels::kernels::Device;
+use dubu_kv::kv::KvDType;
+use dubu_models::models::LoadOptions;
 
 use crate::args::PowerUserArgs;
-use crate::profile_cmd;
-use crate::server_client::{load_response_format, parse_keep_alive_secs};
+use crate::server_client::{
+    ChatRequestOptions, ChatStreamEvent, ChatTurn, configured_client, load_response_format,
+    parse_keep_alive_secs,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_run(
@@ -26,26 +30,14 @@ pub(crate) fn cmd_run(
     repack_soa: bool,
     speculative: SpeculativeConfig,
     dist_cfg: DistConfig,
-    loras: Vec<dubu::tooling::engine::LoraLoadSpec>,
+    loras: Vec<dubu_engine::engine::LoraLoadSpec>,
     power: &PowerUserArgs,
     json: bool,
     quiet: bool,
 ) -> Result<()> {
-    let profile = match power.profile.as_deref() {
-        Some(name) => Some(profile_cmd::load_profile(name)?),
-        None => None,
-    };
-    let eff_temp = temperature
-        .or_else(|| profile.as_ref().and_then(|p| p.temperature))
-        .unwrap_or(0.0);
-    let eff_top_k = power
-        .top_k
-        .or_else(|| profile.as_ref().and_then(|p| p.top_k))
-        .unwrap_or(40);
-    let eff_top_p = power
-        .top_p
-        .or_else(|| profile.as_ref().and_then(|p| p.top_p))
-        .unwrap_or(0.95);
+    let eff_temp = temperature.unwrap_or(0.0);
+    let eff_top_k = power.top_k.unwrap_or(40);
+    let eff_top_p = power.top_p.unwrap_or(0.95);
     if let Some(ref s) = power.schema {
         let _ = load_response_format(s)?;
     }
@@ -58,7 +50,7 @@ pub(crate) fn cmd_run(
     }
     if let Some(ref eff) = power.reasoning_effort {
         anyhow::ensure!(
-            dubu::tooling::tokenizer::ReasoningEffort::parse(eff).is_some(),
+            dubu_tokenizer::tokenizer::ReasoningEffort::parse(eff).is_some(),
             "invalid --reasoning-effort '{eff}' (expected off, low, medium, high, or xhigh)"
         );
     }
@@ -72,22 +64,10 @@ pub(crate) fn cmd_run(
         || power.typical_p.is_some()
         || power.top_n_sigma.is_some()
         || power.mirostat.is_some()
-        || power.reasoning_effort.is_some()
-        || profile.as_ref().is_some_and(|p| {
-            p.schema.is_some()
-                || p.grammar.is_some()
-                || p.min_p.is_some()
-                || p.dry_multiplier.is_some()
-                || p.rep_penalty.is_some()
-                || p.freq_penalty.is_some()
-                || p.pres_penalty.is_some()
-                || p.typical_p.is_some()
-                || p.top_n_sigma.is_some()
-                || p.mirostat.is_some()
-        });
+        || power.reasoning_effort.is_some();
     if has_server_only_flags && !quiet {
         eprintln!(
-            "warning: advanced grammar/sampler/effort flags are validated here; use `dubu chat` against `dubu serve` until local engine wiring lands"
+            "warning: advanced grammar/sampler/effort flags are validated here; use `dubu run -i` against `dubu serve` or `dubu-kimchi` for full server-side controls"
         );
     }
 
@@ -218,4 +198,154 @@ pub(crate) fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Resu
         return Ok(true);
     }
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cmd_run_interactive(
+    url_override: Option<&str>,
+    config_path: Option<&std::path::Path>,
+    sets: &[String],
+    model: Option<PathBuf>,
+    positional: Vec<String>,
+    max_tokens: usize,
+    temperature: Option<f32>,
+    power: &PowerUserArgs,
+) -> Result<()> {
+    let (url, client) = configured_client(url_override, config_path, sets)?;
+    let status = client.fetch_status().await;
+    if !status.reachable {
+        anyhow::bail!(
+            "no running dubu server at {url}. Start one with `dubu serve`, or use `dubu-kimchi` for full agent chat."
+        );
+    }
+
+    let chosen_model = model
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .or_else(|| positional.into_iter().next())
+        .or_else(|| {
+            status
+                .models
+                .iter()
+                .find(|m| m.state == "loaded")
+                .or_else(|| status.models.first())
+                .map(|m| m.id.clone())
+        })
+        .unwrap_or_else(|| "default".to_owned());
+
+    let response_format = power
+        .schema
+        .as_deref()
+        .map(load_response_format)
+        .transpose()?;
+    let grammar = power
+        .grammar
+        .as_deref()
+        .map(|g| {
+            std::fs::read_to_string(g)
+                .with_context(|| format!("failed to read grammar file {}", g.display()))
+        })
+        .transpose()?;
+    if let Some(ref ka) = power.keep_alive {
+        let _ = parse_keep_alive_secs(ka)?;
+    }
+
+    let opts = ChatRequestOptions {
+        temperature: temperature.unwrap_or(0.7),
+        max_tokens: (max_tokens > 0).then_some(max_tokens),
+        top_k: power.top_k,
+        top_p: power.top_p,
+        enable_thinking: None,
+        reasoning_effort: power.reasoning_effort.clone(),
+        min_p: power.min_p,
+        typical_p: power.typical_p,
+        top_n_sigma: power.top_n_sigma,
+        dry_multiplier: power.dry_multiplier,
+        rep_penalty: power.rep_penalty,
+        freq_penalty: power.freq_penalty,
+        pres_penalty: power.pres_penalty,
+        mirostat: power.mirostat,
+        response_format,
+        grammar,
+        keep_alive: power.keep_alive.clone(),
+    };
+
+    eprintln!("dubu REPL -> {url} (model: {chosen_model}). Commands: /clear, /exit (or Ctrl+D).");
+    let mut history: Vec<ChatTurn> = Vec::new();
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        eprint!("> ");
+        let _ = io::stderr().flush();
+        line.clear();
+        let n = stdin.lock().read_line(&mut line)?;
+        if n == 0 {
+            eprintln!();
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed {
+            "/exit" | "/quit" => break,
+            "/clear" => {
+                history.clear();
+                eprintln!("(history cleared)");
+                continue;
+            }
+            _ => {}
+        }
+
+        history.push(ChatTurn {
+            role: "user".to_owned(),
+            content: trimmed.to_owned(),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut assistant = String::new();
+        let mut in_reasoning = false;
+        let mut errored = false;
+        client
+            .stream_chat_with_options(&chosen_model, &history, &opts, cancel, |ev| match ev {
+                ChatStreamEvent::Reasoning(chunk) => {
+                    if !in_reasoning {
+                        eprint!("[thinking] ");
+                        in_reasoning = true;
+                    }
+                    eprint!("{chunk}");
+                    let _ = io::stderr().flush();
+                }
+                ChatStreamEvent::Content(chunk) => {
+                    if in_reasoning {
+                        eprintln!();
+                        in_reasoning = false;
+                    }
+                    print!("{chunk}");
+                    let _ = io::stdout().flush();
+                    assistant.push_str(&chunk);
+                }
+                ChatStreamEvent::Done { .. } => {
+                    if in_reasoning {
+                        eprintln!();
+                    }
+                    println!();
+                }
+                ChatStreamEvent::Error(err) => {
+                    if in_reasoning {
+                        eprintln!();
+                    }
+                    eprintln!("\nerror: {err}");
+                    errored = true;
+                }
+            })
+            .await;
+        if errored {
+            history.pop();
+        } else if !assistant.is_empty() {
+            history.push(ChatTurn {
+                role: "assistant".to_owned(),
+                content: assistant,
+            });
+        }
+    }
+    Ok(())
 }

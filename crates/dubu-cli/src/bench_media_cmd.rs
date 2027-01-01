@@ -7,21 +7,21 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Args;
-use dubu::tooling::kernels::{BackendPreference, Device, norm};
-use dubu::tooling::models::diffusion::flux3_klein::{Flux3KleinConfig, GpuFlux3StreamBlock};
-use dubu::tooling::models::diffusion::gpu_ops::{
+use dubu_kernels::kernels::{BackendPreference, Device, norm};
+use dubu_models::models::diffusion::flux3_klein::{Flux3KleinConfig, GpuFlux3StreamBlock};
+use dubu_models::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, add_inplace_gpu, bidirectional_attention_gpu,
     build_joint_2d_rope_tables, concat_rows_gpu, forward_shared_input, forward_swiglu_pair,
     layer_norm_dual_stream_modulate_gpu, residual_dual_stream_gated_add_gpu, rms_norm_modulate_gpu,
     rms_norm_rotary_tables_inplace_gpu, sigmoid_mul_chunked, split_gate_up_swiglu_gpu,
     split_rows_gpu,
 };
-use dubu::tooling::models::diffusion::krea2_turbo::{GpuKrea2DitBlock, Krea2TurboConfig};
-use dubu::tooling::models::diffusion::minimax_h3::MiniMaxH3DitConfig;
-use dubu::tooling::models::diffusion::minimax_h3_gpu::{
+use dubu_models::models::diffusion::krea2_turbo::{GpuKrea2DitBlock, Krea2TurboConfig};
+use dubu_models::models::diffusion::minimax_h3::MiniMaxH3DitConfig;
+use dubu_models::models::diffusion::minimax_h3_gpu::{
     GpuMiniMaxH3Block, GpuMiniMaxH3DitModel, MiniMaxH3GpuScratch,
 };
-use dubu::tooling::models::diffusion::teacache::{
+use dubu_models::models::diffusion::teacache::{
     TeaCacheConfig, TeaCacheController, TeaCacheDecision,
 };
 use serde::{Deserialize, Serialize};
