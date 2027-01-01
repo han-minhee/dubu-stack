@@ -26,6 +26,22 @@ pub const DEFAULT_CONVROT_GROUP_SIZE: usize = 256;
 /// Maximum finite magnitude representable in OCP FP8 E4M3FN (`0x7E` = `448.0`).
 pub const FP8_E4M3FN_MAX: f32 = 448.0;
 
+/// Supported low-rank branch ranks for SVDQuant W4A4.
+pub const SVDQUANT_RANKS: [usize; 3] = [16, 32, 64];
+
+const SVDQUANT_PRNG_SEED: u64 = 0x5356_4451_5741_3441;
+const SVDQUANT_OVERSAMPLE: usize = 8;
+const SVDQUANT_POWER_ITERS: usize = 2;
+
+/// Validate that an SVDQuant low-rank branch rank is one of `{16, 32, 64}`.
+pub fn validate_svdquant_rank(rank: usize) -> Result<()> {
+    ensure!(
+        SVDQUANT_RANKS.contains(&rank),
+        "invalid SVDQuant rank {rank} (expected one of 16, 32, 64)"
+    );
+    Ok(())
+}
+
 /// Compute-native media quantization format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -35,20 +51,39 @@ pub enum MediaQuantFormat {
     W8A8Int8ConvRot { group_size: usize },
     /// Scaled FP8 E4M3FN (`float8_e4m3fn`) with per-tensor FP32 scale.
     Fp8E4M3Scaled,
+    /// SVDQuant W4A4: symmetric signed INT4 residual quantized with per-row FP32 scales plus
+    /// an FP16 low-rank branch (`rank in {16, 32, 64}`).
+    SvdQuantW4A4 { rank: usize },
 }
 
 impl MediaQuantFormat {
+    /// Construct an SVDQuant W4A4 format, validating `rank in {16, 32, 64}`.
+    pub fn svdquant_w4a4(rank: usize) -> Result<Self> {
+        validate_svdquant_rank(rank)?;
+        Ok(Self::SvdQuantW4A4 { rank })
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
+        let lower = s.to_ascii_lowercase();
+        match lower.as_str() {
             "w8a8-int8-convrot" | "int8-convrot" | "media-speed" | "media-speed-int8" => {
                 Ok(Self::W8A8Int8ConvRot {
                     group_size: DEFAULT_CONVROT_GROUP_SIZE,
                 })
             }
             "fp8-e4m3" | "fp8-e4m3fn" | "fp8" | "media-speed-fp8" => Ok(Self::Fp8E4M3Scaled),
-            other => bail!(
-                "unknown media quant format '{other}' (expected w8a8-int8-convrot or fp8-e4m3)"
-            ),
+            other => {
+                if let Some(rank_str) = other.strip_prefix("svdquant-w4a4-r") {
+                    let Ok(rank) = rank_str.parse::<usize>() else {
+                        bail!("invalid SVDQuant rank '{rank_str}' (expected r16, r32, or r64)");
+                    };
+                    validate_svdquant_rank(rank)?;
+                    return Ok(Self::SvdQuantW4A4 { rank });
+                }
+                bail!(
+                    "unknown media quant format '{other}' (expected w8a8-int8-convrot, fp8-e4m3, or svdquant-w4a4-r16|r32|r64)"
+                )
+            }
         }
     }
 
@@ -56,6 +91,12 @@ impl MediaQuantFormat {
         match self {
             Self::W8A8Int8ConvRot { .. } => "w8a8-int8-convrot",
             Self::Fp8E4M3Scaled => "fp8-e4m3",
+            Self::SvdQuantW4A4 { rank } => match rank {
+                16 => "svdquant-w4a4-r16",
+                32 => "svdquant-w4a4-r32",
+                64 => "svdquant-w4a4-r64",
+                _ => "svdquant-w4a4",
+            },
         }
     }
 
@@ -63,6 +104,12 @@ impl MediaQuantFormat {
         match self {
             Self::W8A8Int8ConvRot { .. } => "int8_convrot",
             Self::Fp8E4M3Scaled => "fp8_e4m3fn_scaled",
+            Self::SvdQuantW4A4 { rank } => match rank {
+                16 => "svdquant_w4a4_r16",
+                32 => "svdquant_w4a4_r32",
+                64 => "svdquant_w4a4_r64",
+                _ => "svdquant_w4a4",
+            },
         }
     }
 }
@@ -234,6 +281,7 @@ pub fn should_quantize_media_tensor(
             select_convrot_group_size(cols, group_size).is_some()
         }
         MediaQuantFormat::Fp8E4M3Scaled => true,
+        MediaQuantFormat::SvdQuantW4A4 { rank } => validate_svdquant_rank(rank).is_ok(),
     }
 }
 
@@ -518,6 +566,628 @@ pub fn distortion_metrics(reference: &[f32], reconstructed: &[f32]) -> Result<(f
     Ok(distortion_metrics_from_stats(&stats, reference.len()))
 }
 
+/// Quantize a matrix to symmetric signed INT4 (`[-7, 7]`), packed two nibbles per byte with
+/// per-row FP32 scales. Even columns occupy the low nibble and odd columns the high nibble;
+/// an odd final column pads the high nibble with zero.
+pub fn quantize_w4_symmetric_per_row(
+    residual: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, Vec<f32>)> {
+    ensure!(cols > 0, "W4 quantization requires cols > 0");
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("W4 shape {rows}x{cols} overflow"))?;
+    ensure!(
+        residual.len() == expected,
+        "W4 residual length {} != rows({rows}) * cols({cols})",
+        residual.len()
+    );
+    ensure!(
+        residual.iter().all(|v| v.is_finite()),
+        "W4 residual contains NaN/Inf"
+    );
+    let packed_cols = cols.div_ceil(2);
+    let packed_len = rows
+        .checked_mul(packed_cols)
+        .ok_or_else(|| anyhow::anyhow!("W4 packed shape overflow"))?;
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; rows];
+
+    packed
+        .par_chunks_mut(packed_cols)
+        .zip(scales.par_iter_mut())
+        .enumerate()
+        .try_for_each(|(r, (packed_row, scale_slot))| -> Result<()> {
+            let row = &residual[r * cols..(r + 1) * cols];
+            let max_abs = row.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let scale = (max_abs / 7.0).max(1e-12);
+            let inv_scale = 1.0 / scale;
+            *scale_slot = scale;
+            for (c, &value) in row.iter().enumerate() {
+                let q = (value * inv_scale).round().clamp(-7.0, 7.0) as i8;
+                let nibble = (q & 0x0F) as u8;
+                let byte = &mut packed_row[c / 2];
+                if c.is_multiple_of(2) {
+                    *byte |= nibble;
+                } else {
+                    *byte |= nibble << 4;
+                }
+            }
+            Ok(())
+        })?;
+    Ok((packed, scales))
+}
+
+/// Dequantize symmetric signed INT4 (`[-7, 7]`, two nibbles per byte) with per-row FP32 scales.
+pub fn dequantize_w4_symmetric_per_row(
+    packed: &[u8],
+    scales: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>> {
+    ensure!(cols > 0, "W4 dequantization requires cols > 0");
+    let packed_cols = cols.div_ceil(2);
+    let expected_packed = rows
+        .checked_mul(packed_cols)
+        .ok_or_else(|| anyhow::anyhow!("W4 packed shape overflow"))?;
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("W4 shape {rows}x{cols} overflow"))?;
+    ensure!(
+        packed.len() == expected_packed,
+        "W4 packed length {} != rows({rows}) * packed_cols({packed_cols})",
+        packed.len()
+    );
+    ensure!(
+        scales.len() == rows,
+        "W4 scale length {} != rows({rows})",
+        scales.len()
+    );
+    ensure!(
+        scales.iter().all(|s| s.is_finite()),
+        "W4 scales contain NaN/Inf"
+    );
+    let mut out = vec![0.0f32; expected];
+    out.par_chunks_mut(cols)
+        .enumerate()
+        .for_each(|(r, row_out)| {
+            let scale = scales[r];
+            let packed_row = &packed[r * packed_cols..(r + 1) * packed_cols];
+            for (c, dst) in row_out.iter_mut().enumerate() {
+                let byte = packed_row[c / 2];
+                let nibble = if c.is_multiple_of(2) {
+                    byte & 0x0F
+                } else {
+                    (byte >> 4) & 0x0F
+                };
+                let q = ((nibble << 4) as i8) >> 4;
+                *dst = (q as f32) * scale;
+            }
+        });
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "W4 dequantization overflowed to non-finite values"
+    );
+    Ok(out)
+}
+
+/// Quantized SVDQuant W4A4 tensor: packed INT4 residual, per-row scales, and FP16 low-rank
+/// factors `L (rows x rank)` and `R (rank x cols)`.
+#[derive(Debug, Clone)]
+pub struct SvdQuantW4A4Result {
+    pub rows: usize,
+    pub cols: usize,
+    pub rank: usize,
+    pub packed_cols: usize,
+    pub packed_q: Vec<u8>,
+    pub scales: Vec<f32>,
+    pub l_f16: Vec<f16>,
+    pub r_f16: Vec<f16>,
+    pub psnr_db: f64,
+    pub sqnr_db: f64,
+    pub max_abs_err: f32,
+}
+
+fn add_low_rank_f16_product(
+    l_f16: &[f16],
+    r_f16: &[f16],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("low-rank output shape overflow"))?;
+    ensure!(out.len() == expected, "low-rank output length mismatch");
+    ensure!(
+        l_f16.len() == rows.checked_mul(rank).unwrap_or(0),
+        "low-rank L length {} != rows({rows}) * rank({rank})",
+        l_f16.len()
+    );
+    ensure!(
+        r_f16.len() == rank.checked_mul(cols).unwrap_or(0),
+        "low-rank R length {} != rank({rank}) * cols({cols})",
+        r_f16.len()
+    );
+    ensure!(
+        l_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant L factor contains NaN/Inf"
+    );
+    ensure!(
+        r_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant R factor contains NaN/Inf"
+    );
+    out.par_chunks_mut(cols)
+        .enumerate()
+        .try_for_each(|(i, out_row)| -> Result<()> {
+            let l_row = &l_f16[i * rank..(i + 1) * rank];
+            for (a, &lv) in l_row.iter().enumerate() {
+                let lf = lv.to_f32();
+                if lf == 0.0 {
+                    continue;
+                }
+                let r_row = &r_f16[a * cols..(a + 1) * cols];
+                for (dst, &rv) in out_row.iter_mut().zip(r_row.iter()) {
+                    *dst += lf * rv.to_f32();
+                }
+            }
+            Ok(())
+        })?;
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "low-rank reconstruction overflowed to non-finite values"
+    );
+    Ok(())
+}
+
+/// Reconstruct `L_f16 * R_f16 + dequant_w4(packed_q)` for a quantized SVDQuant tensor.
+pub fn reconstruct_svdquant_w4a4(result: &SvdQuantW4A4Result) -> Result<Vec<f32>> {
+    validate_svdquant_rank(result.rank)?;
+    ensure!(
+        result.scales.iter().all(|s| s.is_finite()),
+        "SVDQuant scales contain NaN/Inf"
+    );
+    ensure!(
+        result.l_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant L factor contains NaN/Inf"
+    );
+    ensure!(
+        result.r_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant R factor contains NaN/Inf"
+    );
+    let mut out = dequantize_w4_symmetric_per_row(
+        &result.packed_q,
+        &result.scales,
+        result.rows,
+        result.cols,
+    )?;
+    add_low_rank_f16_product(
+        &result.l_f16,
+        &result.r_f16,
+        result.rows,
+        result.cols,
+        result.rank,
+        &mut out,
+    )?;
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "SVDQuant reconstruction contains non-finite values"
+    );
+    Ok(out)
+}
+
+/// Deterministic SplitMix64 PRNG for the randomized SVD range finder.
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_signed_unit(&mut self) -> f32 {
+        let unit = |bits: u64| -> f32 {
+            let u = ((bits >> 40) as f32) / ((1u64 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+        let a = self.next_u64();
+        let b = self.next_u64();
+        0.5 * (unit(a) + unit(b))
+    }
+}
+
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc += (x as f64) * (y as f64);
+    }
+    acc as f32
+}
+
+/// Column-major modified Gram-Schmidt with one reorthogonalization pass.
+fn orthonormalize_columns(data: &mut [f32], rows: usize, cols: usize) -> Result<()> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("orthonormalize shape overflow"))?;
+    ensure!(
+        data.len() == expected,
+        "orthonormalize buffer length mismatch"
+    );
+    for j in 0..cols {
+        let (prefix, rest) = data.split_at_mut(j * rows);
+        let col_j = &mut rest[..rows];
+        for _pass in 0..2 {
+            for col_i in prefix.chunks_exact(rows) {
+                let dot = dot_f32(col_j, col_i);
+                if dot != 0.0 {
+                    for (a, &b) in col_j.iter_mut().zip(col_i.iter()) {
+                        *a -= dot * b;
+                    }
+                }
+            }
+        }
+        let norm = col_j
+            .iter()
+            .fold(0.0f64, |acc, &v| acc + (v as f64) * (v as f64))
+            .sqrt();
+        ensure!(
+            norm.is_finite(),
+            "orthonormalization produced non-finite norm"
+        );
+        if norm > 1e-15 {
+            let inv = (1.0 / norm) as f32;
+            for v in col_j.iter_mut() {
+                *v *= inv;
+            }
+        } else {
+            for v in col_j.iter_mut() {
+                *v = 0.0;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Jacobi eigendecomposition of a real symmetric matrix, returning eigenvalues sorted
+/// descending and eigenvectors as columns (row-major `n x n`).
+fn jacobi_symmetric_eigen(matrix: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>)> {
+    ensure!(
+        matrix.len() == n.checked_mul(n).unwrap_or(0),
+        "jacobi matrix length mismatch"
+    );
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut a = matrix.to_vec();
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    const MAX_SWEEPS: usize = 64;
+    for _sweep in 0..MAX_SWEEPS {
+        let mut off = 0.0f64;
+        let mut diag_max = 0.0f64;
+        for i in 0..n {
+            let diag = a[i * n + i].abs();
+            diag_max = diag_max.max(diag);
+            for j in (i + 1)..n {
+                let val = a[i * n + j];
+                off += val * val;
+            }
+        }
+        if off <= 1e-28 * n as f64 * (1.0 + diag_max * diag_max) {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                if apq.abs() <= f64::EPSILON * (1.0 + app.abs() + aqq.abs()) {
+                    continue;
+                }
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = a[k * n + p];
+                    let akq = a[k * n + q];
+                    let new_kp = c * akp - s * akq;
+                    let new_kq = s * akp + c * akq;
+                    a[k * n + p] = new_kp;
+                    a[p * n + k] = new_kp;
+                    a[k * n + q] = new_kq;
+                    a[q * n + k] = new_kq;
+                }
+                let new_app = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+                let new_aqq = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+                a[p * n + p] = new_app;
+                a[q * n + q] = new_aqq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+                for k in 0..n {
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let mut pairs: Vec<(f64, usize)> = (0..n).map(|i| (a[i * n + i], i)).collect();
+    ensure!(
+        pairs.iter().all(|(val, _)| val.is_finite()),
+        "jacobi eigen decomposition produced non-finite eigenvalue"
+    );
+    pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let values = pairs.iter().map(|(val, _)| *val).collect();
+    let mut vectors = vec![0.0f64; n * n];
+    for (out_col, &(_val, src_col)) in pairs.iter().enumerate() {
+        for row in 0..n {
+            vectors[row * n + out_col] = v[row * n + src_col];
+        }
+    }
+    Ok((values, vectors))
+}
+
+/// Deterministic randomized truncated SVD returning `L (rows x rank)` and
+/// `R (rank x cols)` factors such that `W ~= L * R`. Extra rank slots are zero-padded
+/// when `rank` exceeds the smaller matrix dimension.
+fn randomized_truncated_svd(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let l_out_len = rows
+        .checked_mul(rank)
+        .ok_or_else(|| anyhow::anyhow!("SVDQuant L shape overflow"))?;
+    let r_out_len = rank
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("SVDQuant R shape overflow"))?;
+    let mut l_out = vec![0.0f32; l_out_len];
+    let mut r_out = vec![0.0f32; r_out_len];
+    let k = rank.min(rows).min(cols);
+    if k == 0 || weights.iter().all(|&v| v == 0.0) {
+        return Ok((l_out, r_out));
+    }
+    let min_dim = rows.min(cols);
+    let l_dim = k
+        .checked_add(SVDQUANT_OVERSAMPLE)
+        .unwrap_or(min_dim)
+        .min(min_dim);
+    ensure!(l_dim > 0, "randomized SVD subspace must be non-empty");
+
+    let mut prng = SplitMix64::new(SVDQUANT_PRNG_SEED);
+    let mut omega = vec![0.0f32; l_dim * cols];
+    for slot in omega.iter_mut() {
+        *slot = prng.next_signed_unit();
+    }
+
+    // Y = W * Omega (rows x l_dim, column-major).
+    let mut y = vec![0.0f32; l_dim * rows];
+    y.par_chunks_mut(rows).enumerate().for_each(|(j, y_col)| {
+        let o_col = &omega[j * cols..(j + 1) * cols];
+        for i in 0..rows {
+            y_col[i] = dot_f32(&weights[i * cols..(i + 1) * cols], o_col);
+        }
+    });
+
+    for _ in 0..SVDQUANT_POWER_ITERS {
+        orthonormalize_columns(&mut y, rows, l_dim)?;
+        // Z = W^T * Y (cols x l_dim, column-major).
+        let mut z = vec![0.0f32; l_dim * cols];
+        z.par_chunks_mut(cols).enumerate().for_each(|(j, z_col)| {
+            let q_col = &y[j * rows..(j + 1) * rows];
+            for r in 0..rows {
+                let coeff = q_col[r];
+                if coeff != 0.0 {
+                    let w_row = &weights[r * cols..(r + 1) * cols];
+                    for (dst, &wv) in z_col.iter_mut().zip(w_row.iter()) {
+                        *dst += coeff * wv;
+                    }
+                }
+            }
+        });
+        orthonormalize_columns(&mut z, cols, l_dim)?;
+        // Y = W * Z (rows x l_dim, column-major).
+        let mut y_next = vec![0.0f32; l_dim * rows];
+        y_next
+            .par_chunks_mut(rows)
+            .enumerate()
+            .for_each(|(j, y_col)| {
+                let z_col = &z[j * cols..(j + 1) * cols];
+                for i in 0..rows {
+                    y_col[i] = dot_f32(&weights[i * cols..(i + 1) * cols], z_col);
+                }
+            });
+        y = y_next;
+    }
+    orthonormalize_columns(&mut y, rows, l_dim)?;
+    let q = y;
+
+    // B = Q^T * W (l_dim x cols, row-major).
+    let mut b = vec![0.0f32; l_dim * cols];
+    b.par_chunks_mut(cols).enumerate().for_each(|(j, b_row)| {
+        let q_col = &q[j * rows..(j + 1) * rows];
+        for r in 0..rows {
+            let coeff = q_col[r];
+            if coeff != 0.0 {
+                let w_row = &weights[r * cols..(r + 1) * cols];
+                for (dst, &wv) in b_row.iter_mut().zip(w_row.iter()) {
+                    *dst += coeff * wv;
+                }
+            }
+        }
+    });
+
+    // C = B * B^T (l_dim x l_dim, f64).
+    let mut c = vec![0.0f64; l_dim * l_dim];
+    for i in 0..l_dim {
+        let bi = &b[i * cols..(i + 1) * cols];
+        for j in i..l_dim {
+            let bj = &b[j * cols..(j + 1) * cols];
+            let mut sum = 0.0f64;
+            for (&x, &y_val) in bi.iter().zip(bj.iter()) {
+                sum += (x as f64) * (y_val as f64);
+            }
+            c[i * l_dim + j] = sum;
+            c[j * l_dim + i] = sum;
+        }
+    }
+    let (eigvals, eigvecs) = jacobi_symmetric_eigen(&c, l_dim)?;
+
+    let mut u_cols = vec![0.0f32; k * rows];
+    u_cols
+        .par_chunks_mut(rows)
+        .enumerate()
+        .for_each(|(a, u_col)| {
+            for j in 0..l_dim {
+                let coeff = eigvecs[j * l_dim + a] as f32;
+                if coeff != 0.0 {
+                    let q_col = &q[j * rows..(j + 1) * rows];
+                    for (dst, &qv) in u_col.iter_mut().zip(q_col.iter()) {
+                        *dst += coeff * qv;
+                    }
+                }
+            }
+        });
+    let mut v_cols = vec![0.0f32; k * cols];
+    let sigmas: Vec<f64> = eigvals[..k].iter().map(|eig| eig.max(0.0).sqrt()).collect();
+    v_cols
+        .par_chunks_mut(cols)
+        .enumerate()
+        .for_each(|(a, v_col)| {
+            let sigma = sigmas[a];
+            if !sigma.is_finite() || sigma <= 1e-30 {
+                return;
+            }
+            let inv_sigma = (1.0 / sigma) as f32;
+            for j in 0..l_dim {
+                let coeff = (eigvecs[j * l_dim + a] as f32) * inv_sigma;
+                if coeff != 0.0 {
+                    let b_row = &b[j * cols..(j + 1) * cols];
+                    for (dst, &bv) in v_col.iter_mut().zip(b_row.iter()) {
+                        *dst += coeff * bv;
+                    }
+                }
+            }
+        });
+
+    // Split each singular value sigma across L and R as sqrt(sigma) * U and
+    // sqrt(sigma) * V^T for balanced FP16 dynamic range.
+    for a in 0..k {
+        let sigma = sigmas[a];
+        let split = if sigma.is_finite() && sigma > 0.0 {
+            sigma.sqrt() as f32
+        } else {
+            0.0
+        };
+        for i in 0..rows {
+            l_out[i * rank + a] = u_cols[a * rows + i] * split;
+        }
+        for c_idx in 0..cols {
+            r_out[a * cols + c_idx] = v_cols[a * cols + c_idx] * split;
+        }
+    }
+    Ok((l_out, r_out))
+}
+
+/// Quantize a 2D weight matrix `[rows, cols]` with SVDQuant W4A4: a deterministic FP16
+/// rank-`r` low-rank branch plus a symmetric signed INT4 residual quantized with per-row
+/// FP32 scales.
+pub fn quantize_svdquant_w4a4(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+) -> Result<SvdQuantW4A4Result> {
+    validate_svdquant_rank(rank)?;
+    ensure!(rows > 0, "SVDQuant rows must be > 0");
+    ensure!(cols > 0, "SVDQuant cols must be > 0");
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("SVDQuant shape {rows}x{cols} overflow"))?;
+    ensure!(
+        weights.len() == expected,
+        "SVDQuant weight length {} != rows({rows}) * cols({cols})",
+        weights.len()
+    );
+    ensure!(
+        weights.iter().all(|v| v.is_finite()),
+        "SVDQuant weight contains NaN/Inf"
+    );
+
+    let (l_f32, r_f32) = randomized_truncated_svd(weights, rows, cols, rank)?;
+    let l_f16: Vec<f16> = l_f32.iter().map(|&v| f16::from_f32(v)).collect();
+    let r_f16: Vec<f16> = r_f32.iter().map(|&v| f16::from_f32(v)).collect();
+    ensure!(
+        l_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant L factor overflowed FP16"
+    );
+    ensure!(
+        r_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant R factor overflowed FP16"
+    );
+
+    let mut low_rank = vec![0.0f32; expected];
+    add_low_rank_f16_product(&l_f16, &r_f16, rows, cols, rank, &mut low_rank)?;
+    let mut residual = vec![0.0f32; expected];
+    for ((dst, &w), &lr) in residual.iter_mut().zip(weights.iter()).zip(low_rank.iter()) {
+        *dst = w - lr;
+        ensure!(
+            dst.is_finite(),
+            "SVDQuant residual overflowed FP32 during low-rank subtraction"
+        );
+    }
+    let (packed_q, scales) = quantize_w4_symmetric_per_row(&residual, rows, cols)?;
+    let mut result = SvdQuantW4A4Result {
+        rows,
+        cols,
+        rank,
+        packed_cols: cols.div_ceil(2),
+        packed_q,
+        scales,
+        l_f16,
+        r_f16,
+        psnr_db: 0.0,
+        sqnr_db: 0.0,
+        max_abs_err: 0.0,
+    };
+    let reconstructed = reconstruct_svdquant_w4a4(&result)?;
+    let (psnr_db, sqnr_db, max_abs_err) = distortion_metrics(weights, &reconstructed)?;
+    result.psnr_db = psnr_db;
+    result.sqnr_db = sqnr_db;
+    result.max_abs_err = max_abs_err;
+    Ok(result)
+}
+
+fn f16_slice_to_le_bytes(values: &[f16]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<u8>>()
+}
+
 #[derive(Debug, Clone)]
 struct InputTensorEntry {
     name: String,
@@ -621,8 +1291,16 @@ fn decode_to_f32(dtype: &str, bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     }
 }
 
+fn validate_media_quant_config(cfg: &MediaQuantConfig) -> Result<()> {
+    if let MediaQuantFormat::SvdQuantW4A4 { rank } = cfg.format {
+        validate_svdquant_rank(rank)?;
+    }
+    Ok(())
+}
+
 /// Analyze a single `.safetensors` DiT or text-encoder file without writing output.
 pub fn analyze_media_safetensors(input: &Path, cfg: &MediaQuantConfig) -> Result<MediaQuantPlan> {
+    validate_media_quant_config(cfg)?;
     let (_data_base, _meta, entries) = read_single_safetensors_header(input)?;
     let mut quantized_tensors = 0usize;
     let mut preserved_tensors = 0usize;
@@ -638,11 +1316,30 @@ pub fn analyze_media_safetensors(input: &Path, cfg: &MediaQuantConfig) -> Result
             let rows = rows_u as u64;
             let cols = cols_u as u64;
             // 1 byte per weight + FP32 scale(s) + ~72 bytes comfy_quant JSON
-            let scale_bytes = match cfg.format {
-                MediaQuantFormat::W8A8Int8ConvRot { .. } => rows * 4 + 72,
-                MediaQuantFormat::Fp8E4M3Scaled => 4 + 32,
-            };
-            estimated_output_payload_bytes += rows * cols + scale_bytes;
+            match cfg.format {
+                MediaQuantFormat::W8A8Int8ConvRot { .. } => {
+                    estimated_output_payload_bytes += rows
+                        .saturating_mul(cols)
+                        .saturating_add(rows.saturating_mul(4) + 72);
+                }
+                MediaQuantFormat::Fp8E4M3Scaled => {
+                    estimated_output_payload_bytes +=
+                        rows.saturating_mul(cols).saturating_add(4 + 32);
+                }
+                MediaQuantFormat::SvdQuantW4A4 { rank } => {
+                    let packed_cols = cols_u.div_ceil(2) as u64;
+                    let rank_u = rank as u64;
+                    let residual_bytes = rows.saturating_mul(packed_cols);
+                    let scale_bytes = rows.saturating_mul(4);
+                    let l_bytes = rows.saturating_mul(rank_u.saturating_mul(2));
+                    let r_bytes = cols.saturating_mul(rank_u.saturating_mul(2));
+                    estimated_output_payload_bytes += residual_bytes
+                        .saturating_add(scale_bytes)
+                        .saturating_add(l_bytes)
+                        .saturating_add(r_bytes)
+                        .saturating_add(120);
+                }
+            }
         } else {
             preserved_tensors += 1;
             estimated_output_payload_bytes += len;
@@ -731,6 +1428,7 @@ pub fn quantize_media_safetensors(
     output: &Path,
     cfg: &MediaQuantConfig,
 ) -> Result<MediaQuantReport> {
+    validate_media_quant_config(cfg)?;
     let input_bytes = std::fs::metadata(input)
         .with_context(|| format!("stat {}", input.display()))?
         .len();
@@ -819,6 +1517,61 @@ pub fn quantize_media_safetensors(
                         comfy_quant_json: Some(cq_json),
                     });
                 }
+                MediaQuantFormat::SvdQuantW4A4 { rank } => {
+                    validate_svdquant_rank(rank)?;
+                    plan_is_quant.push(Some(rank));
+                    let packed_cols = cols.div_ceil(2);
+                    let packed_shape = if e.shape.len() == 3 {
+                        vec![e.shape[0], e.shape[1], packed_cols]
+                    } else {
+                        vec![rows, packed_cols]
+                    };
+                    let cq_json = json!({
+                        "format": "svdquant_w4a4",
+                        "rank": rank,
+                        "weight_bits": 4,
+                        "symmetric": true,
+                        "weight_scale": "per_row_f32",
+                        "low_rank_dtype": "f16",
+                    })
+                    .to_string()
+                    .into_bytes();
+                    out_specs.push(OutTensorSpec {
+                        name: e.name.clone(),
+                        dtype: "U8",
+                        shape: packed_shape,
+                        byte_len: rows * packed_cols,
+                        comfy_quant_json: None,
+                    });
+                    out_specs.push(OutTensorSpec {
+                        name: format!("{prefix}.weight_scale"),
+                        dtype: "F32",
+                        shape: scale_shape,
+                        byte_len: rows * 4,
+                        comfy_quant_json: None,
+                    });
+                    out_specs.push(OutTensorSpec {
+                        name: format!("{prefix}.svd_l"),
+                        dtype: "F16",
+                        shape: vec![rows, rank],
+                        byte_len: rows * rank * 2,
+                        comfy_quant_json: None,
+                    });
+                    out_specs.push(OutTensorSpec {
+                        name: format!("{prefix}.svd_r"),
+                        dtype: "F16",
+                        shape: vec![rank, cols],
+                        byte_len: rank * cols * 2,
+                        comfy_quant_json: None,
+                    });
+                    out_specs.push(OutTensorSpec {
+                        name: format!("{prefix}.comfy_quant"),
+                        dtype: "U8",
+                        shape: vec![cq_json.len()],
+                        byte_len: cq_json.len(),
+                        comfy_quant_json: Some(cq_json),
+                    });
+                }
             }
         } else {
             plan_is_quant.push(None);
@@ -855,6 +1608,9 @@ pub fn quantize_media_safetensors(
 
     metadata.insert("dubu.quant_recipe".into(), "media-speed".into());
     metadata.insert("dubu.quant_format".into(), cfg.format.id().into());
+    if let MediaQuantFormat::SvdQuantW4A4 { rank } = cfg.format {
+        metadata.insert("dubu.svdquant_rank".into(), rank.to_string());
+    }
 
     let mut header_map = Map::new();
     let mut meta_map = Map::new();
@@ -939,6 +1695,23 @@ pub fn quantize_media_safetensors(
                     spec_cursor += 3;
                     let recon = dequantize_fp8_e4m3_scaled(&q_fp8, scale);
                     (recon, None)
+                }
+                MediaQuantFormat::SvdQuantW4A4 { rank } => {
+                    let result = quantize_svdquant_w4a4(&f32_vals, rows, cols, rank)?;
+                    writer.write_all_hashed(&result.packed_q)?;
+                    writer.write_all_hashed(bytemuck::cast_slice(&result.scales))?;
+                    let l_bytes = f16_slice_to_le_bytes(&result.l_f16);
+                    let r_bytes = f16_slice_to_le_bytes(&result.r_f16);
+                    writer.write_all_hashed(&l_bytes)?;
+                    writer.write_all_hashed(&r_bytes)?;
+                    let cq = out_specs[spec_cursor + 4]
+                        .comfy_quant_json
+                        .as_deref()
+                        .context("missing svdquant comfy_quant payload")?;
+                    writer.write_all_hashed(cq)?;
+                    spec_cursor += 5;
+                    let recon = reconstruct_svdquant_w4a4(&result)?;
+                    (recon, Some(rank))
                 }
             };
 
@@ -1427,5 +2200,481 @@ mod tests {
         assert_eq!(rep_fp8.quantized_tensors, 2);
         assert_eq!(rep_fp8.preserved_tensors, 2);
         assert!(rep_fp8.aggregate_psnr_db > 32.0);
+    }
+
+    #[test]
+    fn svdquant_parse_rank_validation_and_ids() {
+        for rank in [16usize, 32, 64] {
+            let fmt = MediaQuantFormat::parse(&format!("svdquant-w4a4-r{rank}")).unwrap();
+            assert_eq!(fmt, MediaQuantFormat::SvdQuantW4A4 { rank });
+            assert_eq!(fmt, MediaQuantFormat::svdquant_w4a4(rank).unwrap());
+            assert_eq!(fmt.id(), format!("svdquant-w4a4-r{rank}"));
+            assert_eq!(fmt.filename_suffix(), format!("svdquant_w4a4_r{rank}"));
+        }
+        assert!(MediaQuantFormat::parse("svdquant-w4a4-r8").is_err());
+        assert!(MediaQuantFormat::parse("svdquant-w4a4-r128").is_err());
+        assert!(MediaQuantFormat::parse("svdquant-w4a4").is_err());
+        assert!(MediaQuantFormat::parse("SVDQUANT-W4A4-R64").is_ok());
+        assert!(MediaQuantFormat::svdquant_w4a4(0).is_err());
+        assert!(MediaQuantFormat::svdquant_w4a4(24).is_err());
+        assert!(validate_svdquant_rank(32).is_ok());
+        assert!(validate_svdquant_rank(48).is_err());
+    }
+
+    #[test]
+    fn w4_symmetric_packing_handles_odd_cols_and_zero_rows() {
+        let rows = 3usize;
+        let cols = 7usize;
+        let mut mat = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                mat[r * cols + c] = ((r * cols + c) as f32 - 7.0) * 0.4;
+            }
+        }
+        // Row 1 is all zero to exercise zero-division-safe scaling.
+        for c in 0..cols {
+            mat[cols + c] = 0.0;
+        }
+        let (packed, scales) = quantize_w4_symmetric_per_row(&mat, rows, cols).unwrap();
+        assert_eq!(packed.len(), rows * cols.div_ceil(2));
+        assert_eq!(scales.len(), rows);
+        assert!(scales.iter().all(|s| s.is_finite() && *s > 0.0));
+        // Odd column count pads the high nibble of each row's final byte with zero.
+        for r in 0..rows {
+            assert_eq!(packed[(r + 1) * cols.div_ceil(2) - 1] & 0xF0, 0);
+        }
+        assert_eq!(scales[1], 1e-12);
+        let recon = dequantize_w4_symmetric_per_row(&packed, &scales, rows, cols).unwrap();
+        assert!(recon[cols..2 * cols].iter().all(|&v| v == 0.0));
+        let (_, _, max_err) = distortion_metrics(&mat, &recon).unwrap();
+        assert!(max_err < 0.4, "max_err={max_err}");
+
+        // All-zero matrix stays zero and finite.
+        let zeros = vec![0.0f32; 4 * 5];
+        let (zp, zs) = quantize_w4_symmetric_per_row(&zeros, 4, 5).unwrap();
+        assert!(zp.iter().all(|&b| b == 0));
+        assert!(zs.iter().all(|&s| s == 1e-12));
+        let zr = dequantize_w4_symmetric_per_row(&zp, &zs, 4, 5).unwrap();
+        assert!(zr.iter().all(|&v| v == 0.0));
+    }
+
+    fn hadamard_basis(n: usize) -> Vec<f32> {
+        debug_assert!(n.is_power_of_two());
+        let inv = 1.0 / (n as f32).sqrt();
+        let mut out = vec![0.0f32; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let sign = if (i & j).count_ones() % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                out[i * n + j] = sign * inv;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn svdquant_beats_naive_w4_and_improves_with_rank_on_outliers() {
+        let n = 64usize;
+        let had = hadamard_basis(n);
+        let base = lcg_gaussianish(n * n, 0x5D_A4);
+        let mut w: Vec<f32> = base.iter().map(|&v| v * 0.1).collect();
+        // Dense rank-48 exponentially decaying spike stack (an outlier-spiked spectrum).
+        for k in 0..48usize {
+            let amp = 20.0f32 * 0.85f32.powi(k as i32);
+            let u = &had[k * n..(k + 1) * n];
+            for i in 0..n {
+                let ui = u[i];
+                let row = &mut w[i * n..(i + 1) * n];
+                for (j, cell) in row.iter_mut().enumerate() {
+                    *cell += amp * ui * u[j];
+                }
+            }
+        }
+
+        // Naive W4 without the low-rank branch.
+        let (naive_q, naive_scales) = quantize_w4_symmetric_per_row(&w, n, n).unwrap();
+        let naive_recon = dequantize_w4_symmetric_per_row(&naive_q, &naive_scales, n, n).unwrap();
+        let (naive_psnr, _naive_sqnr, _) = distortion_metrics(&w, &naive_recon).unwrap();
+
+        let r16 = quantize_svdquant_w4a4(&w, n, n, 16).unwrap();
+        let r32 = quantize_svdquant_w4a4(&w, n, n, 32).unwrap();
+        let r64 = quantize_svdquant_w4a4(&w, n, n, 64).unwrap();
+        for (result, rank) in [(&r16, 16), (&r32, 32), (&r64, 64)] {
+            assert_eq!(result.rows, n);
+            assert_eq!(result.cols, n);
+            assert_eq!(result.rank, rank);
+            assert_eq!(result.packed_cols, n / 2);
+            assert_eq!(result.packed_q.len(), n * result.packed_cols);
+            assert_eq!(result.scales.len(), n);
+            assert_eq!(result.l_f16.len(), n * rank);
+            assert_eq!(result.r_f16.len(), rank * n);
+            let recon = reconstruct_svdquant_w4a4(result).unwrap();
+            let (psnr, sqnr, max_err) = distortion_metrics(&w, &recon).unwrap();
+            assert!((psnr - result.psnr_db).abs() < 1e-9);
+            assert!((sqnr - result.sqnr_db).abs() < 1e-9);
+            assert!((max_err - result.max_abs_err).abs() < 1e-9);
+        }
+        assert!(
+            r64.psnr_db >= r32.psnr_db && r32.psnr_db >= r16.psnr_db,
+            "PSNR must be monotonic with rank: r16={:.2}, r32={:.2}, r64={:.2}",
+            r16.psnr_db,
+            r32.psnr_db,
+            r64.psnr_db
+        );
+        assert!(
+            r16.psnr_db > naive_psnr + 3.0,
+            "SVDQuant r16 ({:.2} dB) must beat naive W4 ({naive_psnr:.2} dB)",
+            r16.psnr_db
+        );
+        assert!(r16.sqnr_db > 10.0 && r64.sqnr_db > r16.sqnr_db);
+
+        // Determinism: identical inputs reproduce identical packed/f16 factors.
+        let repeat = quantize_svdquant_w4a4(&w, n, n, 16).unwrap();
+        assert_eq!(repeat.packed_q, r16.packed_q);
+        assert_eq!(repeat.scales, r16.scales);
+        assert_eq!(repeat.l_f16, r16.l_f16);
+        assert_eq!(repeat.r_f16, r16.r_f16);
+    }
+
+    #[test]
+    fn svdquant_guards_invalid_inputs_odd_dims_and_zero_matrices() {
+        let small = lcg_gaussianish(8 * 17, 17);
+        assert!(quantize_svdquant_w4a4(&small, 8, 17, 8).is_err());
+        assert!(quantize_svdquant_w4a4(&small, 8, 17, 128).is_err());
+        assert!(quantize_svdquant_w4a4(&small, 8, 16, 16).is_err());
+
+        // Odd in_dim packing.
+        let odd = quantize_svdquant_w4a4(&small, 8, 17, 16).unwrap();
+        assert_eq!(odd.packed_cols, 9);
+        assert_eq!(odd.packed_q.len(), 8 * 9);
+        for r in 0..8 {
+            assert_eq!(odd.packed_q[(r + 1) * 9 - 1] & 0xF0, 0);
+        }
+        let odd_recon = reconstruct_svdquant_w4a4(&odd).unwrap();
+        assert_eq!(odd_recon.len(), 8 * 17);
+        assert!(odd_recon.iter().all(|v| v.is_finite()));
+
+        // NaN / Inf rejection.
+        let mut nan_w = small.clone();
+        nan_w[3] = f32::NAN;
+        assert!(quantize_svdquant_w4a4(&nan_w, 8, 17, 16).is_err());
+        let mut inf_w = small.clone();
+        inf_w[5] = f32::INFINITY;
+        assert!(quantize_svdquant_w4a4(&inf_w, 8, 17, 16).is_err());
+
+        // All-zero matrix is safe and reports perfect reconstruction.
+        let zeros = vec![0.0f32; 8 * 17];
+        let z = quantize_svdquant_w4a4(&zeros, 8, 17, 16).unwrap();
+        assert!(z.psnr_db >= 120.0);
+        assert!(z.sqnr_db >= 120.0);
+        assert_eq!(z.max_abs_err, 0.0);
+        assert!(z.packed_q.iter().all(|&b| b == 0));
+        assert!(z.scales.iter().all(|s| s.is_finite() && *s > 0.0));
+        assert!(
+            reconstruct_svdquant_w4a4(&z)
+                .unwrap()
+                .iter()
+                .all(|v| *v == 0.0)
+        );
+
+        // Rank larger than the matrix rank zero-pads extra factor slots.
+        let tiny = lcg_gaussianish(4 * 4, 7);
+        let padded = quantize_svdquant_w4a4(&tiny, 4, 4, 16).unwrap();
+        for i in 0..4 {
+            for a in 4..16 {
+                assert_eq!(padded.l_f16[i * 16 + a], f16::from_f32(0.0));
+            }
+        }
+        for (idx, &v) in padded.r_f16.iter().enumerate() {
+            if idx / 4 >= 4 {
+                assert_eq!(v, f16::from_f32(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn svdquant_entrypoints_reject_invalid_direct_rank_before_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_path = tmp.path().join("invalid_rank_input.safetensors");
+        let out_path = tmp.path().join("invalid_rank_output.safetensors");
+        let payload = vec![0u8; 16 * 16 * 4];
+        let hdr = serde_json::to_vec(&json!({
+            "__metadata__": { "format": "pt" },
+            "blocks.0.attn.to_q.weight": {
+                "dtype": "F32",
+                "shape": [16, 16],
+                "data_offsets": [0, payload.len()]
+            }
+        }))
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(&payload);
+        std::fs::write(&in_path, &raw).unwrap();
+
+        let cfg = MediaQuantConfig {
+            format: MediaQuantFormat::SvdQuantW4A4 { rank: 8 },
+            min_elements: 16,
+            min_dim: 16,
+            write_receipt: true,
+        };
+        assert!(analyze_media_safetensors(&in_path, &cfg).is_err());
+        let err = quantize_media_safetensors(&in_path, &out_path, &cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid SVDQuant rank"),
+            "unexpected error: {err}"
+        );
+        assert!(!out_path.exists());
+        assert!(!out_path.with_extension("receipt.json").exists());
+        assert!(!out_path.with_extension("safetensors.tmp").exists());
+    }
+
+    #[test]
+    fn svdquant_reconstruction_rejects_non_finite_factors_and_overflow() {
+        let w = lcg_gaussianish(8 * 16, 99);
+        let base = quantize_svdquant_w4a4(&w, 8, 16, 16).unwrap();
+        assert!(
+            reconstruct_svdquant_w4a4(&base)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+
+        let mut nan_l = base.clone();
+        nan_l.l_f16[0] = f16::from_f32(f32::NAN);
+        assert!(reconstruct_svdquant_w4a4(&nan_l).is_err());
+        let mut inf_l = base.clone();
+        inf_l.l_f16[3] = f16::from_f32(f32::INFINITY);
+        assert!(reconstruct_svdquant_w4a4(&inf_l).is_err());
+        let mut nan_r = base.clone();
+        nan_r.r_f16[1] = f16::from_f32(f32::NAN);
+        assert!(reconstruct_svdquant_w4a4(&nan_r).is_err());
+        let mut inf_r = base.clone();
+        inf_r.r_f16[2] = f16::from_f32(f32::INFINITY);
+        assert!(reconstruct_svdquant_w4a4(&inf_r).is_err());
+        let mut nan_scale = base.clone();
+        nan_scale.scales[0] = f32::NAN;
+        assert!(reconstruct_svdquant_w4a4(&nan_scale).is_err());
+        let mut inf_scale = base.clone();
+        inf_scale.scales[0] = f32::INFINITY;
+        assert!(reconstruct_svdquant_w4a4(&inf_scale).is_err());
+
+        let mut overflow = base.clone();
+        for b in overflow.packed_q[..overflow.packed_cols].iter_mut() {
+            *b = 0x77;
+        }
+        overflow.scales[0] = f32::MAX;
+        assert!(overflow.scales[0].is_finite());
+        assert!(reconstruct_svdquant_w4a4(&overflow).is_err());
+    }
+
+    #[test]
+    fn svdquant_safetensors_roundtrip_emits_metadata_and_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_path = tmp.path().join("mini_dit_bf16.safetensors");
+        let out_path = tmp.path().join("mini_dit_svdquant.safetensors");
+
+        let linear_f32 = lcg_gaussianish(128 * 256, 5150);
+        let linear_bf16: Vec<u8> = linear_f32
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let norm_bf16: Vec<u8> = vec![1.0f32; 128]
+            .into_iter()
+            .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let time_bf16: Vec<u8> = vec![0.25f32; 128 * 128]
+            .into_iter()
+            .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+
+        let off0 = 0usize;
+        let off1 = linear_bf16.len();
+        let off2 = off1 + norm_bf16.len();
+        let off3 = off2 + time_bf16.len();
+        let hdr = serde_json::to_vec(&json!({
+            "__metadata__": { "format": "pt" },
+            "blocks.0.attn.to_q.weight": { "dtype": "BF16", "shape": [128, 256], "data_offsets": [off0, off1] },
+            "blocks.0.norm1.weight": { "dtype": "BF16", "shape": [128], "data_offsets": [off1, off2] },
+            "time_embed.0.weight": { "dtype": "BF16", "shape": [128, 128], "data_offsets": [off2, off3] }
+        }))
+        .unwrap();
+        let mut raw_file = Vec::new();
+        raw_file.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw_file.extend_from_slice(&hdr);
+        raw_file.extend_from_slice(&linear_bf16);
+        raw_file.extend_from_slice(&norm_bf16);
+        raw_file.extend_from_slice(&time_bf16);
+        std::fs::write(&in_path, &raw_file).unwrap();
+
+        let cfg = MediaQuantConfig {
+            format: MediaQuantFormat::svdquant_w4a4(16).unwrap(),
+            min_elements: 16_384,
+            min_dim: 128,
+            write_receipt: true,
+        };
+        let plan = analyze_media_safetensors(&in_path, &cfg).unwrap();
+        assert_eq!(plan.quantized_tensors, 1);
+        assert_eq!(plan.preserved_tensors, 2);
+        assert!(plan.estimated_output_payload_bytes > 0);
+        assert_eq!(plan.format, "svdquant-w4a4-r16");
+
+        let rep = quantize_media_safetensors(&in_path, &out_path, &cfg).unwrap();
+        assert_eq!(rep.format, "svdquant-w4a4-r16");
+        assert_eq!(rep.quantized_tensors, 1);
+        assert_eq!(rep.preserved_tensors, 2);
+        assert_eq!(rep.output_sha256.len(), 64);
+        assert!(
+            rep.aggregate_psnr_db > 20.0,
+            "psnr={}",
+            rep.aggregate_psnr_db
+        );
+        assert!(rep.aggregate_sqnr_db.is_finite());
+        assert_eq!(rep.sample_tensors.len(), 1);
+        assert_eq!(rep.sample_tensors[0].dst_format, "svdquant-w4a4-r16");
+        assert_eq!(rep.sample_tensors[0].group_size, Some(16));
+
+        let receipt_path = out_path.with_extension("receipt.json");
+        assert!(receipt_path.is_file());
+        let receipt_val: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        let disk_bytes = std::fs::read(&out_path).unwrap();
+        let disk_sha256 = hex::encode(Sha256::digest(&disk_bytes));
+        assert_eq!(disk_sha256, rep.output_sha256);
+        assert_eq!(disk_sha256, receipt_val["output_sha256"].as_str().unwrap());
+        assert_eq!(disk_bytes.len() as u64, rep.output_bytes);
+        assert_eq!(receipt_val["format"], "svdquant-w4a4-r16");
+        assert!(
+            (receipt_val["aggregate_psnr_db"].as_f64().unwrap() - rep.aggregate_psnr_db).abs()
+                < 1e-9
+        );
+        assert!(
+            (receipt_val["aggregate_sqnr_db"].as_f64().unwrap() - rep.aggregate_sqnr_db).abs()
+                < 1e-9
+        );
+
+        let (base, meta, entries) = read_single_safetensors_header(&out_path).unwrap();
+        assert_eq!(
+            meta.get("dubu.quant_format").map(String::as_str),
+            Some("svdquant-w4a4-r16")
+        );
+        assert_eq!(
+            meta.get("dubu.svdquant_rank").map(String::as_str),
+            Some("16")
+        );
+        let w = entries
+            .iter()
+            .find(|e| e.name == "blocks.0.attn.to_q.weight")
+            .unwrap();
+        assert_eq!(w.dtype, "U8");
+        assert_eq!(w.shape, vec![128, 128]);
+        let ws = entries
+            .iter()
+            .find(|e| e.name == "blocks.0.attn.to_q.weight_scale")
+            .unwrap();
+        assert_eq!(ws.dtype, "F32");
+        assert_eq!(ws.shape, vec![128, 1]);
+        let svd_l = entries
+            .iter()
+            .find(|e| e.name == "blocks.0.attn.to_q.svd_l")
+            .unwrap();
+        assert_eq!(svd_l.dtype, "F16");
+        assert_eq!(svd_l.shape, vec![128, 16]);
+        let svd_r = entries
+            .iter()
+            .find(|e| e.name == "blocks.0.attn.to_q.svd_r")
+            .unwrap();
+        assert_eq!(svd_r.dtype, "F16");
+        assert_eq!(svd_r.shape, vec![16, 256]);
+        let cq = entries
+            .iter()
+            .find(|e| e.name == "blocks.0.attn.to_q.comfy_quant")
+            .unwrap();
+        assert_eq!(cq.dtype, "U8");
+        let mut f = File::open(&out_path).unwrap();
+        f.seek(SeekFrom::Start(base + cq.start as u64)).unwrap();
+        let mut cq_bytes = vec![0u8; cq.end - cq.start];
+        f.read_exact(&mut cq_bytes).unwrap();
+        let cq_val: Value = serde_json::from_slice(&cq_bytes).unwrap();
+        assert_eq!(cq_val["format"], "svdquant_w4a4");
+        assert_eq!(cq_val["rank"], 16);
+        assert_eq!(cq_val["weight_bits"], 4);
+        assert_eq!(cq_val["symmetric"], true);
+        assert_eq!(cq_val["low_rank_dtype"], "f16");
+        // Packed low-rank factors decode as finite FP16 values.
+        assert_eq!(svd_l.end - svd_l.start, 128 * 16 * 2);
+        assert_eq!(svd_r.end - svd_r.start, 16 * 256 * 2);
+
+        let read_entry = |e: &InputTensorEntry| -> Vec<u8> {
+            let mut f = File::open(&out_path).unwrap();
+            f.seek(SeekFrom::Start(base + e.start as u64)).unwrap();
+            let mut buf = vec![0u8; e.end - e.start];
+            f.read_exact(&mut buf).unwrap();
+            buf
+        };
+        let packed_q = read_entry(w);
+        let scale_bytes = read_entry(ws);
+        let l_bytes = read_entry(svd_l);
+        let r_bytes = read_entry(svd_r);
+        assert_eq!(packed_q.len(), 128 * 128);
+        assert_eq!(scale_bytes.len(), 128 * 4);
+        assert_eq!(l_bytes.len(), 128 * 16 * 2);
+        assert_eq!(r_bytes.len(), 16 * 256 * 2);
+        let scales: Vec<f32> = scale_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let l_f16: Vec<f16> = l_bytes
+            .chunks_exact(2)
+            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let r_f16: Vec<f16> = r_bytes
+            .chunks_exact(2)
+            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let disk_result = SvdQuantW4A4Result {
+            rows: 128,
+            cols: 256,
+            rank: 16,
+            packed_cols: 128,
+            packed_q,
+            scales,
+            l_f16,
+            r_f16,
+            psnr_db: 0.0,
+            sqnr_db: 0.0,
+            max_abs_err: 0.0,
+        };
+        let reconstructed = reconstruct_svdquant_w4a4(&disk_result).unwrap();
+        assert_eq!(reconstructed.len(), 128 * 256);
+        assert!(reconstructed.iter().all(|v| v.is_finite()));
+        let reference: Vec<f32> = linear_bf16
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        let (psnr_db, sqnr_db, max_abs_err) =
+            distortion_metrics(&reference, &reconstructed).unwrap();
+        assert!(psnr_db.is_finite() && sqnr_db.is_finite());
+        assert!(
+            (receipt_val["aggregate_psnr_db"].as_f64().unwrap() - psnr_db).abs() < 1e-9,
+            "receipt PSNR mismatch: {} vs {psnr_db}",
+            receipt_val["aggregate_psnr_db"]
+        );
+        assert!(
+            (receipt_val["aggregate_sqnr_db"].as_f64().unwrap() - sqnr_db).abs() < 1e-9,
+            "receipt SQNR mismatch: {} vs {sqnr_db}",
+            receipt_val["aggregate_sqnr_db"]
+        );
+        assert_eq!(
+            receipt_val["max_abs_err"].as_f64().unwrap() as f32,
+            max_abs_err
+        );
+        let sample = &receipt_val["sample_tensors"][0];
+        assert!((sample["psnr_db"].as_f64().unwrap() - psnr_db).abs() < 1e-9);
+        assert!((sample["sqnr_db"].as_f64().unwrap() - sqnr_db).abs() < 1e-9);
     }
 }
