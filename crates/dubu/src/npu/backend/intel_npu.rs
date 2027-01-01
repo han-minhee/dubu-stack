@@ -25,6 +25,265 @@ pub fn select_intel_bucket(seq_len: usize) -> Option<usize> {
         .find(|&b| b >= seq_len)
 }
 
+/// Canonical small static K/N slice size compiled for Intel NPU 5000.
+pub const INTEL_STATIC_TILE_SMALL: usize = 2048;
+/// Canonical large static K/N slice size compiled for Intel NPU 5000.
+pub const INTEL_STATIC_TILE_LARGE: usize = 4096;
+/// Legacy direct dispatch cap kept only behind `DUBU_INTEL_TILE_MODE=legacy5376` for A/B
+/// wrapper-overhead and throughput benchmarks against the old 5376-dim path.
+pub const INTEL_LEGACY_TILE_DIM: usize = 5376;
+
+/// K/N tiling strategy selectable via `DUBU_INTEL_TILE_MODE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntelTileMode {
+    /// Default: greedy 2048/4096 static slices, remainder promoted to the next canonical static size.
+    Auto,
+    /// Force every static slice to 2048.
+    Static2048,
+    /// Force every static slice to 4096.
+    Static4096,
+    /// Legacy 5376 balanced tiling (benchmark A/B only).
+    Legacy5376,
+}
+
+impl IntelTileMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "2048" => Some(Self::Static2048),
+            "4096" => Some(Self::Static4096),
+            "legacy5376" => Some(Self::Legacy5376),
+            _ => None,
+        }
+    }
+}
+
+pub fn intel_tile_mode_from_val(val: Option<&str>) -> IntelTileMode {
+    val.and_then(IntelTileMode::parse)
+        .unwrap_or(IntelTileMode::Auto)
+}
+
+pub fn intel_tile_mode() -> IntelTileMode {
+    static MODE: std::sync::OnceLock<IntelTileMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        intel_tile_mode_from_val(std::env::var("DUBU_INTEL_TILE_MODE").ok().as_deref())
+    })
+}
+
+/// One K or N slice: `offset..offset+len` in the logical matrix, executed on a compiled static
+/// graph dimension `static_dim` (always 2048 or 4096 unless legacy mode is selected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntelSlice {
+    pub offset: usize,
+    pub len: usize,
+    pub static_dim: usize,
+}
+
+impl IntelSlice {
+    pub fn end(&self) -> usize {
+        self.offset + self.len
+    }
+
+    #[inline]
+    pub fn is_identity_static(&self) -> bool {
+        self.len == self.static_dim
+    }
+}
+
+/// Complete K/N slicing plan for an Intel NPU matmul.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntelKnTilePlan {
+    pub mode: IntelTileMode,
+    pub k: usize,
+    pub n: usize,
+    pub k_slices: Vec<IntelSlice>,
+    pub n_slices: Vec<IntelSlice>,
+}
+
+impl IntelKnTilePlan {
+    #[inline]
+    pub fn is_identity_single(&self) -> bool {
+        self.k_slices.len() == 1
+            && self.n_slices.len() == 1
+            && self.k_slices[0].offset == 0
+            && self.n_slices[0].offset == 0
+            && self.k_slices[0].is_identity_static()
+            && self.n_slices[0].is_identity_static()
+    }
+
+    pub fn total_tiles(&self) -> usize {
+        self.k_slices.len().saturating_mul(self.n_slices.len())
+    }
+
+    pub fn max_static_k(&self) -> usize {
+        self.k_slices
+            .iter()
+            .map(|s| s.static_dim)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn max_static_n(&self) -> usize {
+        self.n_slices
+            .iter()
+            .map(|s| s.static_dim)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+fn slices_for_static_chunk(dim: usize, chunk: usize, static_dim: usize) -> Vec<IntelSlice> {
+    if dim == 0 {
+        return Vec::new();
+    }
+    let chunk = chunk.max(1);
+    let mut out = Vec::with_capacity(dim.div_ceil(chunk));
+    let mut off = 0usize;
+    while off < dim {
+        let len = (dim - off).min(chunk);
+        out.push(IntelSlice {
+            offset: off,
+            len,
+            static_dim: static_dim.max(len),
+        });
+        off += len;
+    }
+    out
+}
+
+/// Decompose one K or N dimension into static slices for the selected tile mode.
+pub fn plan_intel_dim_tiles(dim: usize, mode: IntelTileMode) -> Vec<IntelSlice> {
+    if dim == 0 {
+        return Vec::new();
+    }
+    match mode {
+        IntelTileMode::Static2048 => {
+            slices_for_static_chunk(dim, INTEL_STATIC_TILE_SMALL, INTEL_STATIC_TILE_SMALL)
+        }
+        IntelTileMode::Static4096 => {
+            slices_for_static_chunk(dim, INTEL_STATIC_TILE_LARGE, INTEL_STATIC_TILE_LARGE)
+        }
+        IntelTileMode::Auto => {
+            let mut out = Vec::new();
+            let mut off = 0usize;
+            let mut rem = dim;
+            while rem > INTEL_STATIC_TILE_LARGE {
+                out.push(IntelSlice {
+                    offset: off,
+                    len: INTEL_STATIC_TILE_LARGE,
+                    static_dim: INTEL_STATIC_TILE_LARGE,
+                });
+                off += INTEL_STATIC_TILE_LARGE;
+                rem -= INTEL_STATIC_TILE_LARGE;
+            }
+            if rem > 0 {
+                let static_dim = if rem <= INTEL_STATIC_TILE_SMALL {
+                    INTEL_STATIC_TILE_SMALL
+                } else {
+                    INTEL_STATIC_TILE_LARGE
+                };
+                out.push(IntelSlice {
+                    offset: off,
+                    len: rem,
+                    static_dim,
+                });
+            }
+            out
+        }
+        IntelTileMode::Legacy5376 => {
+            let ranges = if dim <= INTEL_LEGACY_TILE_DIM {
+                vec![(0usize, dim)]
+            } else {
+                crate::npu::backend::balanced_tile_ranges(dim, INTEL_LEGACY_TILE_DIM)
+            };
+            let static_dim = ranges.iter().map(|&(_, len)| len).max().unwrap_or(dim);
+            ranges
+                .into_iter()
+                .map(|(offset, len)| IntelSlice {
+                    offset,
+                    len,
+                    static_dim: static_dim.max(len),
+                })
+                .collect()
+        }
+    }
+}
+
+/// Plan canonical static K/N slices for arbitrary Intel NPU matmul dimensions using the active
+/// `DUBU_INTEL_TILE_MODE` (default `auto` -> 2048/4096 static shapes).
+pub fn plan_intel_kn_tiles(k: usize, n: usize) -> IntelKnTilePlan {
+    plan_intel_kn_tiles_with_mode(k, n, intel_tile_mode())
+}
+
+pub fn plan_intel_kn_tiles_with_mode(k: usize, n: usize, mode: IntelTileMode) -> IntelKnTilePlan {
+    IntelKnTilePlan {
+        mode,
+        k,
+        n,
+        k_slices: plan_intel_dim_tiles(k, mode),
+        n_slices: plan_intel_dim_tiles(n, mode),
+    }
+}
+
+/// Lightweight OpenVINO wrapper overhead counters: host pack/copy time, `ov_infer_request_infer`
+/// wall time, unpack/stitch/readback time, call count, and tiles dispatched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OvWrapperOverheadStats {
+    pub calls: u64,
+    pub tiles: u64,
+    pub pack_ns: u64,
+    pub infer_ns: u64,
+    pub unpack_ns: u64,
+}
+
+impl OvWrapperOverheadStats {
+    pub fn record_tile(&mut self, pack_ns: u64, infer_ns: u64, unpack_ns: u64) {
+        self.calls = self.calls.saturating_add(1);
+        self.tiles = self.tiles.saturating_add(1);
+        self.pack_ns = self.pack_ns.saturating_add(pack_ns);
+        self.infer_ns = self.infer_ns.saturating_add(infer_ns);
+        self.unpack_ns = self.unpack_ns.saturating_add(unpack_ns);
+    }
+
+    pub fn add_pack_ns(&mut self, ns: u64) {
+        self.pack_ns = self.pack_ns.saturating_add(ns);
+    }
+
+    pub fn add_unpack_ns(&mut self, ns: u64) {
+        self.unpack_ns = self.unpack_ns.saturating_add(ns);
+    }
+
+    pub fn wrapper_ns(&self) -> u64 {
+        self.pack_ns.saturating_add(self.unpack_ns)
+    }
+
+    pub fn total_ns(&self) -> u64 {
+        self.wrapper_ns().saturating_add(self.infer_ns)
+    }
+
+    pub fn wrapper_fraction(&self) -> f64 {
+        let total = self.total_ns();
+        if total == 0 {
+            0.0
+        } else {
+            self.wrapper_ns() as f64 / total as f64
+        }
+    }
+
+    pub fn telemetry_line(&self) -> String {
+        format!(
+            "[dubu-npu-profile] intel_npu wrapper calls={} tiles={} pack_us={} infer_us={} unpack_us={} wrapper_us={} wrapper_pct={:.2}",
+            self.calls,
+            self.tiles,
+            self.pack_ns / 1_000,
+            self.infer_ns / 1_000,
+            self.unpack_ns / 1_000,
+            self.wrapper_ns() / 1_000,
+            self.wrapper_fraction() * 100.0
+        )
+    }
+}
+
 /// Align byte size up to Intel NPU Level Zero USM 64-byte alignment.
 pub fn intel_usm_aligned_bytes(bytes: usize) -> usize {
     let rem = bytes % INTEL_NPU_USM_ALIGN_BYTES;
@@ -199,6 +458,8 @@ struct IntelScratchBuffers {
     x_f16: Vec<u16>,
     x_padded: Vec<u16>,
     y_f16: Vec<u16>,
+    x_tile_f16: Vec<u16>,
+    w_tile_f16: Vec<u16>,
 }
 
 #[allow(dead_code)]
@@ -222,6 +483,20 @@ impl IntelScratchBuffers {
             self.y_f16.resize(len, 0);
         }
         &mut self.y_f16[..len]
+    }
+
+    fn ensure_x_tile_f16(&mut self, len: usize) -> &mut [u16] {
+        if self.x_tile_f16.len() < len {
+            self.x_tile_f16.resize(len, 0);
+        }
+        &mut self.x_tile_f16[..len]
+    }
+
+    fn ensure_w_tile_f16(&mut self, len: usize) -> &mut [u16] {
+        if self.w_tile_f16.len() < len {
+            self.w_tile_f16.resize(len, 0);
+        }
+        &mut self.w_tile_f16[..len]
     }
 }
 
@@ -622,8 +897,9 @@ mod openvino_npu {
     use rayon::prelude::*;
 
     use super::{
-        IntelOpenVinoDeviceInfo, IntelScratchBuffers, dequant_q4_packed_to_f16_kn,
-        dequant_q8_to_f16_kn, discover_openvino_c_lib, pack_w8_weights_per_channel_kn,
+        INTEL_STATIC_TILE_LARGE, IntelOpenVinoDeviceInfo, IntelScratchBuffers,
+        OvWrapperOverheadStats, dequant_q4_packed_to_f16_kn, dequant_q8_to_f16_kn,
+        discover_openvino_c_lib, pack_w8_weights_per_channel_kn, plan_intel_kn_tiles,
         quant_graphs_enabled, quantize_activations_per_row_i8, unpack_q4_to_w4a16_kn,
     };
     use crate::core::{DType, f16_bits_to_f32, f32_to_f16_bits};
@@ -640,19 +916,38 @@ mod openvino_npu {
     const OV_ELEMENT_I8: c_int = 7;
 
     const INTEL_MATMUL_BUCKETS: &[usize] = &[32, 64, 128, 256];
-    const INTEL_TILE_DIM: usize = 5376;
-    /// OpenVINO 2026.5.1 on Intel NPU 5000 runs `[M, 5376, 5376]` directly with zero
-    /// `ZE_RESULT_ERROR_DEVICE_LOST`, avoiding the 2.48x tile-pack/stitch penalty of `2x2688`.
-    /// Larger matrices (e.g. `9728`) still use balanced tiling (`2x4864`).
-    const INTEL_MAX_DIRECT_DIM: usize = 5376;
-    const INTEL_MAX_DIRECT_WEIGHT_ELEMS: usize = INTEL_TILE_DIM * INTEL_TILE_DIM;
 
+    /// Direct graph dispatch is only used when the planner resolves a single exact static slice
+    /// (2048/4096 in default auto mode, or the legacy <=5376 exact shape behind `legacy5376`).
     #[inline]
     fn can_run_direct(k: usize, n: usize) -> bool {
-        k <= INTEL_MAX_DIRECT_DIM
-            && n <= INTEL_MAX_DIRECT_DIM
-            && k.saturating_mul(n) <= INTEL_MAX_DIRECT_WEIGHT_ELEMS
+        plan_intel_kn_tiles(k, n).is_identity_single()
     }
+
+    /// Accumulate a deterministic f32 tile into `acc` in fixed row/column order.
+    #[inline]
+    fn accumulate_f16_tile_into_f32(
+        y_tile: &[u16],
+        y_stride: usize,
+        acc: &mut [f32],
+        acc_stride: usize,
+        row0: usize,
+        col0: usize,
+        rows: usize,
+        cols: usize,
+    ) {
+        for r in 0..rows {
+            let src = &y_tile[r * y_stride..r * y_stride + cols];
+            let dst =
+                &mut acc[(row0 + r) * acc_stride + col0..(row0 + r) * acc_stride + col0 + cols];
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += f16_bits_to_f32(s);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    const _: () = assert!(INTEL_STATIC_TILE_LARGE <= 4096);
 
     #[inline]
     fn current_power_profile_id() -> u8 {
@@ -1247,6 +1542,7 @@ mod openvino_npu {
     pub struct IntelOpenVinoNpuExecutor {
         sessions: Mutex<HashMap<SessionKey, Arc<OvCompiledSession>>>,
         scratch: Mutex<IntelScratchBuffers>,
+        overhead: Mutex<OvWrapperOverheadStats>,
         core: Arc<OvCoreHandle>,
         fns: Arc<OvFns>,
         device_info: IntelOpenVinoDeviceInfo,
@@ -1331,6 +1627,7 @@ mod openvino_npu {
             Ok(Self {
                 sessions: Mutex::new(HashMap::new()),
                 scratch: Mutex::new(IntelScratchBuffers::default()),
+                overhead: Mutex::new(OvWrapperOverheadStats::default()),
                 core,
                 fns,
                 device_info,
@@ -1343,6 +1640,49 @@ mod openvino_npu {
 
         pub fn device_info(&self) -> &IntelOpenVinoDeviceInfo {
             &self.device_info
+        }
+
+        /// Cumulative OpenVINO wrapper overhead counters (pack/copy, infer, unpack/stitch).
+        pub fn ov_wrapper_overhead_stats(&self) -> OvWrapperOverheadStats {
+            *self
+                .overhead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// Reset wrapper overhead counters for a clean benchmark window on win02.
+        pub fn reset_ov_wrapper_overhead_stats(&self) {
+            *self
+                .overhead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                OvWrapperOverheadStats::default();
+        }
+
+        /// Formatted wrapper overhead telemetry line (also emitted under `DUBU_NPU_PROFILE=1`).
+        pub fn ov_wrapper_overhead_telemetry(&self) -> String {
+            self.ov_wrapper_overhead_stats().telemetry_line()
+        }
+
+        fn record_ov_tile(&self, pack_ns: u64, infer_ns: u64, unpack_ns: u64) {
+            self.overhead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_tile(pack_ns, infer_ns, unpack_ns);
+        }
+
+        fn add_ov_pack_ns(&self, ns: u64) {
+            self.overhead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add_pack_ns(ns);
+        }
+
+        fn add_ov_unpack_ns(&self, ns: u64) {
+            self.overhead
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add_unpack_ns(ns);
         }
 
         fn select_m_bucket(m: usize) -> usize {
@@ -1737,30 +2077,41 @@ mod openvino_npu {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let req_ptr = state.infer_req.req;
             if let Some(ref mut bufs) = state.host_bufs {
+                let t_pack = std::time::Instant::now();
                 bufs.x.backing[..m * k].copy_from_slice(&x_f16[..m * k]);
                 if m < bucket_m {
                     bufs.x.backing[m * k..].fill(0);
                 }
                 bufs.w0.backing[..k * n].copy_from_slice(&w_kn_f16[..k * n]);
-                let t_ov = std::time::Instant::now();
+                let pack_ns = t_pack.elapsed().as_nanos() as u64;
+                let t_infer = std::time::Instant::now();
                 let rc_run = unsafe { (self.fns.infer)(req_ptr) };
+                let infer_ns = t_infer.elapsed().as_nanos() as u64;
                 self.fns
                     .check(rc_run, "ov_infer_request_infer(NPU MatMul)")?;
+                let t_unpack = std::time::Instant::now();
+                let out = if let Some(ref y0) = bufs.y0 {
+                    Ok(consume(&y0.backing[..m * n]))
+                } else {
+                    self.read_output_f16_with(req_ptr, 0, m * n, consume)
+                };
+                let unpack_ns = t_unpack.elapsed().as_nanos() as u64;
+                self.record_ov_tile(pack_ns, infer_ns, unpack_ns);
                 if crate::npu::backend::npu_profile_enabled() {
-                    let us = t_ov.elapsed().as_micros() as u64;
+                    let us = infer_ns / 1_000;
                     let gf =
                         (2.0 * (m as f64) * (k as f64) * (n as f64)) / ((us.max(1) as f64) * 1.0e3);
                     eprintln!(
-                        "[dubu-npu-profile] intel_npu op=single bucket_m={bucket_m} [{m}x{k}x{n}] exec={us}us tflops={:.2}",
+                        "[dubu-npu-profile] intel_npu op=single bucket_m={bucket_m} [{m}x{k}x{n}] pack_us={} exec={us}us unpack_us={} tflops={:.2}",
+                        pack_ns / 1_000,
+                        unpack_ns / 1_000,
                         gf / 1000.0
                     );
                 }
-                if let Some(ref y0) = bufs.y0 {
-                    return Ok(consume(&y0.backing[..m * n]));
-                }
-                return self.read_output_f16_with(req_ptr, 0, m * n, consume);
+                return out;
             }
 
+            let t_pack = std::time::Instant::now();
             let mut x_dims = [bucket_m as i64, k as i64];
             let mut w_dims = [k as i64, n as i64];
             let tx = if m == bucket_m {
@@ -1784,11 +2135,28 @@ mod openvino_npu {
                 unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 1, tw.tensor) };
             self.fns
                 .check(rc1, "ov_infer_request_set_input_tensor(1)")?;
+            let pack_ns = t_pack.elapsed().as_nanos() as u64;
+            let t_infer = std::time::Instant::now();
             let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+            let infer_ns = t_infer.elapsed().as_nanos() as u64;
             self.fns
                 .check(rc_run, "ov_infer_request_infer(NPU MatMul)")?;
 
+            let t_unpack = std::time::Instant::now();
             let out = self.read_output_f16_with(state.infer_req.req, 0, m * n, consume)?;
+            let unpack_ns = t_unpack.elapsed().as_nanos() as u64;
+            self.record_ov_tile(pack_ns, infer_ns, unpack_ns);
+            if crate::npu::backend::npu_profile_enabled() {
+                let us = infer_ns / 1_000;
+                let gf =
+                    (2.0 * (m as f64) * (k as f64) * (n as f64)) / ((us.max(1) as f64) * 1.0e3);
+                eprintln!(
+                    "[dubu-npu-profile] intel_npu op=single_unbound bucket_m={bucket_m} [{m}x{k}x{n}] pack_us={} exec={us}us unpack_us={} tflops={:.2}",
+                    pack_ns / 1_000,
+                    unpack_ns / 1_000,
+                    gf / 1000.0
+                );
+            }
             drop(state);
             drop(tw);
             drop(tx);
@@ -1836,23 +2204,41 @@ mod openvino_npu {
             if let Some(ref mut bufs) = state.host_bufs
                 && let Some(ref mut w1_buf) = bufs.w1
             {
+                let t_pack = std::time::Instant::now();
                 bufs.x.backing[..m * k].copy_from_slice(&x_f16[..m * k]);
                 if m < bucket_m {
                     bufs.x.backing[m * k..].fill(0);
                 }
                 bufs.w0.backing[..k * n].copy_from_slice(&w0_kn_f16[..k * n]);
                 w1_buf.backing[..k * n].copy_from_slice(&w1_kn_f16[..k * n]);
+                let pack_ns = t_pack.elapsed().as_nanos() as u64;
+                let t_infer = std::time::Instant::now();
                 let rc_run = unsafe { (self.fns.infer)(req_ptr) };
+                let infer_ns = t_infer.elapsed().as_nanos() as u64;
                 self.fns
                     .check(rc_run, "ov_infer_request_infer(NPU DualMatMul)")?;
-                if let (Some(y0), Some(y1)) = (bufs.y0.as_ref(), bufs.y1.as_ref()) {
-                    return Ok(consume(&y0.backing[..m * n], &y1.backing[..m * n]));
+                let t_unpack = std::time::Instant::now();
+                let out = if let (Some(y0), Some(y1)) = (bufs.y0.as_ref(), bufs.y1.as_ref()) {
+                    Ok(consume(&y0.backing[..m * n], &y1.backing[..m * n]))
+                } else {
+                    let y0 = self.read_output_f16(req_ptr, 0, m * n)?;
+                    let y1 = self.read_output_f16(req_ptr, 1, m * n)?;
+                    Ok(consume(&y0, &y1))
+                };
+                let unpack_ns = t_unpack.elapsed().as_nanos() as u64;
+                self.record_ov_tile(pack_ns, infer_ns, unpack_ns);
+                if crate::npu::backend::npu_profile_enabled() {
+                    eprintln!(
+                        "[dubu-npu-profile] intel_npu op=dual bucket_m={bucket_m} [{m}x{k}x{n}] pack_us={} exec={}us unpack_us={}",
+                        pack_ns / 1_000,
+                        infer_ns / 1_000,
+                        unpack_ns / 1_000
+                    );
                 }
-                let y0 = self.read_output_f16(req_ptr, 0, m * n)?;
-                let y1 = self.read_output_f16(req_ptr, 1, m * n)?;
-                return Ok(consume(&y0, &y1));
+                return out;
             }
 
+            let t_pack = std::time::Instant::now();
             let mut x_dims = [bucket_m as i64, k as i64];
             let mut w0_dims = [k as i64, n as i64];
             let mut w1_dims = [k as i64, n as i64];
@@ -1882,17 +2268,32 @@ mod openvino_npu {
                 unsafe { (self.fns.set_input_tensor_by_index)(state.infer_req.req, 2, tw1.tensor) };
             self.fns
                 .check(rc2, "ov_infer_request_set_input_tensor(2)")?;
+            let pack_ns = t_pack.elapsed().as_nanos() as u64;
+            let t_infer = std::time::Instant::now();
             let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+            let infer_ns = t_infer.elapsed().as_nanos() as u64;
             self.fns
                 .check(rc_run, "ov_infer_request_infer(NPU DualMatMul)")?;
 
+            let t_unpack = std::time::Instant::now();
             let y0 = self.read_output_f16(state.infer_req.req, 0, m * n)?;
             let y1 = self.read_output_f16(state.infer_req.req, 1, m * n)?;
+            let out = consume(&y0, &y1);
+            let unpack_ns = t_unpack.elapsed().as_nanos() as u64;
+            self.record_ov_tile(pack_ns, infer_ns, unpack_ns);
+            if crate::npu::backend::npu_profile_enabled() {
+                eprintln!(
+                    "[dubu-npu-profile] intel_npu op=dual_unbound bucket_m={bucket_m} [{m}x{k}x{n}] pack_us={} exec={}us unpack_us={}",
+                    pack_ns / 1_000,
+                    infer_ns / 1_000,
+                    unpack_ns / 1_000
+                );
+            }
             drop(state);
             drop(tw1);
             drop(tw0);
             drop(tx);
-            Ok(consume(&y0, &y1))
+            Ok(out)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1921,6 +2322,7 @@ mod openvino_npu {
                     perf_profile: current_power_profile_id(),
                 })?;
 
+                let t_pack = std::time::Instant::now();
                 let mut scratch = self
                     .scratch
                     .lock()
@@ -1972,15 +2374,21 @@ mod openvino_npu {
                 };
                 self.fns
                     .check(rc2, "ov_infer_request_set_input_tensor(Q4 W_scale)")?;
+                let pack_ns = t_pack.elapsed().as_nanos() as u64;
+                let t_infer = std::time::Instant::now();
                 let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+                let infer_ns = t_infer.elapsed().as_nanos() as u64;
                 self.fns
                     .check(rc_run, "ov_infer_request_infer(NPU W4A16)")?;
+                let t_unpack = std::time::Instant::now();
                 self.read_output_f16_with(state.infer_req.req, 0, cm * n, |y_slice| {
                     out_f32[row * n..(row + cm) * n]
                         .par_iter_mut()
                         .zip(y_slice.par_iter())
                         .for_each(|(d, &b)| *d = f16_bits_to_f32(b));
                 })?;
+                let unpack_ns = t_unpack.elapsed().as_nanos() as u64;
+                self.record_ov_tile(pack_ns, infer_ns, unpack_ns);
                 drop(state);
                 drop(tws);
                 drop(twq);
@@ -2015,6 +2423,7 @@ mod openvino_npu {
                     n,
                     perf_profile: current_power_profile_id(),
                 })?;
+                let t_pack = std::time::Instant::now();
                 let (x_q, x_scale) = quantize_activations_per_row_i8(
                     &x_f32[row * k..(row + cm) * k],
                     cm,
@@ -2071,14 +2480,20 @@ mod openvino_npu {
                 };
                 self.fns
                     .check(rc3, "ov_infer_request_set_input_tensor(W8A8 W_scale)")?;
+                let pack_ns = t_pack.elapsed().as_nanos() as u64;
+                let t_infer = std::time::Instant::now();
                 let rc_run = unsafe { (self.fns.infer)(state.infer_req.req) };
+                let infer_ns = t_infer.elapsed().as_nanos() as u64;
                 self.fns.check(rc_run, "ov_infer_request_infer(NPU W8A8)")?;
+                let t_unpack = std::time::Instant::now();
                 self.read_output_f16_with(state.infer_req.req, 0, cm * n, |y_slice| {
                     out_f32[row * n..(row + cm) * n]
                         .par_iter_mut()
                         .zip(y_slice.par_iter())
                         .for_each(|(d, &b)| *d = f16_bits_to_f32(b));
                 })?;
+                let unpack_ns = t_unpack.elapsed().as_nanos() as u64;
+                self.record_ov_tile(pack_ns, infer_ns, unpack_ns);
                 drop(state);
                 drop(tws);
                 drop(twq);
@@ -2089,6 +2504,7 @@ mod openvino_npu {
             Ok(out_f32)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn execute_f16_inner(
             &self,
             x_f16: &[u16],
@@ -2097,6 +2513,8 @@ mod openvino_npu {
             k: usize,
             n: usize,
             x_padded_buf: &mut Vec<u16>,
+            x_tile_buf: &mut Vec<u16>,
+            w_tile_buf: &mut Vec<u16>,
         ) -> Result<Vec<u16>> {
             if x_f16.len() < m * k || w_kn_f16.len() < k * n {
                 return Err(NpuError::ShapeMismatch(format!(
@@ -2107,7 +2525,8 @@ mod openvino_npu {
                 return Ok(Vec::new());
             }
 
-            if can_run_direct(k, n) {
+            let plan = plan_intel_kn_tiles(k, n);
+            if plan.is_identity_single() {
                 if m <= 256 {
                     return self.run_single_bucket_f16(x_f16, w_kn_f16, m, k, n, x_padded_buf);
                 }
@@ -2129,72 +2548,109 @@ mod openvino_npu {
                 return Ok(out);
             }
 
-            // Balanced tiling avoids compiling asymmetric tail shapes (e.g. 9728 -> 2 x 4864
-            // instead of 5376 + 4352), preventing driver stalls and reducing blob count.
-            let k_tiles = crate::npu::backend::balanced_tile_ranges(k, INTEL_TILE_DIM);
-            let n_tiles = crate::npu::backend::balanced_tile_ranges(n, INTEL_TILE_DIM);
-            let k_tile = k_tiles
-                .iter()
-                .map(|&(_, l)| l)
-                .max()
-                .unwrap_or(INTEL_TILE_DIM);
-            let n_tile = n_tiles
-                .iter()
-                .map(|&(_, l)| l)
-                .max()
-                .unwrap_or(INTEL_TILE_DIM);
+            // Canonical static 2048/4096 K/N slice tiling: pack each slice into a zero-padded
+            // static-shaped scratch tile, execute on a canonical compiled graph, and stitch the
+            // partial results in deterministic f32 order (n_slices outer, k_slices inner).
+            let max_k_static = plan.max_static_k().max(1);
+            let max_n_static = plan.max_static_n().max(1);
+            let x_tile_len = 256usize.saturating_mul(max_k_static);
+            if x_tile_buf.len() < x_tile_len {
+                x_tile_buf.resize(x_tile_len, 0);
+            }
+            let w_tile_len = max_k_static.saturating_mul(max_n_static);
+            if w_tile_buf.len() < w_tile_len {
+                w_tile_buf.resize(w_tile_len, 0);
+            }
+
             let mut acc_f32 = vec![0.0f32; m * n];
-            let mut x_tile_buf = vec![0u16; 256 * k_tile];
-            let mut w_tile_buf = vec![0u16; k_tile * n_tile];
+            let mut pack_extra_ns = 0u64;
+            let mut unpack_extra_ns = 0u64;
 
             let mut m0 = 0;
             while m0 < m {
                 let cm = (m - m0).min(256);
-                for &(n0, cn) in &n_tiles {
-                    for &(k0, ck) in &k_tiles {
-                        if ck == k_tile && k0 == 0 && k == k_tile {
-                            x_tile_buf[..cm * k_tile]
-                                .copy_from_slice(&x_f16[m0 * k..(m0 + cm) * k]);
-                        } else {
-                            x_tile_buf[..cm * k_tile].fill(0);
+                for ns in &plan.n_slices {
+                    let n_static = ns.static_dim;
+                    for ks in &plan.k_slices {
+                        let k_static = ks.static_dim;
+                        let t_pack = std::time::Instant::now();
+                        {
+                            let x_slice = &mut x_tile_buf[..cm * k_static];
                             for r in 0..cm {
-                                let src = &x_f16[(m0 + r) * k + k0..(m0 + r) * k + k0 + ck];
-                                x_tile_buf[r * k_tile..r * k_tile + ck].copy_from_slice(src);
+                                let dst = &mut x_slice[r * k_static..(r + 1) * k_static];
+                                let src = &x_f16
+                                    [(m0 + r) * k + ks.offset..(m0 + r) * k + ks.offset + ks.len];
+                                dst[..ks.len].copy_from_slice(src);
+                                if ks.len < k_static {
+                                    dst[ks.len..].fill(0);
+                                }
                             }
                         }
-                        if ck == k_tile && cn == n_tile && n == n_tile && k == k_tile {
-                            w_tile_buf.copy_from_slice(&w_kn_f16[..k_tile * n_tile]);
-                        } else {
-                            w_tile_buf.fill(0);
-                            for kr in 0..ck {
-                                let src = &w_kn_f16[(k0 + kr) * n + n0..(k0 + kr) * n + n0 + cn];
-                                w_tile_buf[kr * n_tile..kr * n_tile + cn].copy_from_slice(src);
+                        {
+                            let w_slice = &mut w_tile_buf[..k_static * n_static];
+                            for kr in 0..k_static {
+                                let dst = &mut w_slice[kr * n_static..(kr + 1) * n_static];
+                                if kr < ks.len {
+                                    let src = &w_kn_f16[(ks.offset + kr) * n + ns.offset
+                                        ..(ks.offset + kr) * n + ns.offset + ns.len];
+                                    dst[..ns.len].copy_from_slice(src);
+                                    if ns.len < n_static {
+                                        dst[ns.len..].fill(0);
+                                    }
+                                } else {
+                                    dst.fill(0);
+                                }
                             }
                         }
+                        pack_extra_ns += t_pack.elapsed().as_nanos() as u64;
+
                         let y_tile = self.run_single_bucket_f16(
-                            &x_tile_buf[..cm * k_tile],
-                            &w_tile_buf,
+                            &x_tile_buf[..cm * k_static],
+                            &w_tile_buf[..k_static * n_static],
                             cm,
-                            k_tile,
-                            n_tile,
+                            k_static,
+                            n_static,
                             x_padded_buf,
                         )?;
-                        for r in 0..cm {
-                            let dst = &mut acc_f32[(m0 + r) * n + n0..(m0 + r) * n + n0 + cn];
-                            let src = &y_tile[r * n_tile..r * n_tile + cn];
-                            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                                *d += f16_bits_to_f32(s);
-                            }
-                        }
+                        let t_acc = std::time::Instant::now();
+                        accumulate_f16_tile_into_f32(
+                            &y_tile,
+                            n_static,
+                            &mut acc_f32,
+                            n,
+                            m0,
+                            ns.offset,
+                            cm,
+                            ns.len,
+                        );
+                        unpack_extra_ns += t_acc.elapsed().as_nanos() as u64;
                     }
                 }
                 m0 += cm;
             }
-            Ok(acc_f32.par_iter().map(|&v| f32_to_f16_bits(v)).collect())
+
+            let t_conv = std::time::Instant::now();
+            let out: Vec<u16> = acc_f32.par_iter().map(|&v| f32_to_f16_bits(v)).collect();
+            unpack_extra_ns += t_conv.elapsed().as_nanos() as u64;
+            self.add_ov_pack_ns(pack_extra_ns);
+            self.add_ov_unpack_ns(unpack_extra_ns);
+            if crate::npu::backend::npu_profile_enabled() {
+                eprintln!(
+                    "[dubu-npu-profile] intel_npu tiled shape=[{m}x{k}x{n}] mode={:?} k_tiles={} n_tiles={} tiles={} pack_us={} unpack_us={}",
+                    plan.mode,
+                    plan.k_slices.len(),
+                    plan.n_slices.len(),
+                    plan.total_tiles(),
+                    pack_extra_ns / 1_000,
+                    unpack_extra_ns / 1_000
+                );
+                eprintln!("{}", self.ov_wrapper_overhead_telemetry());
+            }
+            Ok(out)
         }
 
-        /// Execute `out_f16[m, n] = x_f16[m, k] * w_kn_f16[k, n]`, tiling `M > 256` and
-        /// `K/N > 5376` (balanced tiling) onto canonical static Intel NPU tiles.
+        /// Execute `out_f16[m, n] = x_f16[m, k] * w_kn_f16[k, n]`, tiling `M > 256` and arbitrary
+        /// `K/N` onto canonical static 2048/4096 Intel NPU slices.
         pub fn execute_f16(
             &self,
             x_f16: &[u16],
@@ -2207,7 +2663,13 @@ mod openvino_npu {
                 .scratch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.execute_f16_inner(x_f16, w_kn_f16, m, k, n, &mut scratch.x_padded)
+            let IntelScratchBuffers {
+                x_padded,
+                x_tile_f16,
+                w_tile_f16,
+                ..
+            } = &mut *scratch;
+            self.execute_f16_inner(x_f16, w_kn_f16, m, k, n, x_padded, x_tile_f16, w_tile_f16)
         }
     }
 
@@ -2389,8 +2851,16 @@ mod openvino_npu {
                     |y_slice| y_slice.par_iter().map(|&b| f16_bits_to_f32(b)).collect(),
                 );
             }
-            let y_f16 =
-                self.execute_f16_inner(x_f16, w_kn_f16, batch, cols, rows, &mut s.x_padded)?;
+            let y_f16 = self.execute_f16_inner(
+                x_f16,
+                w_kn_f16,
+                batch,
+                cols,
+                rows,
+                &mut s.x_padded,
+                &mut s.x_tile_f16,
+                &mut s.w_tile_f16,
+            )?;
             Ok(y_f16.par_iter().map(|&b| f16_bits_to_f32(b)).collect())
         }
 
@@ -2859,5 +3329,168 @@ mod tests {
             }
         }
         assert!(x_s[m..].iter().all(|&s| s == 0));
+    }
+
+    fn assert_axis_plan(dim: usize, slices: &[IntelSlice], canonical: bool, max_allowed: usize) {
+        assert!(!slices.is_empty(), "dim {dim} had no slices");
+        let mut cursor = 0usize;
+        for s in slices {
+            assert_eq!(s.offset, cursor, "gap/overlap at dim {dim}: {slices:?}");
+            assert!(s.len > 0, "empty slice at dim {dim}");
+            assert!(s.len <= s.static_dim, "slice len > static_dim at dim {dim}");
+            assert!(
+                s.static_dim <= max_allowed,
+                "tile {} exceeds {max_allowed} at dim {dim}",
+                s.static_dim
+            );
+            assert!(s.len <= INTEL_STATIC_TILE_LARGE.max(INTEL_LEGACY_TILE_DIM));
+            if canonical {
+                assert!(
+                    s.static_dim == INTEL_STATIC_TILE_SMALL
+                        || s.static_dim == INTEL_STATIC_TILE_LARGE,
+                    "non-canonical static_dim {} at dim {dim}",
+                    s.static_dim
+                );
+            }
+            cursor += s.len;
+        }
+        assert_eq!(cursor, dim, "incomplete coverage at dim {dim}: {slices:?}");
+    }
+
+    #[test]
+    fn intel_kn_tile_planner_covers_all_dims_with_canonical_static_slices() {
+        let dims = [
+            512usize, 2048, 3072, 4096, 5000, 5376, 6144, 8192, 9728, 12288, 14336,
+        ];
+        for dim in dims {
+            for mode in [
+                IntelTileMode::Auto,
+                IntelTileMode::Static2048,
+                IntelTileMode::Static4096,
+            ] {
+                let slices = plan_intel_dim_tiles(dim, mode);
+                assert_axis_plan(dim, &slices, true, INTEL_STATIC_TILE_LARGE);
+                let distinct: std::collections::BTreeSet<usize> =
+                    slices.iter().map(|s| s.static_dim).collect();
+                assert!(
+                    distinct.len() <= 2,
+                    "mode {mode:?} dim {dim} has too many static shapes: {distinct:?}"
+                );
+            }
+            let legacy = plan_intel_dim_tiles(dim, IntelTileMode::Legacy5376);
+            assert_axis_plan(dim, &legacy, false, INTEL_LEGACY_TILE_DIM);
+        }
+
+        // Spot-check auto decomposition:
+        // 5376 -> 4096 + 1280(pad 2048), 6144 -> 4096 + 2048, 8192 -> 2 x 4096.
+        let p5376 = plan_intel_kn_tiles_with_mode(5376, 5376, IntelTileMode::Auto);
+        assert_eq!(p5376.k_slices.len(), 2);
+        assert_eq!((p5376.k_slices[0].offset, p5376.k_slices[0].len), (0, 4096));
+        assert_eq!(
+            (p5376.k_slices[1].offset, p5376.k_slices[1].len),
+            (4096, 1280)
+        );
+        assert_eq!(p5376.k_slices[1].static_dim, 2048);
+        assert!(!p5376.is_identity_single());
+
+        let p6144 = plan_intel_kn_tiles_with_mode(6144, 6144, IntelTileMode::Auto);
+        assert_eq!(p6144.k_slices.len(), 2);
+        assert_eq!(
+            p6144.k_slices[1],
+            IntelSlice {
+                offset: 4096,
+                len: 2048,
+                static_dim: 2048
+            }
+        );
+
+        let p8192 = plan_intel_kn_tiles_with_mode(8192, 8192, IntelTileMode::Auto);
+        assert_eq!(p8192.k_slices.len(), 2);
+        assert!(
+            p8192
+                .k_slices
+                .iter()
+                .all(|s| s.static_dim == 4096 && s.len == 4096)
+        );
+
+        let p9728 = plan_intel_kn_tiles_with_mode(9728, 9728, IntelTileMode::Auto);
+        assert_eq!(p9728.k_slices.len(), 3);
+        assert_eq!(p9728.k_slices[2].len, 1536);
+        assert_eq!(p9728.k_slices[2].static_dim, 2048);
+
+        let p14336 = plan_intel_kn_tiles_with_mode(14336, 14336, IntelTileMode::Auto);
+        assert_eq!(p14336.k_slices.len(), 4);
+        assert_eq!(
+            p14336.k_slices[3],
+            IntelSlice {
+                offset: 12288,
+                len: 2048,
+                static_dim: 2048
+            }
+        );
+        assert!(p14336.total_tiles() <= 16);
+
+        // Default `plan_intel_kn_tiles` must match the active default mode (auto in clean env).
+        let active = plan_intel_kn_tiles(5376, 9728);
+        let expected = plan_intel_kn_tiles_with_mode(5376, 9728, active.mode);
+        assert_eq!(active, expected);
+    }
+
+    #[test]
+    fn intel_tile_mode_env_parsing_and_wrapper_overhead_stats() {
+        assert_eq!(intel_tile_mode_from_val(None), IntelTileMode::Auto);
+        assert_eq!(intel_tile_mode_from_val(Some("")), IntelTileMode::Auto);
+        assert_eq!(intel_tile_mode_from_val(Some("auto")), IntelTileMode::Auto);
+        assert_eq!(
+            intel_tile_mode_from_val(Some("2048")),
+            IntelTileMode::Static2048
+        );
+        assert_eq!(
+            intel_tile_mode_from_val(Some("4096")),
+            IntelTileMode::Static4096
+        );
+        assert_eq!(
+            intel_tile_mode_from_val(Some("legacy5376")),
+            IntelTileMode::Legacy5376
+        );
+        assert_eq!(
+            intel_tile_mode_from_val(Some(" LEGACY5376 ")),
+            IntelTileMode::Legacy5376
+        );
+        assert_eq!(intel_tile_mode_from_val(Some("bogus")), IntelTileMode::Auto);
+
+        let mut stats = OvWrapperOverheadStats::default();
+        stats.record_tile(100, 1_000, 50);
+        stats.record_tile(200, 2_000, 150);
+        assert_eq!(stats.calls, 2);
+        assert_eq!(stats.tiles, 2);
+        assert_eq!(stats.pack_ns, 300);
+        assert_eq!(stats.infer_ns, 3_000);
+        assert_eq!(stats.unpack_ns, 200);
+        assert_eq!(stats.wrapper_ns(), 500);
+        assert_eq!(stats.total_ns(), 3_500);
+        assert!((stats.wrapper_fraction() - 500.0 / 3500.0).abs() < 1e-9);
+        stats.add_pack_ns(50);
+        stats.add_unpack_ns(25);
+        assert_eq!(stats.pack_ns, 350);
+        assert_eq!(stats.unpack_ns, 225);
+        let line = stats.telemetry_line();
+        assert!(line.contains("[dubu-npu-profile] intel_npu wrapper"));
+        assert!(line.contains("calls=2"));
+        assert!(line.contains("tiles=2"));
+        assert!(line.contains("pack_us="));
+        assert!(line.contains("infer_us="));
+        assert!(line.contains("unpack_us="));
+    }
+
+    #[test]
+    fn intel_tile_scratch_buffers_reuse_without_reallocation() {
+        let mut scratch = IntelScratchBuffers::default();
+        let x_ptr = scratch.ensure_x_tile_f16(4096).as_ptr();
+        let w_ptr = scratch.ensure_w_tile_f16(2048).as_ptr();
+        assert_eq!(scratch.ensure_x_tile_f16(1024).as_ptr(), x_ptr);
+        assert_eq!(scratch.ensure_w_tile_f16(512).as_ptr(), w_ptr);
+        assert_eq!(scratch.x_tile_f16.len(), 4096);
+        assert_eq!(scratch.w_tile_f16.len(), 2048);
     }
 }
