@@ -10,9 +10,10 @@ use std::collections::BTreeMap;
 use std::fs::File;
 
 use anyhow::{Context, Result, bail, ensure};
-use half::bf16;
+use half::{bf16, f16};
 use rayon::prelude::*;
 use serde::Deserialize;
+use std::sync::Mutex;
 
 use crate::core::{f32_to_f16_bits, quantize_q8_0_row};
 use crate::gguf::{GgmlType, GgufFile};
@@ -20,8 +21,9 @@ use crate::kernels::{Device, GpuBuffer};
 use crate::models::diffusion::minimax_h3_ops::LinearLayer;
 use crate::models::scratch::WeightMatrix;
 use crate::quant::media::{
-    DEFAULT_CONVROT_GROUP_SIZE, dequantize_fp8_e4m3_scaled, dequantize_w8a8_int8_convrot,
-    quantize_fp8_e4m3_scaled, quantize_w8a8_int8_convrot, select_convrot_group_size,
+    DEFAULT_CONVROT_GROUP_SIZE, SvdQuantW4A4Result, dequantize_fp8_e4m3_scaled,
+    dequantize_w8a8_int8_convrot, quantize_fp8_e4m3_scaled, quantize_w8a8_int8_convrot,
+    select_convrot_group_size, validate_svdquant_rank,
 };
 
 use super::io::{
@@ -49,6 +51,9 @@ pub enum GpuWeightFormat {
     Fp8E4M3Scaled,
     /// Direct GGUF `Q4_K` super-block weights, dispatches `gemm_q4k_direct`.
     Q4KDirect,
+    /// SVDQuant W4A4 (`r in {16, 32, 64}`): INT4 residual + FP16 low-rank branch.
+    /// Construct via [`GpuLinear::from_svdquant_w4a4`].
+    SvdQuantW4A4 { rank: usize },
 }
 
 /// Pre-allocated scratch buffers reused across all GEMMs in a diffusion forward step.
@@ -58,6 +63,10 @@ pub struct GpuGemmScratch {
     pub x_q8_scales: GpuBuffer,
     /// Reusable buffer holding Hadamard-rotated activations for `W8A8Int8ConvRot` projections.
     pub rot_x: GpuBuffer,
+    /// Lazily allocated SVDQuant low-rank hidden scratch (`[batch, rank]`).
+    pub(crate) svd_hidden: Mutex<Option<GpuBuffer>>,
+    /// Lazily allocated SVDQuant low-rank output scratch (`[batch, out_dim]`).
+    pub(crate) svd_low_out: Mutex<Option<GpuBuffer>>,
 }
 
 impl GpuGemmScratch {
@@ -77,7 +86,33 @@ impl GpuGemmScratch {
             x_q8_qs: dev.empty_u32(qs_elems),
             x_q8_scales: dev.empty_f32(sc_elems),
             rot_x: dev.empty_f32((b * c).max(256)),
+            svd_hidden: Mutex::new(None),
+            svd_low_out: Mutex::new(None),
         }
+    }
+}
+
+fn weight_matrix_vram_bytes(wm: &WeightMatrix) -> u64 {
+    match wm {
+        WeightMatrix::F32 { buf, .. }
+        | WeightMatrix::F16Packed { buf, .. }
+        | WeightMatrix::Bf16Packed { buf, .. } => (buf.len as u64) * 4,
+        WeightMatrix::Q8_0SoA { qs, scales, .. } => (qs.len as u64) * 4 + (scales.len as u64) * 4,
+        WeightMatrix::Q4_0SoA { qs, scales, .. } => (qs.len as u64) * 4 + (scales.len as u64) * 4,
+        WeightMatrix::Q4KDirect { raw_u32, .. } => (raw_u32.len as u64) * 4,
+        WeightMatrix::Q4KSoA {
+            qs, scales_mins, ..
+        } => (qs.len as u64) * 4 + (scales_mins.len as u64) * 4,
+        WeightMatrix::Q5KSoA {
+            qs,
+            qh,
+            scales_mins,
+            ..
+        } => (qs.len as u64) * 4 + (qh.len as u64) * 4 + (scales_mins.len as u64) * 4,
+        WeightMatrix::Q6KSoA { ql, qh, scales, .. } => {
+            (ql.len as u64) * 4 + (qh.len as u64) * 4 + (scales.len as u64) * 4
+        }
+        _ => 0,
     }
 }
 
@@ -101,6 +136,14 @@ pub enum GpuLinearBacking {
         per_row_scale: bool,
         rows: usize,
         cols: usize,
+    },
+    /// SVDQuant W4A4: Q4 residual branch (existing Q4_0 SoA GEMM path with per-row
+    /// f16 scales) + FP16 low-rank `L * R` branch executed as two FP16 GEMMs.
+    SvdQuantW4A4 {
+        residual: Box<WeightMatrix>,
+        low_rank_r: Box<WeightMatrix>,
+        low_rank_l: Box<WeightMatrix>,
+        rank: usize,
     },
 }
 
@@ -162,6 +205,16 @@ impl GpuLinear {
             | GpuLinearBacking::Fp8E4M3Packed {
                 packed_u32, scales, ..
             } => (packed_u32.len as u64) * 4 + (scales.len as u64) * 4,
+            GpuLinearBacking::SvdQuantW4A4 {
+                residual,
+                low_rank_r,
+                low_rank_l,
+                ..
+            } => {
+                weight_matrix_vram_bytes(residual)
+                    + weight_matrix_vram_bytes(low_rank_r)
+                    + weight_matrix_vram_bytes(low_rank_l)
+            }
         };
         let bias_bytes = self.bias.as_ref().map_or(0u64, |b| (b.len as u64) * 4);
         weight_bytes + bias_bytes
@@ -220,6 +273,9 @@ impl GpuLinear {
                 } else {
                     GpuWeightFormat::F32
                 }
+            }
+            GpuWeightFormat::SvdQuantW4A4 { .. } => {
+                bail!("SvdQuantW4A4 requires GpuLinear::from_svdquant_w4a4 rather than from_f32")
             }
             _ => GpuWeightFormat::F32,
         };
@@ -308,6 +364,9 @@ impl GpuLinear {
             GpuWeightFormat::Q4KDirect => {
                 bail!("Q4KDirect requires raw GGUF Q4_K bytes rather than FP32 upload")
             }
+            GpuWeightFormat::SvdQuantW4A4 { .. } => {
+                bail!("SvdQuantW4A4 requires GpuLinear::from_svdquant_w4a4 rather than from_f32")
+            }
         };
 
         Ok(Self {
@@ -334,6 +393,150 @@ impl GpuLinear {
             layer.bias.as_deref(),
             requested,
         )
+    }
+
+    /// Construct an SVDQuant W4A4 GPU linear layer from a host quantization result.
+    ///
+    /// The INT4 residual branch is packed into the existing UMA `Q4_0` SoA layout (per-row
+    /// f16 scale replicated per 32-element block for exact scale semantics) and the FP16
+    /// `L * R` low-rank branch is executed as two FP16 GEMMs (`x * R^T`, then `* L^T`).
+    pub fn from_svdquant_w4a4(
+        dev: &Device,
+        result: &SvdQuantW4A4Result,
+        bias: Option<&[f32]>,
+    ) -> Result<Self> {
+        validate_svdquant_rank(result.rank)?;
+        let rows = result.rows;
+        let cols = result.cols;
+        let rank = result.rank;
+        ensure!(rows > 0 && cols > 0, "SVDQuant rows/cols must be > 0");
+        ensure!(
+            cols.is_multiple_of(32),
+            "SVDQuant GPU upload requires cols ({cols}) to be a multiple of 32"
+        );
+        let packed_cols = cols / 2;
+        ensure!(
+            result.packed_cols == packed_cols,
+            "SVDQuant packed_cols {} != cols/2 ({packed_cols})",
+            result.packed_cols
+        );
+        ensure!(
+            result.packed_q.len() == rows * result.packed_cols,
+            "SVDQuant packed_q length mismatch"
+        );
+        ensure!(
+            result.scales.len() == rows,
+            "SVDQuant scales length mismatch"
+        );
+        ensure!(
+            result.scales.iter().all(|s| s.is_finite()),
+            "SVDQuant scales contain NaN/Inf"
+        );
+        ensure!(
+            result.l_f16.len() == rows * rank && result.r_f16.len() == rank * cols,
+            "SVDQuant low-rank factor length mismatch"
+        );
+        ensure!(
+            result
+                .l_f16
+                .iter()
+                .chain(result.r_f16.iter())
+                .all(|v| v.to_f32().is_finite()),
+            "SVDQuant low-rank factors contain NaN/Inf"
+        );
+        if let Some(b) = bias {
+            ensure!(
+                b.len() == rows,
+                "GpuLinear bias len ({}) != {rows}",
+                b.len()
+            );
+        }
+
+        let blocks_per_row = cols / 32;
+        let scales_per_row_u32 = blocks_per_row.div_ceil(2);
+        let mut qs = vec![0u32; rows * blocks_per_row * 4];
+        let mut scale_words = vec![0u32; rows * scales_per_row_u32];
+        for r in 0..rows {
+            let scale_f16 = f16::from_f32(result.scales[r]);
+            ensure!(
+                scale_f16.to_f32().is_finite(),
+                "SVDQuant row scale {r} overflowed FP16"
+            );
+            let bits = u32::from(scale_f16.to_bits());
+            for b in 0..blocks_per_row {
+                let word_idx = b / 2;
+                if b.is_multiple_of(2) {
+                    scale_words[r * scales_per_row_u32 + word_idx] = bits;
+                } else {
+                    scale_words[r * scales_per_row_u32 + word_idx] |= bits << 16;
+                }
+                let row_packed = &result.packed_q[r * packed_cols..(r + 1) * packed_cols];
+                let base_col = b * 32;
+                let mut byte_block = [0u8; 16];
+                for (i, slot) in byte_block.iter_mut().enumerate() {
+                    let nibble_for = |col: usize| -> u8 {
+                        let byte = row_packed[col / 2];
+                        let nib = if col.is_multiple_of(2) {
+                            byte & 0x0F
+                        } else {
+                            (byte >> 4) & 0x0F
+                        };
+                        let signed = ((nib << 4) as i8) >> 4;
+                        (signed.clamp(-7, 7) + 8) as u8
+                    };
+                    let lo = nibble_for(base_col + i);
+                    let hi = nibble_for(base_col + 16 + i);
+                    *slot = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                }
+                let q_base = (r * blocks_per_row + b) * 4;
+                for w in 0..4 {
+                    qs[q_base + w] = u32::from_le_bytes([
+                        byte_block[w * 4],
+                        byte_block[w * 4 + 1],
+                        byte_block[w * 4 + 2],
+                        byte_block[w * 4 + 3],
+                    ]);
+                }
+            }
+        }
+        let residual = WeightMatrix::Q4_0SoA {
+            qs: dev.create_u32(&qs),
+            scales: dev.create_u32(&scale_words),
+            rows,
+            cols,
+            scales_per_row_u32,
+        };
+
+        let pack_f16 = |vals: &[f16], out_dim: usize, in_dim: usize| -> Result<WeightMatrix> {
+            let (pairs, rem) = vals.as_chunks::<2>();
+            ensure!(rem.is_empty(), "SVDQuant FP16 packing length mismatch");
+            let words: Vec<u32> = pairs
+                .iter()
+                .map(|pair| u32::from(pair[0].to_bits()) | (u32::from(pair[1].to_bits()) << 16))
+                .collect();
+            Ok(WeightMatrix::F16Packed {
+                buf: dev.create_u32(&words),
+                rows: out_dim,
+                cols: in_dim,
+            })
+        };
+        // R is `[rank, cols]` (`x * R^T -> [batch, rank]`) and L is `[rows, rank]`
+        // (`hidden * L^T -> [batch, rows]`).
+        let low_rank_r = pack_f16(&result.r_f16, rank, cols)?;
+        let low_rank_l = pack_f16(&result.l_f16, rows, rank)?;
+        Ok(Self {
+            backing: GpuLinearBacking::SvdQuantW4A4 {
+                residual: Box::new(residual),
+                low_rank_r: Box::new(low_rank_r),
+                low_rank_l: Box::new(low_rank_l),
+                rank,
+            },
+            bias: bias.map(|b| dev.create_f32(b)),
+            out_dim: rows,
+            in_dim: cols,
+            format: GpuWeightFormat::SvdQuantW4A4 { rank },
+            convrot_group_size: None,
+        })
     }
 
     /// Upload per-row W8A8 INT8 weights (`I8` `[out_dim, in_dim]` + `F32` `row_scales` `[out_dim]`)

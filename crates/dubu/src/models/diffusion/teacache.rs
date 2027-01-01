@@ -222,6 +222,20 @@ impl TeaCacheController {
         total_steps: usize,
         fingerprint: &[f32],
     ) -> TeaCacheDecision {
+        self.decide_with_hint(step_idx, total_steps, fingerprint, None)
+    }
+
+    /// Shared decision path with an optional TaylorSeer forecast hint:
+    /// `Some(true)` allows a forecast-guided reuse when the residual is available and guard
+    /// steps permit it; `Some(false)` forces a fresh full evaluation. `None` preserves the
+    /// classic relative-L1 threshold behavior.
+    pub(crate) fn decide_with_hint(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+        fingerprint: &[f32],
+        forecast_hint: Option<bool>,
+    ) -> TeaCacheDecision {
         self.stats.total_steps += 1;
 
         if !self.config.is_active() {
@@ -246,16 +260,20 @@ impl TeaCacheController {
             && !max_skips_hit
             && rel_l1.is_finite();
 
-        if can_reuse {
-            let candidate_acc = self.accumulated_rel_l1 + self.config.rescale_rel_l1(rel_l1);
-            if candidate_acc < self.config.rel_l1_thresh {
-                self.accumulated_rel_l1 = candidate_acc;
-                self.consecutive_skips += 1;
-                self.prev_fingerprint = Some(fingerprint.to_vec());
-                self.stats.cache_hits += 1;
-                self.stats.accumulated_rel_l1 = self.accumulated_rel_l1;
-                return TeaCacheDecision::ReuseCached;
-            }
+        let candidate_acc = self.accumulated_rel_l1 + self.config.rescale_rel_l1(rel_l1);
+        let reuse = match forecast_hint {
+            Some(false) => false,
+            Some(true) => can_reuse,
+            None => can_reuse && candidate_acc < self.config.rel_l1_thresh,
+        };
+
+        if reuse {
+            self.accumulated_rel_l1 = candidate_acc;
+            self.consecutive_skips += 1;
+            self.prev_fingerprint = Some(fingerprint.to_vec());
+            self.stats.cache_hits += 1;
+            self.stats.accumulated_rel_l1 = self.accumulated_rel_l1;
+            return TeaCacheDecision::ReuseCached;
         }
 
         self.accumulated_rel_l1 = 0.0;
@@ -312,6 +330,12 @@ impl TaylorSeerConfig {
         }
     }
 
+    /// Override `total_steps` for the active trajectory.
+    pub fn with_total_steps(mut self, total_steps: usize) -> Self {
+        self.total_steps = total_steps;
+        self
+    }
+
     /// Returns `true` when forecasting is active.
     ///
     /// Order must be `1` or `2`, the trajectory must have at least 5 steps (and at least
@@ -324,9 +348,98 @@ impl TaylorSeerConfig {
     }
 }
 
+/// Telemetry counters for TaylorSeer forecast-gated residual reuse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaylorSeerStats {
+    /// Total number of denoising steps observed.
+    pub total_steps: usize,
+    /// Whether TaylorSeer forecasting was enabled for this trajectory.
+    pub enabled: bool,
+    /// `true` when the trajectory was too short (<= 4 steps) or order was invalid.
+    pub auto_disabled: bool,
+    /// Number of full DiT evaluations recorded in the forecast history.
+    pub full_evaluations: usize,
+    /// Number of steps where a forecast prediction was compared against the
+    /// freshly computed modulation fingerprint.
+    pub forecast_checks: usize,
+    /// Number of steps skipped using a forecast that matched the fingerprint.
+    pub forecast_guided_skips: usize,
+    /// Number of steps forced through full evaluation because the forecast diverged.
+    pub forecast_forced_computes: usize,
+}
+
+impl TaylorSeerStats {
+    pub fn new(enabled: bool, total_steps: usize) -> Self {
+        Self {
+            total_steps,
+            enabled,
+            auto_disabled: !enabled,
+            full_evaluations: 0,
+            forecast_checks: 0,
+            forecast_guided_skips: 0,
+            forecast_forced_computes: 0,
+        }
+    }
+
+    /// Stats for a short distilled trajectory where TaylorSeer auto-disabled.
+    pub fn auto_disabled(total_steps: usize) -> Self {
+        Self {
+            total_steps,
+            enabled: false,
+            auto_disabled: true,
+            full_evaluations: total_steps,
+            forecast_checks: 0,
+            forecast_guided_skips: 0,
+            forecast_forced_computes: 0,
+        }
+    }
+
+    /// Resolve a TaylorSeer config against a concrete trajectory length and build
+    /// the matching TeaCache config (`disabled` when TaylorSeer auto-disables).
+    pub fn for_trajectory(
+        taylor_cfg: TaylorSeerConfig,
+        total_steps: usize,
+    ) -> (bool, TaylorSeerConfig, TeaCacheConfig) {
+        let resolved = TaylorSeerConfig {
+            total_steps,
+            ..taylor_cfg
+        };
+        let enabled = resolved.is_enabled();
+        let cache_cfg = if enabled {
+            let mut cfg = TeaCacheConfig::taylor_seer();
+            cfg.forecast_order = match resolved.order {
+                1 => ForecastOrder::FirstOrder,
+                _ => ForecastOrder::SecondOrder,
+            };
+            cfg
+        } else {
+            TeaCacheConfig::disabled()
+        };
+        (enabled, resolved, cache_cfg)
+    }
+
+    /// Fraction of denoising steps skipped via TaylorSeer-guided forecasts.
+    pub fn skip_ratio(&self) -> f32 {
+        if self.total_steps == 0 {
+            0.0
+        } else {
+            (self.forecast_guided_skips as f32) / (self.total_steps as f32)
+        }
+    }
+}
+
+/// Resolve a TaylorSeer trajectory config and matching TeaCache config.
+pub fn resolve_taylorseer_cache(
+    taylor_cfg: TaylorSeerConfig,
+    total_steps: usize,
+) -> (bool, TaylorSeerConfig, TeaCacheConfig) {
+    TaylorSeerStats::for_trajectory(taylor_cfg, total_steps)
+}
+
 #[derive(Debug, Clone)]
 struct TaylorSeerEntry {
     step: usize,
+    coord: f64,
     feature: Vec<f32>,
 }
 
@@ -378,9 +491,27 @@ impl TaylorSeerForecaster {
 
     /// Record a full-evaluation feature snapshot at strictly increasing `step_idx`.
     ///
-    /// Rejects non-finite features, mismatched feature lengths, and non-monotonic steps
-    /// without mutating existing history.
+    /// Uses the integer step index as the interpolation coordinate. Prefer
+    /// [`TaylorSeerForecaster::record_with_coordinate`] when timesteps are non-uniform.
     pub fn record(&mut self, step_idx: usize, feature: &[f32]) -> Result<()> {
+        self.record_with_coordinate(step_idx, step_idx as f64, feature)
+    }
+
+    /// Record a full-evaluation feature snapshot at `(step_idx, coordinate)` where
+    /// `coordinate` is an actual timestep/sigma or arbitrary non-uniform step coordinate.
+    ///
+    /// Rejects non-finite features/coordinates, mismatched feature lengths, and
+    /// non-monotonic steps/corresponding coordinates without mutating existing history.
+    pub fn record_with_coordinate(
+        &mut self,
+        step_idx: usize,
+        coordinate: f64,
+        feature: &[f32],
+    ) -> Result<()> {
+        ensure!(
+            coordinate.is_finite(),
+            "TaylorSeer coordinate must be finite (got {coordinate})"
+        );
         ensure!(
             feature.iter().all(|v| v.is_finite()),
             "TaylorSeer feature contains NaN/Inf"
@@ -398,6 +529,11 @@ impl TaylorSeerForecaster {
                 "TaylorSeer evaluation steps must be strictly increasing ({step_idx} after {})",
                 last.step
             );
+            ensure!(
+                coordinate > last.coord,
+                "TaylorSeer evaluation coordinates must be strictly increasing ({coordinate} after {})",
+                last.coord
+            );
         }
         let order = self.config.order.clamp(1, 2);
         let capacity = order + 1;
@@ -407,6 +543,7 @@ impl TaylorSeerForecaster {
         self.feature_len = Some(feature.len());
         self.history.push_back(TaylorSeerEntry {
             step: step_idx,
+            coord: coordinate,
             feature: feature.to_vec(),
         });
         Ok(())
@@ -414,13 +551,27 @@ impl TaylorSeerForecaster {
 
     /// Returns `true` when `target_step` can be served by a forecast instead of a full eval.
     pub fn should_forecast(&self, target_step: usize) -> bool {
-        if !self.is_enabled() {
+        self.should_forecast_with_coordinate(target_step, target_step as f64)
+    }
+
+    /// Coordinate-aware variant of [`TaylorSeerForecaster::should_forecast`] for non-uniform
+    /// timestep trajectories. `forecast_interval` is measured in timeline steps; coordinate
+    /// spacing only affects extrapolation coefficients.
+    pub fn should_forecast_with_coordinate(
+        &self,
+        target_step: usize,
+        target_coordinate: f64,
+    ) -> bool {
+        if !self.is_enabled() || !target_coordinate.is_finite() {
             return false;
         }
         let Some(last) = self.history.back() else {
             return false;
         };
         if target_step <= last.step || target_step < self.config.warmup_steps {
+            return false;
+        }
+        if target_coordinate <= last.coord {
             return false;
         }
         let Some(gap) = target_step.checked_sub(last.step) else {
@@ -435,7 +586,17 @@ impl TaylorSeerForecaster {
     /// Extrapolate the feature vector at `target_step`, or return `None` when a full
     /// evaluation is required. Honors [`TaylorSeerForecaster::should_forecast`].
     pub fn forecast(&self, target_step: usize) -> Option<Vec<f32>> {
-        if !self.should_forecast(target_step) {
+        self.forecast_with_coordinate(target_step, target_step as f64)
+    }
+
+    /// Extrapolate the feature vector at `(target_step, target_coordinate)` using the
+    /// exact Lagrange polynomial over the recorded non-uniform coordinates.
+    pub fn forecast_with_coordinate(
+        &self,
+        target_step: usize,
+        target_coordinate: f64,
+    ) -> Option<Vec<f32>> {
+        if !self.should_forecast_with_coordinate(target_step, target_coordinate) {
             return None;
         }
         let last = self.history.back()?;
@@ -443,14 +604,14 @@ impl TaylorSeerForecaster {
         if n == 0 {
             return Some(Vec::new());
         }
-        let target = target_step as f64;
+        let target = target_coordinate;
         let len = self.history.len();
         match self.config.order {
             1 => {
                 let e0 = &self.history[len - 2];
                 let e1 = &self.history[len - 1];
-                let x0 = e0.step as f64;
-                let x1 = e1.step as f64;
+                let x0 = e0.coord;
+                let x1 = e1.coord;
                 let h = x1 - x0;
                 if !h.is_finite() || h <= 0.0 {
                     return None;
@@ -479,9 +640,9 @@ impl TaylorSeerForecaster {
                 let e0 = &self.history[len - 3];
                 let e1 = &self.history[len - 2];
                 let e2 = &self.history[len - 1];
-                let x0 = e0.step as f64;
-                let x1 = e1.step as f64;
-                let x2 = e2.step as f64;
+                let x0 = e0.coord;
+                let x1 = e1.coord;
+                let x2 = e2.coord;
                 let d01 = x0 - x1;
                 let d02 = x0 - x2;
                 let d12 = x1 - x2;
@@ -538,8 +699,58 @@ impl TaylorSeerForecaster {
     }
 }
 
+fn linear_extrapolation_coeffs(x0: f64, x1: f64, target: f64) -> Option<[f32; 2]> {
+    if !(x0.is_finite() && x1.is_finite() && target.is_finite()) || target <= x1 || x1 <= x0 {
+        return None;
+    }
+    let h = x1 - x0;
+    if !h.is_finite() || h <= 0.0 {
+        return None;
+    }
+    let s = (target - x1) / h;
+    if !s.is_finite() {
+        return None;
+    }
+    let c0 = -s;
+    let c1 = 1.0 + s;
+    let c0f = c0 as f32;
+    let c1f = c1 as f32;
+    (c0f.is_finite() && c1f.is_finite()).then_some([c0f, c1f])
+}
+
+fn quadratic_extrapolation_coeffs(x0: f64, x1: f64, x2: f64, target: f64) -> Option<[f32; 3]> {
+    if !(x0.is_finite() && x1.is_finite() && x2.is_finite() && target.is_finite())
+        || target <= x2
+        || x1 <= x0
+        || x2 <= x1
+    {
+        return None;
+    }
+    let d01 = x0 - x1;
+    let d02 = x0 - x2;
+    let d12 = x1 - x2;
+    if d01 == 0.0 || d02 == 0.0 || d12 == 0.0 {
+        return None;
+    }
+    let l0 = ((target - x1) * (target - x2)) / (d01 * d02);
+    let l1 = ((target - x0) * (target - x2)) / ((x1 - x0) * d12);
+    let l2 = ((target - x0) * (target - x1)) / ((x2 - x0) * (x2 - x1));
+    if !(l0.is_finite() && l1.is_finite() && l2.is_finite()) {
+        return None;
+    }
+    let coeffs = [l0 as f32, l1 as f32, l2 as f32];
+    coeffs.iter().all(|c| c.is_finite()).then_some(coeffs)
+}
+
+fn add_zero_order_host(hidden: &mut [f32], residual: &[f32]) {
+    for (dst, &r) in hidden.iter_mut().zip(residual.iter()) {
+        *dst += r;
+    }
+}
+
 /// CPU-resident TeaCache / TaylorSeer state holding up to 3 recent backbone residuals
-/// (`hidden_out - hidden_in`) for 0th/1st/2nd-order finite-difference forecasting.
+/// (`hidden_out - hidden_in`) keyed by their actual evaluation step indices for
+/// 0th/1st/2nd-order finite-difference forecasting over non-uniform step spacing.
 #[derive(Debug, Clone)]
 pub struct TeaCacheHostState {
     controller: TeaCacheController,
@@ -547,23 +758,47 @@ pub struct TeaCacheHostState {
     prev_residual_1: Vec<f32>,
     prev_residual_2: Vec<f32>,
     history_depth: usize,
-    last_compute_step: Option<usize>,
-    prev_compute_gap: usize,
-    last_skip_offset: usize,
+    compute_steps: VecDeque<f64>,
+    target_coordinate: Option<f64>,
+    next_coordinate: Option<f64>,
+    taylor: Option<TaylorSeerForecaster>,
+    taylor_stats: TaylorSeerStats,
 }
 
 impl TeaCacheHostState {
     pub fn new(config: TeaCacheConfig) -> Self {
+        Self::with_optional_taylor(config, None)
+    }
+
+    /// Construct a host cache state with opt-in TaylorSeer forecast gating.
+    pub fn new_with_taylorseer(config: TeaCacheConfig, taylor_cfg: TaylorSeerConfig) -> Self {
+        Self::with_optional_taylor(config, Some(taylor_cfg))
+    }
+
+    fn with_optional_taylor(config: TeaCacheConfig, taylor_cfg: Option<TaylorSeerConfig>) -> Self {
+        let taylor_stats = match taylor_cfg {
+            Some(cfg) => TaylorSeerStats::new(cfg.is_enabled(), cfg.total_steps),
+            None => TaylorSeerStats::default(),
+        };
         Self {
             controller: TeaCacheController::new(config),
             cached_residual: Vec::new(),
             prev_residual_1: Vec::new(),
             prev_residual_2: Vec::new(),
             history_depth: 0,
-            last_compute_step: None,
-            prev_compute_gap: 1,
-            last_skip_offset: 1,
+            compute_steps: VecDeque::with_capacity(3),
+            target_coordinate: None,
+            next_coordinate: None,
+            taylor: taylor_cfg.map(TaylorSeerForecaster::new),
+            taylor_stats,
         }
+    }
+
+    /// Set an explicit monotonic timeline coordinate (e.g. `-sigma`) for the next
+    /// [`TeaCacheHostState::decide`] call so TaylorSeer interpolates over non-uniform
+    /// timesteps instead of assuming unit step stride.
+    pub fn set_step_coordinate(&mut self, coordinate: Option<f64>) {
+        self.next_coordinate = coordinate.filter(|c| c.is_finite());
     }
 
     pub fn reset(&mut self) {
@@ -572,13 +807,23 @@ impl TeaCacheHostState {
         self.prev_residual_1.clear();
         self.prev_residual_2.clear();
         self.history_depth = 0;
-        self.last_compute_step = None;
-        self.prev_compute_gap = 1;
-        self.last_skip_offset = 1;
+        self.compute_steps.clear();
+        self.target_coordinate = None;
+        self.next_coordinate = None;
+        if let Some(fc) = self.taylor.as_mut() {
+            fc.reset();
+        }
+        if let Some(fc) = self.taylor.as_ref() {
+            self.taylor_stats = TaylorSeerStats::new(fc.is_enabled(), fc.config().total_steps);
+        }
     }
 
     pub fn stats(&self) -> TeaCacheStats {
         self.controller.stats()
+    }
+
+    pub fn taylor_stats(&self) -> TaylorSeerStats {
+        self.taylor_stats
     }
 
     pub fn decide(
@@ -587,18 +832,50 @@ impl TeaCacheHostState {
         total_steps: usize,
         fingerprint: &[f32],
     ) -> TeaCacheDecision {
-        let decision = self.controller.decide(step_idx, total_steps, fingerprint);
-        if decision == TeaCacheDecision::Compute {
-            if let Some(prev) = self.last_compute_step {
-                self.prev_compute_gap = step_idx.saturating_sub(prev).max(1);
+        let coordinate = self.next_coordinate.take().unwrap_or(step_idx as f64);
+        let mut hint = None;
+        if let Some(fc) = self.taylor.as_ref()
+            && fc.is_enabled()
+            && let Some(prediction) = fc.forecast_with_coordinate(step_idx, coordinate)
+        {
+            let error = relative_l1_distance(fingerprint, &prediction);
+            if error.is_finite() {
+                self.taylor_stats.total_steps = total_steps;
+                self.taylor_stats.forecast_checks += 1;
+                hint = Some(error <= self.controller.config.rel_l1_thresh);
             }
-            self.last_compute_step = Some(step_idx);
-            self.last_skip_offset = 1;
-        } else {
-            self.last_skip_offset = self
-                .last_compute_step
-                .map_or(1, |prev| step_idx.saturating_sub(prev).max(1));
         }
+        let decision = self
+            .controller
+            .decide_with_hint(step_idx, total_steps, fingerprint, hint);
+        if self.taylor.is_some() {
+            self.taylor_stats.total_steps = total_steps;
+        }
+        match decision {
+            TeaCacheDecision::Compute => {
+                if self.taylor.is_some() {
+                    self.taylor_stats.full_evaluations += 1;
+                }
+                if let Some(fc) = self.taylor.as_mut()
+                    && fc.is_enabled()
+                {
+                    let _ = fc.record_with_coordinate(step_idx, coordinate, fingerprint);
+                }
+                while self.compute_steps.len() >= 3 {
+                    self.compute_steps.pop_front();
+                }
+                self.compute_steps.push_back(coordinate);
+                if matches!(hint, Some(false)) {
+                    self.taylor_stats.forecast_forced_computes += 1;
+                }
+            }
+            TeaCacheDecision::ReuseCached => {
+                if matches!(hint, Some(true)) {
+                    self.taylor_stats.forecast_guided_skips += 1;
+                }
+            }
+        }
+        self.target_coordinate = Some(coordinate);
         decision
     }
 
@@ -642,81 +919,129 @@ impl TeaCacheHostState {
             self.cached_residual.len(),
             hidden.len()
         );
-        let dt = (self.last_skip_offset as f32) / (self.prev_compute_gap.max(1) as f32);
+        let target_coordinate = match (self.target_coordinate, self.compute_steps.back().copied()) {
+            (Some(coord), _) => Some(coord),
+            (None, Some(last)) => Some(last + 1.0),
+            _ => None,
+        };
+        let steps_len = self.compute_steps.len();
         match (self.controller.config.forecast_order, self.history_depth) {
             (ForecastOrder::SecondOrder, d)
                 if d >= 3
+                    && steps_len >= 3
                     && self.prev_residual_1.len() == hidden.len()
                     && self.prev_residual_2.len() == hidden.len() =>
             {
-                let c0 = 1.0 + 1.5 * dt + 0.5 * dt * dt;
-                let c1 = -2.0 * dt - dt * dt;
-                let c2 = 0.5 * dt + 0.5 * dt * dt;
-                for i in 0..hidden.len() {
-                    hidden[i] += c0 * self.cached_residual[i]
-                        + c1 * self.prev_residual_1[i]
-                        + c2 * self.prev_residual_2[i];
+                let x0 = self.compute_steps[steps_len - 3];
+                let x1 = self.compute_steps[steps_len - 2];
+                let x2 = self.compute_steps[steps_len - 1];
+                if let Some([c0, c1, c2]) = target_coordinate
+                    .and_then(|target| quadratic_extrapolation_coeffs(x0, x1, x2, target))
+                {
+                    for i in 0..hidden.len() {
+                        hidden[i] += c0 * self.prev_residual_2[i]
+                            + c1 * self.prev_residual_1[i]
+                            + c2 * self.cached_residual[i];
+                    }
+                } else {
+                    add_zero_order_host(hidden, &self.cached_residual);
                 }
             }
             (ForecastOrder::FirstOrder | ForecastOrder::SecondOrder, d)
-                if d >= 2 && self.prev_residual_1.len() == hidden.len() =>
+                if d >= 2 && steps_len >= 2 && self.prev_residual_1.len() == hidden.len() =>
             {
-                let c0 = 1.0 + dt;
-                let c1 = -dt;
-                for i in 0..hidden.len() {
-                    hidden[i] += c0 * self.cached_residual[i] + c1 * self.prev_residual_1[i];
+                let x0 = self.compute_steps[steps_len - 2];
+                let x1 = self.compute_steps[steps_len - 1];
+                if let Some([c0, c1]) =
+                    target_coordinate.and_then(|target| linear_extrapolation_coeffs(x0, x1, target))
+                {
+                    for i in 0..hidden.len() {
+                        hidden[i] += c0 * self.prev_residual_1[i] + c1 * self.cached_residual[i];
+                    }
+                } else {
+                    add_zero_order_host(hidden, &self.cached_residual);
                 }
             }
-            _ => {
-                for (dst, &r) in hidden.iter_mut().zip(self.cached_residual.iter()) {
-                    *dst += r;
-                }
-            }
+            _ => add_zero_order_host(hidden, &self.cached_residual),
         }
         Ok(())
     }
 }
 
 /// GPU-resident TeaCache / TaylorSeer state keeping up to 3 recent backbone residuals in VRAM
-/// (zero host roundtrips on cache hits or misses).
+/// (zero host roundtrips on cache hits or misses) keyed by actual evaluation step indices.
 pub struct TeaCacheGpuState {
     controller: TeaCacheController,
     cached_residual: Option<GpuBuffer>,
     prev_residual_1: Option<GpuBuffer>,
     prev_residual_2: Option<GpuBuffer>,
     history_depth: usize,
-    last_compute_step: Option<usize>,
-    prev_compute_gap: usize,
-    last_skip_offset: usize,
+    compute_steps: VecDeque<f64>,
+    target_coordinate: Option<f64>,
+    next_coordinate: Option<f64>,
+    taylor: Option<TaylorSeerForecaster>,
+    taylor_stats: TaylorSeerStats,
     cached_elems: usize,
 }
 
 impl TeaCacheGpuState {
     pub fn new(config: TeaCacheConfig) -> Self {
+        Self::with_optional_taylor(config, None)
+    }
+
+    /// Construct a GPU cache state with opt-in TaylorSeer forecast gating.
+    pub fn new_with_taylorseer(config: TeaCacheConfig, taylor_cfg: TaylorSeerConfig) -> Self {
+        Self::with_optional_taylor(config, Some(taylor_cfg))
+    }
+
+    fn with_optional_taylor(config: TeaCacheConfig, taylor_cfg: Option<TaylorSeerConfig>) -> Self {
+        let taylor_stats = match taylor_cfg {
+            Some(cfg) => TaylorSeerStats::new(cfg.is_enabled(), cfg.total_steps),
+            None => TaylorSeerStats::default(),
+        };
         Self {
             controller: TeaCacheController::new(config),
             cached_residual: None,
             prev_residual_1: None,
             prev_residual_2: None,
             history_depth: 0,
-            last_compute_step: None,
-            prev_compute_gap: 1,
-            last_skip_offset: 1,
+            compute_steps: VecDeque::with_capacity(3),
+            target_coordinate: None,
+            next_coordinate: None,
+            taylor: taylor_cfg.map(TaylorSeerForecaster::new),
+            taylor_stats,
             cached_elems: 0,
         }
+    }
+
+    /// Set an explicit monotonic timeline coordinate (e.g. `-sigma`) for the next
+    /// [`TeaCacheGpuState::decide`] call so TaylorSeer interpolates over non-uniform
+    /// timesteps instead of assuming unit step stride.
+    pub fn set_step_coordinate(&mut self, coordinate: Option<f64>) {
+        self.next_coordinate = coordinate.filter(|c| c.is_finite());
     }
 
     pub fn reset(&mut self) {
         self.controller.reset();
         self.history_depth = 0;
-        self.last_compute_step = None;
-        self.prev_compute_gap = 1;
-        self.last_skip_offset = 1;
+        self.compute_steps.clear();
+        self.target_coordinate = None;
+        self.next_coordinate = None;
+        if let Some(fc) = self.taylor.as_mut() {
+            fc.reset();
+        }
+        if let Some(fc) = self.taylor.as_ref() {
+            self.taylor_stats = TaylorSeerStats::new(fc.is_enabled(), fc.config().total_steps);
+        }
         self.cached_elems = 0;
     }
 
     pub fn stats(&self) -> TeaCacheStats {
         self.controller.stats()
+    }
+
+    pub fn taylor_stats(&self) -> TaylorSeerStats {
+        self.taylor_stats
     }
 
     pub fn decide(
@@ -725,18 +1050,50 @@ impl TeaCacheGpuState {
         total_steps: usize,
         fingerprint: &[f32],
     ) -> TeaCacheDecision {
-        let decision = self.controller.decide(step_idx, total_steps, fingerprint);
-        if decision == TeaCacheDecision::Compute {
-            if let Some(prev) = self.last_compute_step {
-                self.prev_compute_gap = step_idx.saturating_sub(prev).max(1);
+        let coordinate = self.next_coordinate.take().unwrap_or(step_idx as f64);
+        let mut hint = None;
+        if let Some(fc) = self.taylor.as_ref()
+            && fc.is_enabled()
+            && let Some(prediction) = fc.forecast_with_coordinate(step_idx, coordinate)
+        {
+            let error = relative_l1_distance(fingerprint, &prediction);
+            if error.is_finite() {
+                self.taylor_stats.total_steps = total_steps;
+                self.taylor_stats.forecast_checks += 1;
+                hint = Some(error <= self.controller.config.rel_l1_thresh);
             }
-            self.last_compute_step = Some(step_idx);
-            self.last_skip_offset = 1;
-        } else {
-            self.last_skip_offset = self
-                .last_compute_step
-                .map_or(1, |prev| step_idx.saturating_sub(prev).max(1));
         }
+        let decision = self
+            .controller
+            .decide_with_hint(step_idx, total_steps, fingerprint, hint);
+        if self.taylor.is_some() {
+            self.taylor_stats.total_steps = total_steps;
+        }
+        match decision {
+            TeaCacheDecision::Compute => {
+                if self.taylor.is_some() {
+                    self.taylor_stats.full_evaluations += 1;
+                }
+                if let Some(fc) = self.taylor.as_mut()
+                    && fc.is_enabled()
+                {
+                    let _ = fc.record_with_coordinate(step_idx, coordinate, fingerprint);
+                }
+                while self.compute_steps.len() >= 3 {
+                    self.compute_steps.pop_front();
+                }
+                self.compute_steps.push_back(coordinate);
+                if matches!(hint, Some(false)) {
+                    self.taylor_stats.forecast_forced_computes += 1;
+                }
+            }
+            TeaCacheDecision::ReuseCached => {
+                if matches!(hint, Some(true)) {
+                    self.taylor_stats.forecast_guided_skips += 1;
+                }
+            }
+        }
+        self.target_coordinate = Some(coordinate);
         decision
     }
 
@@ -785,31 +1142,50 @@ impl TeaCacheGpuState {
             "TeaCache GPU cached residual elems ({}) != requested ({elems})",
             self.cached_elems
         );
-        let dt = (self.last_skip_offset as f32) / (self.prev_compute_gap.max(1) as f32);
+        let target_coordinate = match (self.target_coordinate, self.compute_steps.back().copied()) {
+            (Some(coord), _) => Some(coord),
+            (None, Some(last)) => Some(last + 1.0),
+            _ => None,
+        };
+        let steps_len = self.compute_steps.len();
         match (self.controller.config.forecast_order, self.history_depth) {
             (ForecastOrder::SecondOrder, d)
                 if d >= 3
+                    && steps_len >= 3
                     && let (Some(r1), Some(r2)) =
                         (self.prev_residual_1.as_ref(), self.prev_residual_2.as_ref())
                     && r1.len >= elems
                     && r2.len >= elems =>
             {
-                let c0 = 1.0 + 1.5 * dt + 0.5 * dt * dt;
-                let c1 = -2.0 * dt - dt * dt;
-                let c2 = 0.5 * dt + 0.5 * dt * dt;
-                crate::kernels::sampling::scale_add_f32(dev, hidden, r0, c0, elems);
-                crate::kernels::sampling::scale_add_f32(dev, hidden, r1, c1, elems);
-                crate::kernels::sampling::scale_add_f32(dev, hidden, r2, c2, elems);
+                let x0 = self.compute_steps[steps_len - 3];
+                let x1 = self.compute_steps[steps_len - 2];
+                let x2 = self.compute_steps[steps_len - 1];
+                if let Some([c0, c1, c2]) = target_coordinate
+                    .and_then(|target| quadratic_extrapolation_coeffs(x0, x1, x2, target))
+                {
+                    crate::kernels::sampling::scale_add_f32(dev, hidden, r2, c0, elems);
+                    crate::kernels::sampling::scale_add_f32(dev, hidden, r1, c1, elems);
+                    crate::kernels::sampling::scale_add_f32(dev, hidden, r0, c2, elems);
+                } else {
+                    add_inplace_gpu(dev, hidden, r0, elems);
+                }
             }
             (ForecastOrder::FirstOrder | ForecastOrder::SecondOrder, d)
                 if d >= 2
+                    && steps_len >= 2
                     && let Some(r1) = self.prev_residual_1.as_ref()
                     && r1.len >= elems =>
             {
-                let c0 = 1.0 + dt;
-                let c1 = -dt;
-                crate::kernels::sampling::scale_add_f32(dev, hidden, r0, c0, elems);
-                crate::kernels::sampling::scale_add_f32(dev, hidden, r1, c1, elems);
+                let x0 = self.compute_steps[steps_len - 2];
+                let x1 = self.compute_steps[steps_len - 1];
+                if let Some([c0, c1]) =
+                    target_coordinate.and_then(|target| linear_extrapolation_coeffs(x0, x1, target))
+                {
+                    crate::kernels::sampling::scale_add_f32(dev, hidden, r1, c0, elems);
+                    crate::kernels::sampling::scale_add_f32(dev, hidden, r0, c1, elems);
+                } else {
+                    add_inplace_gpu(dev, hidden, r0, elems);
+                }
             }
             _ => {
                 add_inplace_gpu(dev, hidden, r0, elems);
@@ -1144,5 +1520,165 @@ mod tests {
         assert!(fc.should_forecast(2));
         let pred = fc.forecast(2).unwrap();
         assert!((pred[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn taylor_seer_coordinate_extrapolation_handles_non_uniform_timesteps() {
+        let cfg = TaylorSeerConfig {
+            order: 2,
+            warmup_steps: 0,
+            forecast_interval: 2,
+            total_steps: 12,
+            min_steps_to_enable: 5,
+        };
+        let mut fc = TaylorSeerForecaster::new(cfg);
+        let f = |t: f32| -> Vec<f32> {
+            (0..4)
+                .map(|i| (i as f32 + 1.0) * (3.0 * t * t - 2.0 * t + 0.5))
+                .collect()
+        };
+        // Non-uniform monotonic timeline coordinates (e.g. elapsed progress `-sigma`).
+        for (step, coord) in [(0usize, 0.0f64), (2, 0.45), (5, 0.82)] {
+            fc.record_with_coordinate(step, coord, &f(coord as f32))
+                .unwrap();
+        }
+        let target_step = 7usize;
+        let target_coord = 1.0f64;
+        assert!(fc.should_forecast_with_coordinate(target_step, target_coord));
+        let pred = fc
+            .forecast_with_coordinate(target_step, target_coord)
+            .unwrap();
+        let truth = f(target_coord as f32);
+        let max_err = pred
+            .iter()
+            .zip(truth.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "coordinate forecast max_err={max_err}");
+        // Non-finite and non-monotonic coordinates are rejected safely.
+        assert!(fc.record_with_coordinate(9, f64::NAN, &f(0.0)).is_err());
+        assert!(fc.record_with_coordinate(9, 0.01, &f(0.0)).is_err());
+        assert!(!fc.should_forecast_with_coordinate(7, f64::NAN));
+    }
+
+    #[test]
+    fn taylor_seer_host_and_gpu_extrapolate_non_uniform_compute_steps() {
+        let mut cfg = TeaCacheConfig::taylor_seer();
+        cfg.rel_l1_thresh = 10.0;
+        cfg.first_step_unconditional = false;
+        cfg.last_step_unconditional = false;
+        cfg.max_consecutive_skips = 3;
+        let r = |t: usize| -> f32 {
+            let t = t as f32;
+            0.5 * t * t + 3.0 * t - 1.0
+        };
+        let fp = |k: usize| -> Vec<f32> { vec![10.0f32.powi(k as i32 * 6)] };
+
+        let mut host = TeaCacheHostState::new(cfg);
+        for (k, &step) in [0usize, 2, 5].iter().enumerate() {
+            assert_eq!(host.decide(step, 8, &fp(k)), TeaCacheDecision::Compute);
+            host.store_residual(&[r(step)], &[0.0]).unwrap();
+        }
+        assert_eq!(host.decide(7, 8, &fp(2)), TeaCacheDecision::ReuseCached);
+        let mut h = [0.0f32];
+        host.apply_residual(&mut h).unwrap();
+        let expected = r(7);
+        assert!(
+            (h[0] - expected).abs() < 1e-3,
+            "host non-uniform extrapolation expected {expected}, got {}",
+            h[0]
+        );
+
+        let Some(dev) = try_test_device() else {
+            return;
+        };
+        let dref = dev.as_ref();
+        let mut gpu = TeaCacheGpuState::new(cfg);
+        let zeros = vec![0.0f32; 16];
+        let zeros_g = dref.create_f32(&zeros);
+        for (k, &step) in [0usize, 2, 5].iter().enumerate() {
+            assert_eq!(gpu.decide(step, 8, &fp(k)), TeaCacheDecision::Compute);
+            let out_g = dref.create_f32(&vec![r(step); 16]);
+            gpu.store_residual_gpu(dref, &out_g, &zeros_g, 16);
+        }
+        assert_eq!(gpu.decide(7, 8, &fp(2)), TeaCacheDecision::ReuseCached);
+        let hidden_g = dref.create_f32(&zeros);
+        gpu.apply_residual_gpu(dref, &hidden_g, 16).unwrap();
+        let got = dref.read_f32(&hidden_g).unwrap();
+        assert!(
+            (got[0] - expected).abs() < 1e-3,
+            "gpu non-uniform extrapolation expected {expected}, got {}",
+            got[0]
+        );
+    }
+
+    #[test]
+    fn taylor_seer_guides_skips_and_forced_computes_on_synthetic_trajectory() {
+        let taylor_cfg = TaylorSeerConfig {
+            order: 2,
+            warmup_steps: 0,
+            forecast_interval: 3,
+            total_steps: 8,
+            min_steps_to_enable: 5,
+        };
+        // Classic threshold is intentionally tiny so only forecast-guided skips reuse.
+        let mut tc_cfg = TeaCacheConfig::taylor_seer();
+        tc_cfg.rel_l1_thresh = 0.001;
+        tc_cfg.first_step_unconditional = false;
+        tc_cfg.last_step_unconditional = false;
+        tc_cfg.max_consecutive_skips = 2;
+        let mut st = TeaCacheHostState::new_with_taylorseer(tc_cfg, taylor_cfg);
+        let feature = |t: f32| -> Vec<f32> {
+            (0..8)
+                .map(|i| (i as f32 + 1.0) * (0.25 * t * t - 0.5 * t + 1.0))
+                .collect()
+        };
+        // Steps 0..=2 build exact quadratic forecast history.
+        for step in 0..=2usize {
+            assert_eq!(
+                st.decide(step, 8, &feature(step as f32)),
+                TeaCacheDecision::Compute
+            );
+            st.store_residual(&[step as f32 + 1.0], &[0.0]).unwrap();
+        }
+        // Step 3: exact forecast match -> forecast-guided reuse despite tiny L1 threshold.
+        assert_eq!(
+            st.decide(3, 8, &feature(3.0)),
+            TeaCacheDecision::ReuseCached
+        );
+        assert!(
+            st.taylor_stats().forecast_guided_skips >= 1,
+            "expected forecast-guided skip, got {:?}",
+            st.taylor_stats()
+        );
+        let mut h = [0.0f32];
+        st.apply_residual(&mut h).unwrap();
+        assert!((h[0] - 4.0).abs() < 1e-4);
+
+        // Step 4: divergent fingerprint forces a fresh evaluation via forecast divergence hint.
+        let diverged = vec![100.0f32; 8];
+        assert_eq!(st.decide(4, 8, &diverged), TeaCacheDecision::Compute);
+        assert!(st.taylor_stats().forecast_forced_computes >= 1);
+    }
+
+    #[test]
+    fn taylor_seer_state_auto_disables_short_distilled_trajectory() {
+        let taylor_cfg = TaylorSeerConfig::new(2, 4);
+        assert!(!taylor_cfg.is_enabled());
+        let mut st = TeaCacheHostState::new_with_taylorseer(TeaCacheConfig::disabled(), taylor_cfg);
+        for step in 0..4 {
+            assert_eq!(
+                st.decide(step, 4, &[step as f32]),
+                TeaCacheDecision::Compute
+            );
+            st.store_residual(&[2.0], &[1.0]).unwrap();
+        }
+        let stats = st.taylor_stats();
+        assert!(!stats.enabled);
+        assert!(stats.auto_disabled);
+        assert_eq!(stats.total_steps, 4);
+        assert_eq!(stats.full_evaluations, 4);
+        assert_eq!(stats.forecast_checks, 0);
+        assert_eq!(st.stats().cache_hits, 0);
     }
 }

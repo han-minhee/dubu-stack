@@ -29,6 +29,7 @@ use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, add_inplace_gpu,
     read_safetensors_header,
 };
+use crate::models::diffusion::{RadialAttnConfig, RadialBlockSchedule, plan_radial_block_schedule};
 
 pub const MODALITY_VIDEO: u32 = 0;
 pub const MODALITY_AUDIO: u32 = 1;
@@ -183,6 +184,54 @@ impl Default for Magi2EvalConfig {
             video_decoder: default_video_decoder(),
             offload_text_encoder: true,
         }
+    }
+}
+
+impl Magi2EvalConfig {
+    /// Build a radial-attention config for pixel video shapes using `vae_stride = [t, h, w]`.
+    pub fn radial_attn_config_for_video(
+        &self,
+        pixel_frames: usize,
+        pixel_height: usize,
+        pixel_width: usize,
+        block_size: usize,
+    ) -> Result<RadialAttnConfig> {
+        ensure!(pixel_frames > 0, "pixel_frames must be > 0");
+        let temporal = (self.vae_stride[0] as usize).max(1);
+        let spatial_h = (self.vae_stride[1] as usize).max(1);
+        let spatial_w = (self.vae_stride[2] as usize).max(1);
+        ensure!(
+            pixel_height > 0 && pixel_height.is_multiple_of(spatial_h),
+            "pixel_height ({pixel_height}) must be a positive multiple of vae stride {spatial_h}"
+        );
+        ensure!(
+            pixel_width > 0 && pixel_width.is_multiple_of(spatial_w),
+            "pixel_width ({pixel_width}) must be a positive multiple of vae stride {spatial_w}"
+        );
+        let latent_frames = if pixel_frames == 1 {
+            1
+        } else {
+            (pixel_frames - 1) / temporal + 1
+        };
+        let latent_height = pixel_height / spatial_h;
+        let latent_width = pixel_width / spatial_w;
+        let frame_tokens = latent_height
+            .checked_mul(latent_width)
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 latent frame token count overflow"))?;
+        Ok(RadialAttnConfig::new(latent_frames, frame_tokens).with_block_size(block_size))
+    }
+
+    /// Plan exact radial block-skip metrics for pixel video shapes.
+    pub fn plan_radial_block_schedule_for_video(
+        &self,
+        pixel_frames: usize,
+        pixel_height: usize,
+        pixel_width: usize,
+        block_size: usize,
+    ) -> Result<RadialBlockSchedule> {
+        let config =
+            self.radial_attn_config_for_video(pixel_frames, pixel_height, pixel_width, block_size)?;
+        plan_radial_block_schedule(&config)
     }
 }
 
@@ -345,6 +394,41 @@ impl Magi2Config {
 
     pub fn out_channels(&self) -> usize {
         self.video_in_channels.max(self.audio_in_channels)
+    }
+
+    /// Build a radial-attention config for latent video tokens
+    /// (`frame_tokens = latent_height * latent_width`).
+    pub fn radial_attn_config_for_latent_video(
+        &self,
+        latent_frames: usize,
+        latent_height: usize,
+        latent_width: usize,
+        block_size: usize,
+    ) -> Result<RadialAttnConfig> {
+        ensure!(latent_frames > 0, "latent_frames must be > 0");
+        ensure!(latent_height > 0, "latent_height must be > 0");
+        ensure!(latent_width > 0, "latent_width must be > 0");
+        let frame_tokens = latent_height
+            .checked_mul(latent_width)
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 frame token count overflow"))?;
+        Ok(RadialAttnConfig::new(latent_frames, frame_tokens).with_block_size(block_size))
+    }
+
+    /// Plan exact radial block-skip metrics for latent video shapes.
+    pub fn plan_radial_block_schedule_for_latent_video(
+        &self,
+        latent_frames: usize,
+        latent_height: usize,
+        latent_width: usize,
+        block_size: usize,
+    ) -> Result<RadialBlockSchedule> {
+        let config = self.radial_attn_config_for_latent_video(
+            latent_frames,
+            latent_height,
+            latent_width,
+            block_size,
+        )?;
+        plan_radial_block_schedule(&config)
     }
 }
 
@@ -4744,6 +4828,46 @@ mod tests {
         Magi2Schedule::euler_step(&mut x, &[0.5, -1.0], 0.8, 0.6).unwrap();
         assert!((x[0] - 0.9).abs() < 1e-6);
         assert!((x[1] - (-1.8)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radial_video_schedule_matches_magi2_video_token_math() {
+        let cfg = Magi2Config::magi2_482b();
+        let eval = Magi2EvalConfig::default();
+        let mut densities = Vec::new();
+        for frames in [4usize, 16, 64] {
+            let schedule = cfg
+                .plan_radial_block_schedule_for_latent_video(frames, 16, 16, 64)
+                .unwrap();
+            assert_eq!(schedule.num_frames, frames);
+            assert_eq!(schedule.frame_tokens, 16 * 16);
+            assert_eq!(schedule.total_tokens, frames * 16 * 16);
+            assert_eq!(schedule.num_blocks, schedule.total_tokens.div_ceil(64));
+            assert_eq!(schedule.total_blocks, schedule.num_blocks.pow(2));
+            let summed: usize = schedule
+                .query_active_ranges
+                .iter()
+                .map(|spans| spans.iter().map(|s| s.end - s.start).sum::<usize>())
+                .sum();
+            assert_eq!(summed, schedule.active_blocks);
+            assert!((schedule.theoretical_speedup - 1.0 / schedule.density).abs() < 1e-9);
+            densities.push(schedule.density);
+
+            let pixel_config = eval
+                .radial_attn_config_for_video(frames, 16 * 16, 16 * 16, 64)
+                .unwrap();
+            assert_eq!(pixel_config.frame_tokens, 16 * 16);
+            assert_eq!(pixel_config.num_frames, (frames - 1) / 4 + 1);
+            let pixel_schedule = eval
+                .plan_radial_block_schedule_for_video(frames, 16 * 16, 16 * 16, 64)
+                .unwrap();
+            assert_eq!(pixel_schedule.num_frames, pixel_config.num_frames);
+            assert_eq!(pixel_schedule.frame_tokens, pixel_config.frame_tokens);
+        }
+        assert!(
+            densities[2] < densities[0],
+            "density must drop from 4 to 64 frames: {densities:?}"
+        );
     }
 
     #[test]
