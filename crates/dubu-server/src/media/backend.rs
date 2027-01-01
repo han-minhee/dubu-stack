@@ -1,4 +1,4 @@
-//! Pluggable media backend trait, routing mode, and registry for hybrid native/ComfyUI serving.
+//! Pluggable media backend trait, routing mode, and registry.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -11,13 +11,11 @@ use serde_json::Value;
 use crate::media::audio::{MusicRequest, SttRequest, TranscriptResult, TtsRequest};
 use crate::media::errors::MediaError;
 
-/// Boxed async result returned by [`MediaBackend`] operations.
-pub type MediaFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, MediaError>> + Send + 'a>>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, MediaError>> + Send + 'a>>;
 
-/// Supported generative media and audio modalities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MediaModality {
+pub enum Modality {
     Image,
     Video,
     Tts,
@@ -26,20 +24,20 @@ pub enum MediaModality {
     ThreeD,
 }
 
-/// Backend routing policy configured by `media.backend`.
+/// Routing policy configured by `media.backend`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum MediaBackendMode {
-    /// Prefer a ready registered backend (native or plugin); fall back to ComfyUI/upstream HTTP.
+pub enum BackendMode {
+    /// Prefer a ready registered backend; fall back to ComfyUI / upstream HTTP.
     #[default]
     Auto,
     /// Require a ready registered backend; never dispatch to ComfyUI.
     Native,
-    /// Bypass registered backends and always route to ComfyUI/upstream HTTP.
+    /// Bypass registered backends and always route to ComfyUI / upstream HTTP.
     ComfyUi,
 }
 
-impl MediaBackendMode {
+impl BackendMode {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
@@ -58,26 +56,24 @@ impl MediaBackendMode {
     }
 }
 
-/// Public descriptor returned by `/v1/media/health` for each registered backend.
 #[derive(Debug, Clone, Serialize)]
-pub struct MediaBackendInfo {
+pub struct BackendInfo {
     pub id: String,
     pub kind: &'static str,
-    pub modalities: Vec<MediaModality>,
+    pub modalities: Vec<Modality>,
     pub models: Vec<String>,
     pub ready: bool,
 }
 
-/// Raw media output returned by a [`MediaBackend`].
 #[derive(Debug, Clone)]
-pub struct MediaArtifact {
+pub struct Artifact {
     pub bytes: Vec<u8>,
     pub filename: String,
     pub mime: String,
     pub metadata: Value,
 }
 
-impl MediaArtifact {
+impl Artifact {
     pub fn new(
         bytes: Vec<u8>,
         filename: impl Into<String>,
@@ -93,33 +89,25 @@ impl MediaArtifact {
     }
 }
 
-/// Pluggable inference backend for image, video, speech, music, and 3D generation.
+fn unsupported<'a, T: Send + 'a>(id: &str, label: &str, model: &str) -> BoxFuture<'a, T> {
+    let msg = format!("Backend {id:?} does not support {label} model {model:?}");
+    Box::pin(async move { Err(MediaError::bad_request("unsupported_modality", msg)) })
+}
+
 pub trait MediaBackend: Send + Sync {
-    /// Stable unique identifier (e.g. `"native"`, `"dubu-3d"`, `"custom-onnx"`).
     fn id(&self) -> &str;
-
-    /// Backend category (e.g. `"native"`, `"comfyui"`, `"plugin"`).
     fn kind(&self) -> &'static str;
-
-    /// Modalities this backend can handle.
-    fn supported_modalities(&self) -> &[MediaModality];
-
-    /// Optional explicit list of model IDs served by this backend.
+    fn supported_modalities(&self) -> &[Modality];
     fn supported_models(&self) -> Vec<String> {
         Vec::new()
     }
-
-    /// Return `true` when this backend handles `(modality, model_id)`.
-    fn supports(&self, modality: MediaModality, model_id: &str) -> bool;
-
-    /// Return `true` when this backend has live resources ready to serve requests.
+    fn supports(&self, modality: Modality, model_id: &str) -> bool;
     fn is_ready(&self) -> bool {
         true
     }
 
-    /// Serialized descriptor for health and diagnostics.
-    fn info(&self) -> MediaBackendInfo {
-        MediaBackendInfo {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
             id: self.id().to_owned(),
             kind: self.kind(),
             modalities: self.supported_modalities().to_vec(),
@@ -132,102 +120,40 @@ pub trait MediaBackend: Send + Sync {
         &'a self,
         model: &'a str,
         _payload: &'a Value,
-    ) -> MediaFuture<'a, MediaArtifact> {
-        Box::pin(async move {
-            Err(MediaError::bad_request(
-                "unsupported_modality",
-                format!(
-                    "Backend {:?} does not support image model {model:?}",
-                    self.id()
-                ),
-            ))
-        })
+    ) -> BoxFuture<'a, Artifact> {
+        unsupported(self.id(), "image", model)
     }
-
     fn generate_video<'a>(
         &'a self,
         model: &'a str,
         _payload: &'a Value,
-    ) -> MediaFuture<'a, MediaArtifact> {
-        Box::pin(async move {
-            Err(MediaError::bad_request(
-                "unsupported_modality",
-                format!(
-                    "Backend {:?} does not support video model {model:?}",
-                    self.id()
-                ),
-            ))
-        })
+    ) -> BoxFuture<'a, Artifact> {
+        unsupported(self.id(), "video", model)
     }
-
-    fn synthesize_speech<'a>(&'a self, req: &'a TtsRequest) -> MediaFuture<'a, MediaArtifact> {
-        Box::pin(async move {
-            Err(MediaError::bad_request(
-                "unsupported_modality",
-                format!(
-                    "Backend {:?} does not support TTS model {:?}",
-                    self.id(),
-                    req.model
-                ),
-            ))
-        })
+    fn synthesize_speech<'a>(&'a self, req: &'a TtsRequest) -> BoxFuture<'a, Artifact> {
+        unsupported(self.id(), "TTS", &req.model)
     }
-
-    fn transcribe_audio<'a>(&'a self, req: &'a SttRequest) -> MediaFuture<'a, TranscriptResult> {
-        Box::pin(async move {
-            Err(MediaError::bad_request(
-                "unsupported_modality",
-                format!(
-                    "Backend {:?} does not support STT model {:?}",
-                    self.id(),
-                    req.model
-                ),
-            ))
-        })
+    fn transcribe_audio<'a>(&'a self, req: &'a SttRequest) -> BoxFuture<'a, TranscriptResult> {
+        unsupported(self.id(), "STT", &req.model)
     }
-
-    fn synthesize_music<'a>(&'a self, req: &'a MusicRequest) -> MediaFuture<'a, MediaArtifact> {
-        Box::pin(async move {
-            Err(MediaError::bad_request(
-                "unsupported_modality",
-                format!(
-                    "Backend {:?} does not support music model {:?}",
-                    self.id(),
-                    req.model
-                ),
-            ))
-        })
+    fn synthesize_music<'a>(&'a self, req: &'a MusicRequest) -> BoxFuture<'a, Artifact> {
+        unsupported(self.id(), "music", &req.model)
     }
-
-    fn generate_3d<'a>(
-        &'a self,
-        model: &'a str,
-        _payload: &'a Value,
-    ) -> MediaFuture<'a, MediaArtifact> {
-        Box::pin(async move {
-            Err(MediaError::bad_request(
-                "unsupported_modality",
-                format!(
-                    "Backend {:?} does not support 3D model {model:?}",
-                    self.id()
-                ),
-            ))
-        })
+    fn generate_3d<'a>(&'a self, model: &'a str, _payload: &'a Value) -> BoxFuture<'a, Artifact> {
+        unsupported(self.id(), "3D", model)
     }
 }
 
-/// Thread-safe registry of pluggable [`MediaBackend`] implementations.
 #[derive(Default)]
-pub struct MediaBackendRegistry {
+pub struct BackendRegistry {
     backends: RwLock<Vec<Arc<dyn MediaBackend>>>,
 }
 
-impl MediaBackendRegistry {
+impl BackendRegistry {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register or replace a backend matching `backend.id()`.
     pub fn register(&self, backend: Arc<dyn MediaBackend>) {
         let mut guard = self
             .backends
@@ -240,7 +166,6 @@ impl MediaBackendRegistry {
         }
     }
 
-    /// Remove a registered backend by ID, returning `true` if one was removed.
     pub fn unregister(&self, id: &str) -> bool {
         let mut guard = self
             .backends
@@ -251,12 +176,7 @@ impl MediaBackendRegistry {
         guard.len() != before
     }
 
-    /// Resolve the first ready backend supporting `(modality, model_id)`.
-    pub fn resolve(
-        &self,
-        modality: MediaModality,
-        model_id: &str,
-    ) -> Option<Arc<dyn MediaBackend>> {
+    pub fn resolve(&self, modality: Modality, model_id: &str) -> Option<Arc<dyn MediaBackend>> {
         let guard = self.backends.read().unwrap_or_else(PoisonError::into_inner);
         guard
             .iter()
@@ -264,13 +184,11 @@ impl MediaBackendRegistry {
             .cloned()
     }
 
-    /// Snapshot descriptors for all registered backends.
-    pub fn list(&self) -> Vec<MediaBackendInfo> {
+    pub fn list(&self) -> Vec<BackendInfo> {
         let guard = self.backends.read().unwrap_or_else(PoisonError::into_inner);
         guard.iter().map(|b| b.info()).collect()
     }
 
-    /// Return `true` if at least one registered backend reports ready.
     pub fn any_ready(&self) -> bool {
         let guard = self.backends.read().unwrap_or_else(PoisonError::into_inner);
         guard.iter().any(|b| b.is_ready())

@@ -7,7 +7,6 @@ pub mod errors;
 pub mod jobs;
 pub mod models;
 pub mod native;
-pub mod native_engines;
 pub mod router;
 pub mod service;
 pub mod speed;
@@ -20,8 +19,7 @@ pub use audio::{
     format_stt_response, parse_wav_header, pcm16_to_wav, voices_catalog,
 };
 pub use backend::{
-    MediaArtifact, MediaBackend, MediaBackendInfo, MediaBackendMode, MediaBackendRegistry,
-    MediaFuture, MediaModality,
+    Artifact, BackendInfo, BackendMode, BackendRegistry, BoxFuture, MediaBackend, Modality,
 };
 pub use comfyui::{ComfyClient, RenderedMedia};
 pub use errors::MediaError;
@@ -32,15 +30,15 @@ pub use models::{
     DEFAULT_LOCK_PATH, LockedArtifact, ModelLock, VerifyReport, iter_locked_artifacts, load_lock,
     verify_model_root,
 };
-pub use native::{NativeCompiledModel, NativeMediaBackend, compiled_native_models};
 #[cfg(feature = "model-drama3")]
-pub use native_engines::Drama3NativeBackend;
+pub use native::Drama3;
 #[cfg(feature = "model-dreamlite2")]
-pub use native_engines::DreamLite2NativeBackend;
+pub use native::DreamLite2;
 #[cfg(feature = "model-groova-music")]
-pub use native_engines::GroovaMusicNativeBackend;
+pub use native::GroovaMusic;
 #[cfg(feature = "model-tinyasr")]
-pub use native_engines::TinyAsrNativeBackend;
+pub use native::TinyAsr;
+pub use native::{CompiledModel, compiled_models};
 pub use router::{build_router, handle_with_state};
 pub use service::{AdmissionHook, MediaConfig, MediaService, YieldHook, is_hex64};
 pub use speed::{

@@ -1308,8 +1308,8 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
         "native"
     }
 
-    fn supported_modalities(&self) -> &[dubu_server::media::MediaModality] {
-        use dubu_server::media::MediaModality::*;
+    fn supported_modalities(&self) -> &[dubu_server::media::Modality] {
+        use dubu_server::media::Modality::*;
         &[Image, Video, Tts, Stt, Music, ThreeD]
     }
 
@@ -1325,8 +1325,8 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
             .collect()
     }
 
-    fn supports(&self, modality: dubu_server::media::MediaModality, model_id: &str) -> bool {
-        use dubu_server::media::MediaModality::*;
+    fn supports(&self, modality: dubu_server::media::Modality, model_id: &str) -> bool {
+        use dubu_server::media::Modality::*;
         match modality {
             Image => self.image_models.contains(&model_id),
             Video => self.video_models.contains(&model_id),
@@ -1341,11 +1341,11 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
         &'a self,
         model: &'a str,
         _payload: &'a Value,
-    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+    ) -> dubu_server::media::BoxFuture<'a, dubu_server::media::Artifact> {
         let calls = Arc::clone(&self.calls);
         Box::pin(async move {
             calls.lock().unwrap().push(format!("image:{model}"));
-            Ok(dubu_server::media::MediaArtifact::new(
+            Ok(dubu_server::media::Artifact::new(
                 b"\x89PNG\r\n\x1a\nnative-img".to_vec(),
                 "native.png",
                 "image/png",
@@ -1358,11 +1358,11 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
         &'a self,
         model: &'a str,
         _payload: &'a Value,
-    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+    ) -> dubu_server::media::BoxFuture<'a, dubu_server::media::Artifact> {
         let calls = Arc::clone(&self.calls);
         Box::pin(async move {
             calls.lock().unwrap().push(format!("video:{model}"));
-            Ok(dubu_server::media::MediaArtifact::new(
+            Ok(dubu_server::media::Artifact::new(
                 b"ftypmp4-native-video".to_vec(),
                 "native.mp4",
                 "video/mp4",
@@ -1374,12 +1374,12 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
     fn synthesize_speech<'a>(
         &'a self,
         req: &'a dubu_server::media::TtsRequest,
-    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+    ) -> dubu_server::media::BoxFuture<'a, dubu_server::media::Artifact> {
         let calls = Arc::clone(&self.calls);
         let model = req.model.clone();
         Box::pin(async move {
             calls.lock().unwrap().push(format!("tts:{model}"));
-            Ok(dubu_server::media::MediaArtifact::new(
+            Ok(dubu_server::media::Artifact::new(
                 pcm16_to_wav(&[0, 0, 100, 0], 16000, 1),
                 "speech.wav",
                 "audio/wav",
@@ -1391,7 +1391,7 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
     fn transcribe_audio<'a>(
         &'a self,
         req: &'a dubu_server::media::SttRequest,
-    ) -> dubu_server::media::MediaFuture<'a, TranscriptResult> {
+    ) -> dubu_server::media::BoxFuture<'a, TranscriptResult> {
         let calls = Arc::clone(&self.calls);
         let model = req.model.clone();
         Box::pin(async move {
@@ -1409,12 +1409,12 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
     fn synthesize_music<'a>(
         &'a self,
         req: &'a dubu_server::media::MusicRequest,
-    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+    ) -> dubu_server::media::BoxFuture<'a, dubu_server::media::Artifact> {
         let calls = Arc::clone(&self.calls);
         let model = req.model.clone();
         Box::pin(async move {
             calls.lock().unwrap().push(format!("music:{model}"));
-            Ok(dubu_server::media::MediaArtifact::new(
+            Ok(dubu_server::media::Artifact::new(
                 pcm16_to_wav(&[1, 0, 2, 0], 24000, 1),
                 "track.wav",
                 "audio/wav",
@@ -1427,11 +1427,11 @@ impl dubu_server::media::MediaBackend for MockHybridBackend {
         &'a self,
         model: &'a str,
         _payload: &'a Value,
-    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+    ) -> dubu_server::media::BoxFuture<'a, dubu_server::media::Artifact> {
         let calls = Arc::clone(&self.calls);
         Box::pin(async move {
             calls.lock().unwrap().push(format!("3d:{model}"));
-            Ok(dubu_server::media::MediaArtifact::new(
+            Ok(dubu_server::media::Artifact::new(
                 b"glTF-binary-mock".to_vec(),
                 "mesh.glb",
                 "model/gltf-binary",
@@ -1702,7 +1702,7 @@ async fn comfyui_mode_bypasses_native_and_native_mode_errors_without_backend() {
         media_dir.join("models.json"),
         media_dir.join("workflows"),
     );
-    cfg.backend_mode = dubu_server::media::MediaBackendMode::ComfyUi;
+    cfg.backend_mode = dubu_server::media::BackendMode::ComfyUi;
     cfg.poll_interval = Duration::from_millis(20);
     let svc = MediaService::new(cfg, None, None).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -1774,10 +1774,7 @@ async fn real_native_dubu_models_engines_serve_over_http_without_comfyui() {
     use dubu_models::models::diffusion::dreamlite2::{
         DreamLite2Config, DreamLite2HostModel, Taef2Config, Taef2HostModel,
     };
-    use dubu_server::media::{
-        Drama3NativeBackend, DreamLite2NativeBackend, GroovaMusicNativeBackend,
-        TinyAsrNativeBackend,
-    };
+    use dubu_server::media::{Drama3, DreamLite2, GroovaMusic, TinyAsr};
 
     let tmp = tempfile::tempdir().unwrap();
     let media_dir = catalog_media_dir();
@@ -1789,14 +1786,14 @@ async fn real_native_dubu_models_engines_serve_over_http_without_comfyui() {
     let svc = MediaService::new(cfg, None, None).unwrap();
 
     let asr_cfg = TinyAsrConfig::tiny_for_test(TinyAsrArch::Zipformer2);
-    svc.register_backend(Arc::new(TinyAsrNativeBackend::new(
+    svc.register_backend(Arc::new(TinyAsr::new(
         Arc::new(TinyAsrEncoder::new_synthetic(asr_cfg.clone(), 1)),
         Arc::new(TinyAsrDecoder::new_synthetic(asr_cfg, 2)),
         Arc::new(vec!["<blk>".into(), "hello".into(), "dubu".into()]),
     )));
 
     let groova_cfg = GroovaMusicConfig::tiny_for_test();
-    svc.register_backend(Arc::new(GroovaMusicNativeBackend::new(
+    svc.register_backend(Arc::new(GroovaMusic::new(
         Arc::new(GroovaMusicProducer::new_synthetic(groova_cfg.clone(), 11)),
         Arc::new(GroovaFlowHead::new_synthetic(groova_cfg, 22)),
         Arc::new(MsvaeBigVganDecoder::new_synthetic(
@@ -1808,7 +1805,7 @@ async fn real_native_dubu_models_engines_serve_over_http_without_comfyui() {
     )));
 
     let drama_cfg = Drama3Config::tiny_for_test();
-    svc.register_backend(Arc::new(Drama3NativeBackend::new(
+    svc.register_backend(Arc::new(Drama3::new(
         Arc::new(Drama3TextBackbone::new_synthetic(drama_cfg.clone(), 55)),
         Arc::new(Drama3AudioDecoderMtp::new_synthetic(drama_cfg, 66)),
         Arc::new(Drama3CodecDecoder::new_synthetic(
@@ -1819,7 +1816,7 @@ async fn real_native_dubu_models_engines_serve_over_http_without_comfyui() {
         3,
     )));
 
-    svc.register_backend(Arc::new(DreamLite2NativeBackend::new(
+    svc.register_backend(Arc::new(DreamLite2::new(
         Arc::new(DreamLite2HostModel::new_synthetic(
             DreamLite2Config::tiny_for_test(),
             42,

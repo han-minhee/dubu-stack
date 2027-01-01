@@ -4,13 +4,13 @@
 
 ## Hybrid Backend Routing (`auto` / `native` / `comfyui`)
 
-`dubu-server::media` routes each request through `MediaBackendRegistry` according to `media.backend` (`DUBU_MEDIA__BACKEND`):
+`dubu-server::media` routes each request through `BackendRegistry` according to `media.backend` (`DUBU_MEDIA__BACKEND`):
 
-- **`auto` (default):** Prefer a ready registered backend (`NativeMediaBackend` or custom plugin) for the `(modality, model)` pair; fall back transparently to ComfyUI or upstream HTTP when no native handler is loaded.
+- **`auto` (default):** Prefer a ready registered backend (`native::{TinyAsr, GroovaMusic, Drama3, DreamLite2}` or custom plugin) for the `(modality, model)` pair; fall back transparently to ComfyUI or upstream HTTP when no native handler is loaded.
 - **`native`:** Require a ready registered backend without ComfyUI (`MediaConfig::native_only(...)`). Returns `503 native_backend_unavailable` for unloaded models.
 - **`comfyui`:** Bypass registered native backends and always route to ComfyUI / upstream HTTP.
 
-`GET /v1/media/health` reports `backend_mode`, registered `backends`, and `native_compiled_models` (enabled via `model-*` Cargo features). `POST /v1/3d/generations` dispatches to any registered `MediaModality::ThreeD` backend (such as `dubu-kimchi-3d`).
+`GET /v1/media/health` reports `backend_mode`, registered `backends`, and `native_compiled_models` (enabled via `model-*` Cargo features). `POST /v1/3d/generations` dispatches to any registered `Modality::ThreeD` backend (such as `dubu-kimchi-3d`).
 
 ## Multiple ComfyUI workers
 

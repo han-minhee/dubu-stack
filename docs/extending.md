@@ -16,7 +16,7 @@ Layer 2
   dubu-kv         paged KV cache, radix prefix reuse, compaction, SSD spill
   dubu-npu        on-die NPU probes, calibration, and execution bridges (ANE, XDNA 2, Intel, Hexagon)
 Layer 3
-  dubu-models     LLM & native diffusion architectures, ModelFamilyRegistry, LoRA hooks
+  dubu-models     LLM & native diffusion architectures, FamilyRegistry, LoRA hooks
 Layer 4
   dubu-engine     Engine lifecycle, continuous batching, speculative decoding, grammars
 Layer 5
@@ -33,7 +33,7 @@ Layer 7 (public SDK & apps)
 
 ### 1. Model- or System-Specific Optimizations (`dubu_core::ext`)
 
-Use `OptimizationRegistry` to layer composable `OptimizationPassSpec` overrides targeting any combination of:
+Use `OptRegistry` to layer composable `OptPass` overrides targeting any combination of:
 - `TargetFamily` (e.g. `AmdRdna`, `AppleSilicon`, `NvidiaCuda`, `QualcommAdreno`, `IntelArc`, `Cpu`)
 - Optional exact `arch_id` (e.g. `gfx1151`, `sm_120`, `apple-m4`)
 - Optional `model_family` (e.g. `qwen4`, `gemma4`, `deepseek-v4.1`)
@@ -43,18 +43,18 @@ Matches are merged in ascending `priority` order so general hardware recipes pro
 ### 2. New Model Architectures (`dubu_models::registry`)
 
 1. Add a self-contained module under `crates/dubu-models/src/arch/<family>/` (or `diffusion/<engine>/`).
-2. Register a `ModelFamilySpec` (canonical ID, aliases, `ModelCapabilityFlags` for `npu_bridge`, `prefix_cache`, `mtp_spec`, `lora`, `tensor_parallel`, `pipeline_parallel`, `diffusion`, `audio`) in `ModelFamilyRegistry`.
+2. Register a `ModelFamily` (canonical ID, aliases, `ModelCaps` for `npu_bridge`, `prefix_cache`, `mtp_spec`, `lora`, `tensor_parallel`, `pipeline_parallel`, `diffusion`, `audio`) in `FamilyRegistry`.
 3. Add a catalog entry under `catalog/models/<family>.json` and thin size-tier profiles under `catalog/profiles/`.
 
 ### 3. New Hardware Backends / Accelerators
 
-- Implement GPU kernels under `crates/dubu-kernels` behind a Cargo feature flag (`wgpu`, `vulkan`, `metal`, `metal-native`, `hip`, `cuda`, `cpu`) and register descriptor metadata with `AcceleratorDescriptor`.
+- Implement GPU kernels under `crates/dubu-kernels` behind a Cargo feature flag (`wgpu`, `vulkan`, `metal`, `metal-native`, `hip`, `cuda`, `cpu`) and register descriptor metadata with `AcceleratorInfo`.
 - Add on-die NPU vendors under `crates/dubu-npu/src/backend/` and register their probe via `dubu_core::topo::register_npu_probe`.
 - Load out-of-tree accelerators dynamically via the `DUBU_ACCEL_ABI_V1` plugin interface (`DUBU_ACCEL_PLUGINS`).
 
 ### 4. New Quantization Formats
 
-- Implement pack/dequant math in `dubu-core` (host-only, zero GPU deps) and register format metadata via `QuantCodecSpec` (`name`, `bits_per_weight`, `block_size`, `group_alignment`, `supports_gpu_gemv`, `supports_cpu_simd`).
+- Implement pack/dequant math in `dubu-core` (host-only, zero GPU deps) and register format metadata via `QuantCodec` (`name`, `bits_per_weight`, `block_size`, `group_alignment`, `supports_gpu_gemv`, `supports_cpu_simd`).
 - Add GPU kernels in `dubu-kernels` and budget allocation / calibration logic in `dubu-quant`.
 
 ### 5. New Distributed Transports
@@ -64,7 +64,7 @@ Matches are merged in ascending `priority` order so general hardware recipes pro
 
 ### 6. Pluggable Media Backends (`dubu_server::media::backend`)
 
-Implement `MediaBackend` (supporting `Image`, `Video`, `Tts`, `Stt`, `Music`, and `ThreeD`) and register it on `MediaService::register_backend(...)` (or attach individual loaded models to `NativeMediaBackend`). Configure routing via `media.backend = auto | native | comfyui`. Keep ComfyUI as the Day-0/long-tail worker while graduating proven latency-sensitive or embedded models into native `dubu-models` engines.
+Implement `MediaBackend` (supporting `Image`, `Video`, `Tts`, `Stt`, `Music`, and `ThreeD`) and register it on `MediaService::register_backend(...)` (or use built-in adapters `native::{TinyAsr, GroovaMusic, Drama3, DreamLite2}`). Configure routing via `media.backend = auto | native | comfyui`. Keep ComfyUI as the Day-0/long-tail worker while graduating proven latency-sensitive or embedded models into native `dubu-models` engines.
 
 ### 7. Custom SDK Consumers & Research Tools
 

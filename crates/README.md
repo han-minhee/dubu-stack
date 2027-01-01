@@ -14,7 +14,7 @@ Load a model once and reuse it for multiple prompts. No CLI profile is required.
 | 0 | `dubu-core` | Host-only core types, quantization math, topology, ledger, objects, HAL, residency, plan, scheduler, simulator, GGUF, and extension registries |
 | 1 | `dubu-tokenizer`, `dubu-catalog`, `dubu-kernels` | Host-only tokenizer & catalog; CubeCL GPU/CPU kernels |
 | 2 | `dubu-dist`, `dubu-kv`, `dubu-npu` | Distributed TP/PP transport (TCP, USB4-IP, USB4-RDMA), paged KV cache, NPU backends |
-| 3 | `dubu-models` | Transformer & diffusion architectures, loaders, LoRA/Heretic hooks, `ModelFamilyRegistry` |
+| 3 | `dubu-models` | Transformer & diffusion architectures, loaders, LoRA/Heretic hooks, `FamilyRegistry` |
 | 4 | `dubu-engine` | Inference engine lifecycle, batcher, speculative decoding, grammars |
 | 5 | `dubu-bench` | Roofline, micro, layer, parity, and pipeline benchmarks |
 | 6 | `dubu-quant` | Budget-guided Row-Quad quantization, auto-calibration, LoRA folding |
