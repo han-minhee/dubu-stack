@@ -9,8 +9,168 @@ use crate::dist::{
     unpack_wire_floats, validate_argmax_batch, wire_elem_bytes,
 };
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
+
+fn resolve_relay_addr(relay_addr: &str, rank0_tcp_addr: &str) -> String {
+    if let (Ok(mut rsa), Ok(r0sa)) = (
+        relay_addr.parse::<SocketAddr>(),
+        rank0_tcp_addr.parse::<SocketAddr>(),
+    ) && rsa.ip().is_unspecified()
+        && !r0sa.ip().is_unspecified()
+    {
+        rsa.set_ip(r0sa.ip());
+        return rsa.to_string();
+    }
+    relay_addr.to_owned()
+}
+
+pub(super) fn spawn_pair_relay(
+    listener: TcpListener,
+    lo: usize,
+    hi: usize,
+    token: [u8; 16],
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name(format!("dubu-relay-{lo}-{hi}"))
+        .spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut stream_lo: Option<TcpStream> = None;
+            let mut stream_hi: Option<TcpStream> = None;
+            while stream_lo.is_none() || stream_hi.is_none() {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_nodelay(true);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut auth = [0u8; 20];
+                        if s.read_exact(&mut auth).is_err() {
+                            continue;
+                        }
+                        let peer_rank = u32::from_le_bytes(auth[0..4].try_into().unwrap()) as usize;
+                        // Constant-time-style XOR fold for per-pair session token verification.
+                        let diff = auth[4..20]
+                            .iter()
+                            .zip(token.iter())
+                            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+                        if diff != 0 {
+                            continue;
+                        }
+                        if peer_rank == lo && stream_lo.is_none() {
+                            stream_lo = Some(s);
+                        } else if peer_rank == hi && stream_hi.is_none() {
+                            stream_hi = Some(s);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+            let (Some(mut a), Some(mut b)) = (stream_lo, stream_hi) else {
+                return;
+            };
+            // Signal both authenticated legs that the relay pair is established before splicing.
+            if a.write_all(&[1u8]).is_err()
+                || a.flush().is_err()
+                || b.write_all(&[1u8]).is_err()
+                || b.flush().is_err()
+            {
+                let _ = a.shutdown(Shutdown::Both);
+                let _ = b.shutdown(Shutdown::Both);
+                return;
+            }
+            let _ = a.set_read_timeout(None);
+            let _ = a.set_write_timeout(None);
+            let _ = b.set_read_timeout(None);
+            let _ = b.set_write_timeout(None);
+            let (Ok(mut a_rx), Ok(mut b_tx)) = (a.try_clone(), b.try_clone()) else {
+                let _ = a.shutdown(Shutdown::Both);
+                let _ = b.shutdown(Shutdown::Both);
+                return;
+            };
+            let (Ok(a_err_shutdown), Ok(b_err_shutdown)) = (a.try_clone(), b.try_clone()) else {
+                let _ = a.shutdown(Shutdown::Both);
+                let _ = b.shutdown(Shutdown::Both);
+                return;
+            };
+            let mut b_rx = b;
+            let mut a_tx = a;
+            let t_ab = std::thread::Builder::new()
+                .name(format!("dubu-relay-{lo}to{hi}"))
+                .spawn(move || {
+                    if std::io::copy(&mut a_rx, &mut b_tx).is_err() {
+                        let _ = a_rx.shutdown(Shutdown::Both);
+                        let _ = b_tx.shutdown(Shutdown::Both);
+                    } else {
+                        let _ = b_tx.shutdown(Shutdown::Write);
+                    }
+                });
+            let Ok(t_ab) = t_ab else {
+                let _ = a_err_shutdown.shutdown(Shutdown::Both);
+                let _ = b_err_shutdown.shutdown(Shutdown::Both);
+                return;
+            };
+            if std::io::copy(&mut b_rx, &mut a_tx).is_err() {
+                let _ = b_rx.shutdown(Shutdown::Both);
+                let _ = a_tx.shutdown(Shutdown::Both);
+            } else {
+                let _ = a_tx.shutdown(Shutdown::Write);
+            }
+            let _ = t_ab.join();
+        })
+        .map(|_| ())
+        .map_err(|e| DistError::Protocol(format!("failed to spawn relay thread {lo}<->{hi}: {e}")))
+}
+
+fn encode_relay_table(entries: &[(usize, usize, String, [u8; 16])]) -> Vec<u8> {
+    let mut s = String::new();
+    for (lo, hi, addr, tok) in entries {
+        s.push_str(&format!("{lo},{hi},{},{addr}\n", hex::encode(tok)));
+    }
+    s.into_bytes()
+}
+
+fn decode_relay_table(bytes: &[u8]) -> Result<Vec<(usize, usize, String, [u8; 16])>> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| DistError::Protocol(format!("invalid relay table utf8: {e}")))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, ',');
+        let lo = parts
+            .next()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| DistError::Protocol(format!("bad relay entry: {line}")))?;
+        let hi = parts
+            .next()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| DistError::Protocol(format!("bad relay entry: {line}")))?;
+        let tok_hex = parts
+            .next()
+            .filter(|v| v.len() == 32)
+            .ok_or_else(|| DistError::Protocol(format!("bad relay token: {line}")))?;
+        let tok_vec = hex::decode(tok_hex)
+            .map_err(|e| DistError::Protocol(format!("invalid relay token hex: {e}")))?;
+        let token: [u8; 16] = tok_vec
+            .try_into()
+            .map_err(|_| DistError::Protocol("relay token must be 16 bytes".into()))?;
+        let addr = parts
+            .next()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| DistError::Protocol(format!("bad relay entry: {line}")))?;
+        out.push((lo, hi, addr.to_owned(), token));
+    }
+    Ok(out)
+}
 
 pub(super) fn local_ip_toward(remote: &str) -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -46,6 +206,8 @@ pub(super) fn connect_retry_timeout(addr: &str, timeout: Duration) -> Result<Tcp
         }
     }
 }
+pub(super) type BaseMeshPeers = (Vec<Option<(TcpStream, bool)>>, Vec<bool>);
+
 pub(super) fn establish_base_mesh(
     rank: usize,
     world_size: usize,
@@ -54,9 +216,10 @@ pub(super) fn establish_base_mesh(
     ctrl: &crate::dist::bootstrap::BootstrapCtrl,
     io_timeout: Duration,
     allow_forward_dial: bool,
-) -> Result<Vec<Option<(TcpStream, bool)>>> {
+) -> Result<BaseMeshPeers> {
     listener.set_nonblocking(true)?;
     let mut raw_peers: Vec<Option<(TcpStream, bool)>> = (0..world_size).map(|_| None).collect();
+    let mut relayed = vec![false; world_size];
     let mut forward_ok = vec![0u8; world_size];
 
     // Phase 1: lower rank tries connecting to higher rank with a short timeout so
@@ -80,8 +243,10 @@ pub(super) fn establish_base_mesh(
 
     let all_fwd = ctrl.all_gather_bytes(&forward_ok)?;
 
-    // Phase 2: higher rank reverse-dials any lower rank whose forward connect failed,
-    // then every node accepts its remaining expected incoming edges.
+    // Phase 2: higher rank reverse-dials any lower rank whose forward connect failed.
+    // Non-hub peer pairs (`lo >= 1`) use a short timeout so mutually firewalled workers
+    // (e.g. win01 <-> win02 on Windows Public profile) fall back cleanly to rank-0 splice relay.
+    let mut reverse_ok = vec![0u8; world_size];
     for lo in 0..rank {
         if all_fwd
             .get(lo)
@@ -90,15 +255,28 @@ pub(super) fn establish_base_mesh(
             .unwrap_or(0)
             == 0
         {
-            let mut s = connect_retry_timeout(&all_peers[lo].tcp_addr, Duration::from_secs(10))?;
-            s.set_nodelay(true)?;
-            s.set_read_timeout(Some(io_timeout))?;
-            s.set_write_timeout(Some(io_timeout))?;
-            s.write_all(&(rank as u32).to_le_bytes())?;
-            s.flush()?;
-            raw_peers[lo] = Some((s, true));
+            let timeout = if lo == 0 {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(1500)
+            };
+            match connect_retry_timeout(&all_peers[lo].tcp_addr, timeout) {
+                Ok(mut s) => {
+                    s.set_nodelay(true)?;
+                    s.set_read_timeout(Some(io_timeout))?;
+                    s.set_write_timeout(Some(io_timeout))?;
+                    s.write_all(&(rank as u32).to_le_bytes())?;
+                    s.flush()?;
+                    raw_peers[lo] = Some((s, true));
+                    reverse_ok[lo] = 1;
+                }
+                Err(err) if lo == 0 => return Err(err),
+                Err(_) => {}
+            }
         }
     }
+
+    let all_rev = ctrl.all_gather_bytes(&reverse_ok)?;
 
     let expected_accepts = (0..rank)
         .filter(|&lo| {
@@ -111,7 +289,15 @@ pub(super) fn establish_base_mesh(
         })
         .count()
         + (rank + 1..world_size)
-            .filter(|&hi| forward_ok[hi] == 0)
+            .filter(|&hi| {
+                forward_ok[hi] == 0
+                    && all_rev
+                        .get(hi)
+                        .and_then(|row| row.get(rank))
+                        .copied()
+                        .unwrap_or(0)
+                        == 1
+            })
             .count();
 
     let accept_deadline = Instant::now() + io_timeout;
@@ -151,7 +337,75 @@ pub(super) fn establish_base_mesh(
         accepted += 1;
     }
 
-    Ok(raw_peers)
+    // Phase 3: for mutually unreachable worker pairs (`1 <= lo < hi`), relay transparently
+    // through rank 0 (which is guaranteed reachable by every rank, e.g. macOS USB4 hub).
+    let mut blocked_pairs = Vec::new();
+    for lo in 1..world_size {
+        for hi in (lo + 1)..world_size {
+            let fwd = all_fwd
+                .get(lo)
+                .and_then(|row| row.get(hi))
+                .copied()
+                .unwrap_or(0);
+            let rev = all_rev
+                .get(hi)
+                .and_then(|row| row.get(lo))
+                .copied()
+                .unwrap_or(0);
+            if fwd == 0 && rev == 0 {
+                blocked_pairs.push((lo, hi));
+            }
+        }
+    }
+
+    if !blocked_pairs.is_empty() {
+        let local_relay_bytes = if rank == 0 {
+            let bind_ip = listener.local_addr()?.ip();
+            let mut entries = Vec::with_capacity(blocked_pairs.len());
+            for &(lo, hi) in &blocked_pairs {
+                let rl = TcpListener::bind(SocketAddr::new(bind_ip, 0))?;
+                let r_addr = rl.local_addr()?.to_string();
+                let token = *uuid::Uuid::new_v4().as_bytes();
+                eprintln!("[dubu-dist] rank 0 relaying blocked edge {lo}<->{hi} via {r_addr}");
+                spawn_pair_relay(rl, lo, hi, token)?;
+                entries.push((lo, hi, r_addr, token));
+            }
+            encode_relay_table(&entries)
+        } else {
+            Vec::new()
+        };
+        let gathered_relays = ctrl.all_gather_bytes(&local_relay_bytes)?;
+        let entries = decode_relay_table(&gathered_relays[0])?;
+        let rank0_addr = all_peers.first().map(|p| p.tcp_addr.as_str()).unwrap_or("");
+        for (lo, hi, raw_addr, token) in entries {
+            if rank == lo || rank == hi {
+                let peer = if rank == lo { hi } else { lo };
+                let dial_addr = resolve_relay_addr(&raw_addr, rank0_addr);
+                let mut s = connect_retry_timeout(&dial_addr, Duration::from_secs(10))?;
+                s.set_nodelay(true)?;
+                s.set_read_timeout(Some(Duration::from_secs(35)))?;
+                s.set_write_timeout(Some(io_timeout))?;
+                let mut auth = [0u8; 20];
+                auth[0..4].copy_from_slice(&(rank as u32).to_le_bytes());
+                auth[4..20].copy_from_slice(&token);
+                s.write_all(&auth)?;
+                s.flush()?;
+                let mut ready = [0u8; 1];
+                s.read_exact(&mut ready)?;
+                if ready[0] != 1 {
+                    return Err(DistError::Protocol(format!(
+                        "rank 0 relay rejected edge {lo}<->{hi} (ack={})",
+                        ready[0]
+                    )));
+                }
+                s.set_read_timeout(Some(io_timeout))?;
+                raw_peers[peer] = Some((s, rank == lo));
+                relayed[peer] = true;
+            }
+        }
+    }
+
+    Ok((raw_peers, relayed))
 }
 impl CommBackend for TcpComm {
     fn rank(&self) -> usize {

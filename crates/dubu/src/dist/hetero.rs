@@ -293,13 +293,27 @@ pub fn compute_heterogeneous_layer_split_with_link(
     }
 
     // Reserve minimum layers per stage: at least 1 per rank, plus co-located KV donor on last rank.
-    let min_last = (model.locked_tail_layers + 1)
-        .min(model.n_layers.saturating_sub(ws - 1))
-        .max(1);
+    let min_last = if model.locked_tail_layers == 0 {
+        1
+    } else {
+        model.locked_tail_layers.saturating_add(1)
+    };
     let mut min_layers = vec![1usize; ws];
     min_layers[ws - 1] = min_last;
-    if min_layers.iter().sum::<usize>() > model.n_layers || max_layers[ws - 1] < min_last {
-        min_layers.fill(1);
+    let min_total = min_layers
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    if model.locked_tail_layers > 0 && (min_total > model.n_layers || max_layers[ws - 1] < min_last)
+    {
+        return Err(DistError::Unsupported(format!(
+            "cannot keep {} locked tail layer(s) + donor on final rank {} ({}) with {} total layers (min_required={min_total}, final_rank_capacity={})",
+            model.locked_tail_layers,
+            ws - 1,
+            nodes[ws - 1].node_name,
+            model.n_layers,
+            max_layers[ws - 1]
+        )));
     }
     for r in 0..ws {
         if max_layers[r] < min_layers[r] {
@@ -423,4 +437,213 @@ pub fn compute_heterogeneous_layer_split_with_link(
         bottleneck_rank,
         est_cluster_tok_s,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    fn mac01() -> NodeCapability {
+        NodeCapability {
+            node_name: "mac01".into(),
+            device_name: "Apple M4".into(),
+            backend: "metal".into(),
+            family: "AppleSilicon".into(),
+            allocatable_bytes: 18 * GIB,
+            bandwidth_gbs: 100.8,
+            compute_tflops: 9.2,
+            has_usb4_rdma: false,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            has_usb4_ip: true,
+            usb4_link_gbps: 40.0,
+            usb4_addrs: vec!["169.254.127.187:40000".into()],
+        }
+    }
+
+    fn win01() -> NodeCapability {
+        NodeCapability {
+            node_name: "win01".into(),
+            device_name: "Adreno X2-90".into(),
+            backend: "wgpu".into(),
+            family: "QualcommAdreno".into(),
+            allocatable_bytes: 28 * GIB,
+            bandwidth_gbs: 118.6,
+            compute_tflops: 12.0,
+            has_usb4_rdma: false,
+            os: "windows".into(),
+            arch: "aarch64".into(),
+            has_usb4_ip: true,
+            usb4_link_gbps: 20.0,
+            usb4_addrs: vec!["169.254.126.174:40000".into()],
+        }
+    }
+
+    fn qwen3_4b() -> ModelMemoryEstimate {
+        ModelMemoryEstimate {
+            n_layers: 36,
+            embed_bytes: GIB,
+            lm_head_bytes: GIB,
+            per_layer_weight_bytes: (0.11 * GIB as f64) as u64,
+            kv_bytes_per_layer: 4 * MIB,
+            locked_tail_layers: 0,
+        }
+    }
+
+    fn gemma4_31b() -> ModelMemoryEstimate {
+        ModelMemoryEstimate {
+            n_layers: 60,
+            embed_bytes: (1.5 * GIB as f64) as u64,
+            lm_head_bytes: (1.5 * GIB as f64) as u64,
+            per_layer_weight_bytes: (0.45 * GIB as f64) as u64,
+            kv_bytes_per_layer: 32 * MIB,
+            locked_tail_layers: 4,
+        }
+    }
+
+    #[test]
+    fn pp2_selected_for_mac_win_usb4_ip_with_and_without_link_metrics() {
+        let mac = mac01();
+        let win = win01();
+        let measured = ClusterLinkMetrics {
+            bw_gbs: 0.89,
+            rtt_us: 134.0,
+            is_rdma: false,
+        };
+        for nodes in [vec![mac.clone(), win.clone()], vec![win, mac]] {
+            for bytes in [4 * GIB, 12 * GIB] {
+                assert_eq!(
+                    recommend_parallel_mode(&nodes, bytes),
+                    ParallelMode::PipelineParallel
+                );
+                assert_eq!(
+                    recommend_parallel_mode_with_link(&nodes, bytes, Some(&measured)),
+                    ParallelMode::PipelineParallel
+                );
+            }
+            // Kernel-bypass RDMA calibration with low RTT on the same pair can still use TP.
+            let fast_rdma = ClusterLinkMetrics {
+                bw_gbs: 4.0,
+                rtt_us: 12.0,
+                is_rdma: true,
+            };
+            assert_eq!(
+                recommend_parallel_mode_with_link(&nodes, 4 * GIB, Some(&fast_rdma)),
+                ParallelMode::TensorParallel
+            );
+        }
+    }
+
+    #[test]
+    fn asymmetric_splits_fit_memory_sum_layers_and_favor_win01() {
+        let mac = mac01();
+        let win = win01();
+        for model in [qwen3_4b(), gemma4_31b()] {
+            for policy in [
+                HeteroPolicy::Balanced,
+                HeteroPolicy::Memory,
+                HeteroPolicy::Bandwidth,
+            ] {
+                for nodes in [
+                    vec![mac.clone(), win.clone()],
+                    vec![win.clone(), mac.clone()],
+                ] {
+                    let plan = compute_heterogeneous_layer_split(&model, &nodes, policy)
+                        .unwrap_or_else(|e| panic!("{policy:?} failed: {e}"));
+                    assert_eq!(plan.counts.len(), 2);
+                    assert_eq!(plan.counts.iter().sum::<usize>(), model.n_layers);
+                    for (r, &bytes) in plan.est_stage_bytes.iter().enumerate() {
+                        assert!(
+                            bytes <= nodes[r].allocatable_bytes,
+                            "{policy:?} rank {r} used {bytes} > {}",
+                            nodes[r].allocatable_bytes
+                        );
+                    }
+                    let win_idx = nodes.iter().position(|n| n.node_name == "win01").unwrap();
+                    let mac_idx = nodes.iter().position(|n| n.node_name == "mac01").unwrap();
+                    assert!(
+                        plan.counts[win_idx] >= plan.counts[mac_idx],
+                        "{policy:?} win={} mac={}",
+                        plan.counts[win_idx],
+                        plan.counts[mac_idx]
+                    );
+                    if model.locked_tail_layers > 0 {
+                        let last = *plan.counts.last().unwrap();
+                        assert!(
+                            last > model.locked_tail_layers,
+                            "{policy:?} tail stage {last} lost locked KV donor"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_cut_hop_latency_lowers_est_cluster_tok_s() {
+        let nodes = vec![mac01(), win01()];
+        let model = qwen3_4b();
+        let plan_local = compute_heterogeneous_layer_split_with_link(
+            &model,
+            &nodes,
+            HeteroPolicy::Balanced,
+            None,
+        )
+        .unwrap();
+        let link = ClusterLinkMetrics {
+            bw_gbs: 0.89,
+            rtt_us: 134.0,
+            is_rdma: false,
+        };
+        let plan_usb4 = compute_heterogeneous_layer_split_with_link(
+            &model,
+            &nodes,
+            HeteroPolicy::Balanced,
+            Some(&link),
+        )
+        .unwrap();
+        assert_eq!(plan_local.counts, plan_usb4.counts);
+        assert_eq!(plan_local.est_stage_bytes, plan_usb4.est_stage_bytes);
+        let sum_stage_ms: f64 = plan_local.est_stage_decode_ms.iter().sum();
+        // ws=2 has exactly one inter-stage cut => one 134 us RTT per token.
+        let expected_tok_s = 1000.0 / (sum_stage_ms + 0.134);
+        assert!((plan_usb4.est_cluster_tok_s - expected_tok_s).abs() < 1e-9);
+        assert!(plan_usb4.est_cluster_tok_s < plan_local.est_cluster_tok_s);
+    }
+
+    #[test]
+    fn locked_tail_layers_enforces_feasibility() {
+        let nodes = vec![mac01(), win01()];
+        let feasible = ModelMemoryEstimate {
+            n_layers: 6,
+            embed_bytes: 128 * MIB,
+            lm_head_bytes: 128 * MIB,
+            per_layer_weight_bytes: (0.11 * GIB as f64) as u64,
+            kv_bytes_per_layer: 4 * MIB,
+            locked_tail_layers: 4,
+        };
+        let plan =
+            compute_heterogeneous_layer_split(&feasible, &nodes, HeteroPolicy::Balanced).unwrap();
+        assert_eq!(plan.counts, vec![1, 5]);
+        assert!(plan.counts[1] > feasible.locked_tail_layers);
+
+        for locked in [5usize, 6, usize::MAX] {
+            let infeasible = ModelMemoryEstimate {
+                n_layers: 6,
+                embed_bytes: 128 * MIB,
+                lm_head_bytes: 128 * MIB,
+                per_layer_weight_bytes: (0.11 * GIB as f64) as u64,
+                kv_bytes_per_layer: 4 * MIB,
+                locked_tail_layers: locked,
+            };
+            assert!(
+                compute_heterogeneous_layer_split(&infeasible, &nodes, HeteroPolicy::Balanced)
+                    .is_err(),
+                "expected infeasible locked_tail_layers={locked} to error"
+            );
+        }
+    }
 }

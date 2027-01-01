@@ -85,6 +85,18 @@ pub fn is_local_usb4_ip(ip: IpAddr, ifaces: &[Usb4Interface]) -> Option<&Usb4Int
     ifaces.iter().find(|i| i.ipv4 == v4)
 }
 
+/// Order discovered USB4/Thunderbolt interfaces with the active direct P2P link first:
+/// link-local (`169.254.0.0/16`) before other addresses, then higher link speed, then name/IP.
+pub(crate) fn sort_usb4_interfaces(ifaces: &mut [Usb4Interface]) {
+    ifaces.sort_by(|a, b| {
+        b.is_link_local
+            .cmp(&a.is_link_local)
+            .then_with(|| b.link_speed_gbps.total_cmp(&a.link_speed_gbps))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ipv4.cmp(&b.ipv4))
+    });
+}
+
 /// Parse an explicit override (`--usb4-addr` or `DUBU_USB4_IP`) into `Usb4Interface` entries.
 ///
 /// Returns `Some(vec![])` when the override explicitly disables USB4-IP discovery
@@ -347,7 +359,7 @@ fn discover_windows_usb4() -> Vec<Usb4Interface> {
         cur = adapter.Next;
     }
 
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.ipv4.cmp(&b.ipv4)));
+    sort_usb4_interfaces(&mut out);
     out
 }
 
@@ -437,6 +449,60 @@ fn unix_ipv4_addrs() -> Vec<(String, Ipv4Addr)> {
     out
 }
 
+/// Parse `system_profiler SPThunderboltDataType` output and return the best negotiated
+/// speed (in Gb/s) among connected Thunderbolt/USB4 receptacles.
+///
+/// Disconnected receptacles often still advertise `Speed: Up to 40 Gb/s`; those are ignored.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn parse_macos_thunderbolt_speed_gbps(text: &str) -> Option<f64> {
+    #[derive(Default)]
+    struct Block {
+        connected: bool,
+        speed_gbps: Option<f64>,
+    }
+    fn parse_speed(line: &str) -> Option<f64> {
+        let rest = line.strip_prefix("Speed:")?.trim();
+        let lower = rest.to_ascii_lowercase();
+        if !lower.contains("gb/s") {
+            return None;
+        }
+        let val = rest
+            .split_whitespace()
+            .find_map(|tok| tok.parse::<f64>().ok())?;
+        (val.is_finite() && val > 0.0).then_some(val)
+    }
+
+    let mut best: Option<f64> = None;
+    let mut current = Block::default();
+    let flush = |block: &mut Block, best: &mut Option<f64>| {
+        if block.connected
+            && let Some(speed) = block.speed_gbps
+        {
+            *best = Some(best.map_or(speed, |cur| cur.max(speed)));
+        }
+        *block = Block::default();
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Port:" || trimmed.starts_with("Receptacle") {
+            flush(&mut current, &mut best);
+            continue;
+        }
+        if let Some(status) = trimmed.strip_prefix("Status:") {
+            let lower = status.trim().to_ascii_lowercase();
+            current.connected = lower == "device connected"
+                || (lower.contains("connected")
+                    && !lower.contains("disconnected")
+                    && !lower.contains("no device"));
+        } else if let Some(speed) = parse_speed(trimmed) {
+            current.speed_gbps = Some(speed);
+        }
+    }
+    flush(&mut current, &mut best);
+    best
+}
+
 #[cfg(target_os = "macos")]
 fn discover_macos_usb4() -> Vec<Usb4Interface> {
     let addrs = unix_ipv4_addrs();
@@ -452,11 +518,22 @@ fn discover_macos_usb4() -> Vec<Usb4Interface> {
         .map(|o| parse_macos_hardware_ports(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
 
+    let link_speed_gbps = std::process::Command::new("system_profiler")
+        .arg("SPThunderboltDataType")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_macos_thunderbolt_speed_gbps(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(40.0);
+
     let mut out = Vec::new();
     for (ifname, ip) in addrs {
         let port_match = hw_ports.iter().find(|(_, dev)| dev == &ifname);
+        // Fall back to bridge* link-local interfaces only when `networksetup` is unavailable;
+        // avoid matching unrelated link-local `en*` devices or virtual bridges when hardware
+        // ports were already reported.
         let fallback_bridge =
-            hw_ports.is_empty() && ifname.starts_with("bridge") && ip.is_link_local();
+            hw_ports.is_empty() && ip.is_link_local() && ifname.starts_with("bridge");
         let Some(desc) = port_match
             .map(|(p, _)| p.clone())
             .or_else(|| fallback_bridge.then(|| "Thunderbolt Bridge".to_owned()))
@@ -491,13 +568,13 @@ fn discover_macos_usb4() -> Vec<Usb4Interface> {
             description: desc,
             ipv4: ip,
             mtu,
-            link_speed_gbps: 40.0,
+            link_speed_gbps,
             kind: Usb4LinkKind::MacOsThunderboltBridge,
             is_link_local: ip.is_link_local(),
             advisory,
         });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.ipv4.cmp(&b.ipv4)));
+    sort_usb4_interfaces(&mut out);
     out
 }
 
@@ -537,7 +614,7 @@ fn discover_linux_usb4() -> Vec<Usb4Interface> {
             advisory: None,
         });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.ipv4.cmp(&b.ipv4)));
+    sort_usb4_interfaces(&mut out);
     out
 }
 
@@ -603,6 +680,79 @@ en2: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 9000
         assert!(parsed[0].is_link_local);
         assert_eq!(parsed[1].ipv4, Ipv4Addr::new(10, 254, 0, 1));
         assert!(!parsed[1].is_link_local);
+    }
+
+    #[test]
+    fn parses_macos_thunderbolt_connected_speed_and_ignores_disconnected() {
+        let connected = "\
+Thunderbolt/USB4:
+
+    Thunderbolt/USB4 Bus 0:
+
+      Receptacle: 1
+          Status: Device connected
+          Speed: 40 Gb/s
+          Link Status: 2.0x
+
+      Receptacle: 2
+          Status: No device connected
+          Speed: Up to 40 Gb/s
+";
+        assert_eq!(parse_macos_thunderbolt_speed_gbps(connected), Some(40.0));
+
+        let disconnected = "\
+Thunderbolt/USB4:
+
+    Thunderbolt/USB4 Bus 0:
+
+      Receptacle: 1
+          Status: No device connected
+          Speed: Up to 40 Gb/s
+";
+        assert_eq!(parse_macos_thunderbolt_speed_gbps(disconnected), None);
+
+        let explicitly_disconnected = "\
+Thunderbolt/USB4:
+
+    Thunderbolt/USB4 Bus 0:
+
+      Port:
+          Status: Disconnected
+          Speed: 40 Gb/s
+          Receptacle: 1
+";
+        assert_eq!(
+            parse_macos_thunderbolt_speed_gbps(explicitly_disconnected),
+            None
+        );
+
+        let slower_connected = connected.replace("40 Gb/s", "20 Gb/s");
+        assert_eq!(
+            parse_macos_thunderbolt_speed_gbps(&slower_connected),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn sorts_link_local_and_faster_usb4_interfaces_first() {
+        let make = |name: &str, ip: Ipv4Addr, speed: f64, link_local: bool| Usb4Interface {
+            name: name.into(),
+            description: String::new(),
+            ipv4: ip,
+            mtu: 1500,
+            link_speed_gbps: speed,
+            kind: Usb4LinkKind::WindowsUsb4Net,
+            is_link_local: link_local,
+            advisory: None,
+        };
+        let mut ifaces = vec![
+            make("aaa", Ipv4Addr::new(10, 0, 0, 1), 40.0, false),
+            make("zzz", Ipv4Addr::new(169, 254, 1, 2), 20.0, true),
+            make("bbb", Ipv4Addr::new(169, 254, 3, 4), 40.0, true),
+        ];
+        sort_usb4_interfaces(&mut ifaces);
+        let names: Vec<&str> = ifaces.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["bbb", "zzz", "aaa"]);
     }
 
     #[test]

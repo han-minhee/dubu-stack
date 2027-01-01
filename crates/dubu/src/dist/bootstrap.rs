@@ -568,6 +568,48 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_peer_round_trips_node_capability_usb4_fields() {
+        let cap = NodeCapability {
+            node_name: "win01".into(),
+            device_name: "Adreno X2-90".into(),
+            backend: "wgpu".into(),
+            family: "QualcommAdreno".into(),
+            allocatable_bytes: 28 * (1u64 << 30),
+            bandwidth_gbs: 118.6,
+            compute_tflops: 12.0,
+            has_usb4_rdma: false,
+            os: "windows".into(),
+            arch: "aarch64".into(),
+            has_usb4_ip: true,
+            usb4_link_gbps: 20.0,
+            usb4_addrs: vec![
+                "169.254.126.174:49321".into(),
+                "169.254.127.187:49322".into(),
+            ],
+        };
+        let peer = BootstrapPeer {
+            rank: 1,
+            endpoint_handle: [7u8; 20],
+            mr_rkey: 9,
+            mr_len: 4096,
+            tcp_addr: "169.254.126.174:40000".into(),
+            capability: Some(cap.clone()),
+        };
+        let encoded = peer.encode();
+        let (decoded, consumed) = BootstrapPeer::decode(&encoded).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert_eq!(decoded.rank, 1);
+        assert_eq!(decoded.tcp_addr, peer.tcp_addr);
+        let got = decoded.capability.unwrap();
+        assert_eq!(got, cap);
+        assert_eq!(got.os, "windows");
+        assert_eq!(got.arch, "aarch64");
+        assert!(got.has_usb4_ip);
+        assert_eq!(got.usb4_link_gbps, 20.0);
+        assert_eq!(got.usb4_addrs.len(), 2);
+    }
+
+    #[test]
     fn bootstrap_write_frame_rejects_length_above_u32_max() {
         assert_eq!(frame_len_u32(16).unwrap(), 16);
         if let Some(too_big) = (u32::MAX as usize).checked_add(1) {
