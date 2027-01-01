@@ -1308,12 +1308,16 @@ mod tests {
         assert_eq!(default.sample_interval_ms, 75);
         assert_eq!(default.clamped().sample_interval_ms, 75);
 
-        let mut low = PptGovernorConfig::default();
-        low.sample_interval_ms = 10;
+        let low = PptGovernorConfig {
+            sample_interval_ms: 10,
+            ..Default::default()
+        };
         assert_eq!(low.clamped().sample_interval_ms, 50);
 
-        let mut high = PptGovernorConfig::default();
-        high.sample_interval_ms = 400;
+        let high = PptGovernorConfig {
+            sample_interval_ms: 400,
+            ..Default::default()
+        };
         assert_eq!(high.clone().clamped().sample_interval_ms, 100);
         assert_eq!(
             PptGovernor::new(high).config().sample_interval(),
