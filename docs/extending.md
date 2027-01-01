@@ -62,7 +62,11 @@ Matches are merged in ascending `priority` order so general hardware recipes pro
 - Implement `dubu_dist::CommBackend` (and optionally `dubu_core::hal::TransportBackend`) under `crates/dubu-dist/src/`.
 - Expose it through `TransportKind` without touching `dubu-models` or `dubu-engine`.
 
-### 6. Custom SDK Consumers & Research Tools
+### 6. Pluggable Media Backends (`dubu_server::media::backend`)
+
+Implement `MediaBackend` (supporting `Image`, `Video`, `Tts`, `Stt`, `Music`, and `ThreeD`) and register it on `MediaService::register_backend(...)` (or attach individual loaded models to `NativeMediaBackend`). Configure routing via `media.backend = auto | native | comfyui`. Keep ComfyUI as the Day-0/long-tail worker while graduating proven latency-sensitive or embedded models into native `dubu-models` engines.
+
+### 7. Custom SDK Consumers & Research Tools
 
 - Standard embedding depends only on `dubu` (`Model::load`, `Model::builder()`).
 - Research and post-training tools (such as `dubu-jjigae`) enable `dubu` with `features = ["research"]` to access `dubu::research::*` without exposing internal tooling crates.

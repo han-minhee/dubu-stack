@@ -1,8 +1,10 @@
 use crate::media::audio::{OpenAiAudioClient, voices_catalog};
+use crate::media::backend::{MediaBackend, MediaBackendMode, MediaBackendRegistry, MediaModality};
 use crate::media::comfyui::ComfyClient;
 use crate::media::errors::MediaError;
 use crate::media::jobs::JobStore;
 use crate::media::models::ModelLock;
+use crate::media::native::{NativeMediaBackend, compiled_native_models};
 use crate::media::speed::{
     ComfyRuntimePreset, DEFAULT_SPEED_QUANTS_PATH, FastStepSchedule, GraphSpeedOptions,
     SpeedQuantOverlay, TeaCacheConfig, TextEncoderPinCache, WorkerPoolRouter,
@@ -30,6 +32,7 @@ pub type AdmissionHook = Arc<dyn Fn(&str) -> Result<(), (String, Option<u64>)> +
 
 #[derive(Debug, Clone)]
 pub struct MediaConfig {
+    pub backend_mode: MediaBackendMode,
     pub comfy_url: String,
     pub extra_comfy_urls: Vec<String>,
     pub max_active_jobs: usize,
@@ -61,6 +64,7 @@ impl MediaConfig {
         let runtime_preset = ComfyRuntimePreset::detect_local();
         let pin_text_encoders = runtime_preset.launch_spec().pin_text_encoders;
         Self {
+            backend_mode: MediaBackendMode::Auto,
             comfy_url: comfy_url.into(),
             extra_comfy_urls: Vec::new(),
             max_active_jobs: 64,
@@ -82,6 +86,17 @@ impl MediaConfig {
             default_teacache: false,
         }
     }
+
+    /// Construct a native-only configuration that does not require a ComfyUI server.
+    pub fn native_only(
+        state_dir: impl Into<PathBuf>,
+        lock_path: impl Into<PathBuf>,
+        workflows_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let mut cfg = Self::new("", state_dir, lock_path, workflows_dir);
+        cfg.backend_mode = MediaBackendMode::Native;
+        cfg
+    }
 }
 
 #[derive(Clone)]
@@ -93,9 +108,10 @@ pub struct MediaService {
     pub speed_quants: Option<Arc<SpeedQuantOverlay>>,
     krea_workflow_sha: String,
     krea_styles: BTreeMap<String, Value>,
-    pub comfy: ComfyClient,
+    pub comfy: Option<ComfyClient>,
     workers: Vec<ComfyClient>,
     pub worker_pool: Arc<WorkerPoolRouter>,
+    pub backends: Arc<MediaBackendRegistry>,
     pub encoder_cache: Arc<TextEncoderPinCache>,
     pub audio_client: OpenAiAudioClient,
     pub job_store: Arc<JobStore>,
@@ -188,7 +204,11 @@ impl MediaService {
         );
         let mut endpoints = BTreeSet::new();
         let mut clients = Vec::new();
-        for raw in std::iter::once(&config.comfy_url).chain(&config.extra_comfy_urls) {
+        let url_iter = std::iter::once(&config.comfy_url).chain(&config.extra_comfy_urls);
+        for raw in url_iter {
+            if raw.trim().is_empty() && config.backend_mode == MediaBackendMode::Native {
+                continue;
+            }
             let url = reqwest::Url::parse(raw)?;
             anyhow::ensure!(
                 matches!(url.scheme(), "http" | "https")
@@ -210,6 +230,10 @@ impl MediaService {
                 config.render_timeout,
             )?);
         }
+        anyhow::ensure!(
+            !clients.is_empty() || config.backend_mode == MediaBackendMode::Native,
+            "at least one ComfyUI URL is required unless media.backend='native'"
+        );
         // Only fall back for the unmodified pair of default paths. Never mix
         // custom workflows with an unrelated model lock.
         let defaults = if config.lock_path == std::path::Path::new("catalog/media/models.json")
@@ -254,9 +278,11 @@ impl MediaService {
             .unwrap_or_default();
         let workers = clients.clone();
         let worker_pool = Arc::new(WorkerPoolRouter::new(workers.clone()));
+        let backends = Arc::new(MediaBackendRegistry::new());
+        backends.register(Arc::new(NativeMediaBackend::new()));
         let encoder_cache = Arc::new(TextEncoderPinCache::new(256));
         let mut clients = clients.into_iter();
-        let comfy = clients.next().expect("primary endpoint");
+        let comfy = clients.next();
         let audio_client = OpenAiAudioClient::new(config.render_timeout)?;
         let mut store = JobStore::new(&config.state_dir)?;
         store.max_active_jobs = config.max_active_jobs;
@@ -274,6 +300,7 @@ impl MediaService {
             comfy,
             workers,
             worker_pool,
+            backends,
             encoder_cache,
             audio_client,
             job_store,
@@ -289,7 +316,7 @@ impl MediaService {
             // Workers share the ledger, wakeups and shutdown flag.
             for client in clients {
                 let mut worker = (*svc).clone();
-                worker.comfy = client;
+                worker.comfy = Some(client);
                 worker.render_lock = Arc::new(AsyncMutex::new(()));
                 tokio::spawn(Arc::new(worker).job_worker_loop());
             }
@@ -300,6 +327,41 @@ impl MediaService {
         }
 
         Ok(svc)
+    }
+
+    /// Register or replace a pluggable [`MediaBackend`] on this service.
+    pub fn register_backend(&self, backend: Arc<dyn MediaBackend>) {
+        self.backends.register(backend);
+    }
+
+    pub(super) fn require_comfy(&self) -> Result<&ComfyClient, MediaError> {
+        self.comfy.as_ref().ok_or_else(|| {
+            MediaError::unavailable(
+                "comfy_not_configured",
+                "ComfyUI is not configured for this media service",
+            )
+        })
+    }
+
+    pub(super) fn resolve_backend(
+        &self,
+        modality: MediaModality,
+        model: &str,
+    ) -> Result<Option<Arc<dyn MediaBackend>>, MediaError> {
+        match self.config.backend_mode {
+            MediaBackendMode::ComfyUi => Ok(None),
+            MediaBackendMode::Auto => Ok(self.backends.resolve(modality, model)),
+            MediaBackendMode::Native => self
+                .backends
+                .resolve(modality, model)
+                .map(Some)
+                .ok_or_else(|| {
+                    MediaError::unavailable(
+                        "native_backend_unavailable",
+                        format!("No ready native media backend for {modality:?} model {model:?}"),
+                    )
+                }),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -402,8 +464,14 @@ impl MediaService {
         let probes =
             futures_util::future::join_all(self.workers.iter().map(ComfyClient::queue_idle)).await;
         let reachable = probes.iter().filter(|p| p.is_ok()).count();
-        let comfy_ok = reachable == probes.len();
-        let idle = probes.iter().all(|p| matches!(p, Ok(true)));
+        let comfy_ok = !probes.is_empty() && reachable == probes.len();
+        let idle = !probes.is_empty() && probes.iter().all(|p| matches!(p, Ok(true)));
+        let any_backend_ready = self.backends.any_ready();
+        let overall_ok = match self.config.backend_mode {
+            MediaBackendMode::Native => any_backend_ready,
+            MediaBackendMode::ComfyUi => comfy_ok,
+            MediaBackendMode::Auto => comfy_ok || any_backend_ready,
+        };
         let models: BTreeMap<String, bool> = self
             .models_status()
             .into_iter()
@@ -415,7 +483,10 @@ impl MediaService {
             })
             .collect();
         json!({
-            "status": if comfy_ok { "ok" } else { "degraded" },
+            "status": if overall_ok { "ok" } else { "degraded" },
+            "backend_mode": self.config.backend_mode.as_str(),
+            "backends": self.backends.list(),
+            "native_compiled_models": compiled_native_models(),
             "comfy_reachable": comfy_ok,
             "comfy_idle": idle,
             "configured_comfy_workers":probes.len(),

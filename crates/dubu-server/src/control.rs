@@ -101,6 +101,7 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
     let v1_routes = v1_routes
         .route("/v1/images/generations", post(media_proxy_handler))
         .route("/v1/images/edits", post(media_proxy_handler))
+        .route("/v1/3d/generations", post(media_proxy_handler))
         .route("/v1/videos/generations", post(media_proxy_handler))
         .route("/v1/audio/speech", post(media_proxy_handler))
         .route("/v1/audio/transcriptions", post(media_proxy_handler))

@@ -132,6 +132,7 @@ pub struct PartialAdmissionConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct PartialMediaConfig {
     pub enabled: Option<bool>,
+    pub backend: Option<String>,
     pub comfy_url: Option<String>,
     pub extra_comfy_urls: Option<Vec<String>>,
     pub max_active_jobs: Option<usize>,
@@ -649,6 +650,7 @@ impl DubuConfig {
         }
         if let Some(m) = patch.media {
             apply_opt!(self.media.enabled, m.enabled, prov, "media.enabled", src);
+            apply_opt!(self.media.backend, m.backend, prov, "media.backend", src);
             apply_opt!(
                 self.media.comfy_url,
                 m.comfy_url,

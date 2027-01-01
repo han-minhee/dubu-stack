@@ -39,7 +39,8 @@ impl MediaService {
                     .get("reference_filename")
                     .and_then(Value::as_str)
                     .unwrap_or("reference.png");
-                ref_uploaded = Some(self.comfy.upload_image(ref_name, ref_bytes).await?);
+                let comfy = self.require_comfy()?;
+                ref_uploaded = Some(comfy.upload_image(ref_name, ref_bytes).await?);
             }
             let prompt_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
@@ -149,7 +150,11 @@ impl MediaService {
                 let bytes = BASE64
                     .decode(first_b64)
                     .map_err(|_| MediaError::bad_request("invalid_reference_b64", ""))?;
-                Some(self.comfy.upload_image("first_frame.png", bytes).await?)
+                Some(
+                    self.require_comfy()?
+                        .upload_image("first_frame.png", bytes)
+                        .await?,
+                )
             } else {
                 match payload.as_object() {
                     Some(o) => self.upload_optional_reference(o).await?,
@@ -164,7 +169,11 @@ impl MediaService {
                 let bytes = BASE64
                     .decode(b64)
                     .map_err(|_| MediaError::bad_request("invalid_last_frame_b64", ""))?;
-                Some(self.comfy.upload_image("last_frame.png", bytes).await?)
+                Some(
+                    self.require_comfy()?
+                        .upload_image("last_frame.png", bytes)
+                        .await?,
+                )
             } else {
                 None
             };
