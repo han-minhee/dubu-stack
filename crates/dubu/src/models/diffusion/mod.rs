@@ -14,7 +14,10 @@ pub mod minimax_h3;
 pub mod minimax_h3_gpu;
 pub mod minimax_h3_ops;
 pub mod minimax_h3_vae;
+pub mod radial_attn;
 pub mod teacache;
+
+pub use radial_attn::{RadialAttnConfig, RadialAttnMask};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
