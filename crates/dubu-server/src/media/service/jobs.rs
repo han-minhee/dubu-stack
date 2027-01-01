@@ -149,10 +149,16 @@ impl MediaService {
                 }
                 continue;
             }
-            // Probe before claiming. An unavailable endpoint must never drain the queue.
-            if !matches!(self.comfy.queue_idle().await, Ok(true)) {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
+            // Probe before claiming when ComfyUI is the only available backend.
+            if !self.backends.any_ready() {
+                let Some(ref comfy) = self.comfy else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                if !matches!(comfy.queue_idle().await, Ok(true)) {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
             }
             if self.stop_flag.load(Ordering::SeqCst) {
                 break;
@@ -262,6 +268,97 @@ impl MediaService {
             self.execute_stt_job(&job).await;
             return;
         }
+        if job.media_type == "music" {
+            self.execute_music_job(&job).await;
+            return;
+        }
+
+        let modality = if job.media_type == "video" {
+            MediaModality::Video
+        } else {
+            MediaModality::Image
+        };
+        let backend_opt = match self.resolve_backend(modality, &job.model) {
+            Ok(b) => b,
+            Err(err) => {
+                self.fail_job(&job_id, err.code, err.message);
+                return;
+            }
+        };
+        if let Some(backend) = backend_opt {
+            if self.job_store.is_cancel_requested(&job_id) {
+                let _ = self.job_store.transition(
+                    &job_id,
+                    JobStatus::Cancelled,
+                    TransitionPatch::default(),
+                );
+                return;
+            }
+            if self.stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = self.job_store.transition(
+                &job_id,
+                JobStatus::Denoising,
+                TransitionPatch {
+                    step_current: Some(0),
+                    ..TransitionPatch::default()
+                },
+            );
+            let res = if modality == MediaModality::Video {
+                backend.generate_video(&job.model, &job.payload).await
+            } else {
+                backend.generate_image(&job.model, &job.payload).await
+            };
+            let artifact = match res {
+                Ok(a) => a,
+                Err(err) => {
+                    self.fail_job(&job_id, err.code, err.message);
+                    return;
+                }
+            };
+            if self.job_store.is_cancel_requested(&job_id) {
+                let _ = self.job_store.transition(
+                    &job_id,
+                    JobStatus::Cancelled,
+                    TransitionPatch::default(),
+                );
+                return;
+            }
+            let _ = self.job_store.transition(
+                &job_id,
+                JobStatus::VaeDecode,
+                TransitionPatch {
+                    step_current: Some(job.step_total),
+                    ..TransitionPatch::default()
+                },
+            );
+            let rendered = crate::media::comfyui::RenderedMedia {
+                bytes: artifact.bytes,
+                filename: artifact.filename,
+                mime: artifact.mime,
+                text_output: None,
+            };
+            if job.media_type == "video" {
+                self.finish_video_job(&job, rendered).await;
+                return;
+            }
+            let ext = Path::new(&rendered.filename)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("png");
+            self.commit_and_finish(&job_id, &rendered.bytes, ext, rendered.mime)
+                .await;
+            return;
+        }
+
+        let comfy = match self.require_comfy() {
+            Ok(c) => c,
+            Err(err) => {
+                self.fail_job(&job_id, err.code, err.message);
+                return;
+            }
+        };
 
         let (prompt_id, graph) = match self.build_media_job_graph(&job_id, &job.payload).await {
             Ok(v) => v,
@@ -293,7 +390,7 @@ impl MediaService {
         );
         let rendered = {
             let _guard = self.render_lock.lock().await;
-            self.comfy
+            comfy
                 .render_media(&prompt_id, &graph, || {
                     self.stop_flag.load(Ordering::SeqCst)
                         || self.job_store.is_cancel_requested(&job_id)
@@ -425,6 +522,40 @@ impl MediaService {
                 );
                 self.commit_and_finish(job_id, &bytes, ext, mime.to_owned())
                     .await;
+            }
+            Err(err) => self.fail_job(job_id, err.code, err.message),
+        }
+    }
+
+    async fn execute_music_job(&self, job: &MediaJob) {
+        let job_id = &job.job_id;
+        let _ = self.job_store.transition(
+            job_id,
+            JobStatus::Denoising,
+            TransitionPatch {
+                step_current: Some(0),
+                ..TransitionPatch::default()
+            },
+        );
+        match self.synthesize_music(job.payload.clone()).await {
+            Ok((bytes, mime, _sha, _model)) => {
+                let ext = match mime.as_str() {
+                    "audio/mpeg" => "mp3",
+                    "audio/ogg" => "opus",
+                    "audio/flac" => "flac",
+                    "audio/aac" => "aac",
+                    "audio/pcm" => "pcm",
+                    _ => "wav",
+                };
+                let _ = self.job_store.transition(
+                    job_id,
+                    JobStatus::VaeDecode,
+                    TransitionPatch {
+                        step_current: Some(job.step_total),
+                        ..TransitionPatch::default()
+                    },
+                );
+                self.commit_and_finish(job_id, &bytes, ext, mime).await;
             }
             Err(err) => self.fail_job(job_id, err.code, err.message),
         }

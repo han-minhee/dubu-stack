@@ -298,10 +298,7 @@ pub async fn handle_with_state(
 
     if parts.method == Method::GET && path == "/healthz" {
         let health = service.health().await;
-        let ok = health
-            .get("comfy_reachable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let ok = health.get("status").and_then(Value::as_str) == Some("ok");
         let status = if ok {
             StatusCode::OK
         } else {
@@ -477,6 +474,16 @@ pub async fn handle_with_state(
                 Err(resp) => return resp,
             };
             match service.edit_image(payload).await {
+                Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+                Err(err) => err.into_response(),
+            }
+        }
+        (Method::POST, "/v1/3d/generations") => {
+            let payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match service.generate_3d(payload).await {
                 Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
                 Err(err) => err.into_response(),
             }

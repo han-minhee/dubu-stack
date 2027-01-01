@@ -1,10 +1,12 @@
-//! ComfyUI-only media gateway, workflow templating, and locked model verification.
+//! Hybrid native and ComfyUI media gateway, workflow templating, and locked model verification.
 
 pub mod audio;
+pub mod backend;
 pub mod comfyui;
 pub mod errors;
 pub mod jobs;
 pub mod models;
+pub mod native;
 pub mod router;
 pub mod service;
 pub mod speed;
@@ -16,6 +18,10 @@ pub use audio::{
     SttResponseFormat, TranscriptResult, TranscriptSegment, TranscriptWord, TtsRequest,
     format_stt_response, parse_wav_header, pcm16_to_wav, voices_catalog,
 };
+pub use backend::{
+    MediaArtifact, MediaBackend, MediaBackendInfo, MediaBackendMode, MediaBackendRegistry,
+    MediaFuture, MediaModality,
+};
 pub use comfyui::{ComfyClient, RenderedMedia};
 pub use errors::MediaError;
 pub use jobs::{
@@ -25,6 +31,7 @@ pub use models::{
     DEFAULT_LOCK_PATH, LockedArtifact, ModelLock, VerifyReport, iter_locked_artifacts, load_lock,
     verify_model_root,
 };
+pub use native::{NativeCompiledModel, NativeMediaBackend, compiled_native_models};
 pub use router::{build_router, handle_with_state};
 pub use service::{AdmissionHook, MediaConfig, MediaService, YieldHook, is_hex64};
 pub use speed::{

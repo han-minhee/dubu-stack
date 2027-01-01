@@ -313,6 +313,8 @@ impl Default for AdmissionConfig {
 #[serde(default)]
 pub struct MediaStackConfig {
     pub enabled: bool,
+    #[serde(default = "default_media_backend")]
+    pub backend: String,
     pub comfy_url: String,
     #[serde(default)]
     pub extra_comfy_urls: Vec<String>,
@@ -334,10 +336,15 @@ fn default_job_limit() -> usize {
     64
 }
 
+fn default_media_backend() -> String {
+    "auto".to_owned()
+}
+
 impl Default for MediaStackConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: default_media_backend(),
             extra_comfy_urls: Vec::new(),
             max_active_jobs: default_job_limit(),
             comfy_url: "http://127.0.0.1:8188".to_owned(),
@@ -561,6 +568,14 @@ impl DubuConfig {
             return Err(CoreError::CacheError(
                 "media.max_active_jobs must be in 1..=65536".into(),
             ));
+        }
+        match self.media.backend.to_ascii_lowercase().as_str() {
+            "auto" | "native" | "comfyui" => {}
+            other => {
+                return Err(CoreError::CacheError(format!(
+                    "media.backend '{other}' must be one of: auto, native, comfyui"
+                )));
+            }
         }
         if self.hub.repo.trim().is_empty() {
             return Err(CoreError::CacheError("hub.repo must not be empty".into()));
@@ -984,6 +999,9 @@ impl DubuConfig {
         if self.media != media_def {
             out.push_str("\n[media]\n");
             out.push_str(&format!("enabled = {}\n", self.media.enabled));
+            if self.media.backend != media_def.backend {
+                out.push_str(&format!("backend = {:?}\n", self.media.backend));
+            }
             if self.media.comfy_url != media_def.comfy_url {
                 out.push_str(&format!("comfy_url = {:?}\n", self.media.comfy_url));
             }

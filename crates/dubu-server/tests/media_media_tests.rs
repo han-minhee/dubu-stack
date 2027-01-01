@@ -1287,3 +1287,467 @@ fn multimodal_5models_workflows_and_validation() {
         json!(["ref_encode", 0])
     );
 }
+
+struct MockHybridBackend {
+    id: &'static str,
+    image_models: &'static [&'static str],
+    video_models: &'static [&'static str],
+    tts_models: &'static [&'static str],
+    stt_models: &'static [&'static str],
+    music_models: &'static [&'static str],
+    three_d_models: &'static [&'static str],
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl dubu_server::media::MediaBackend for MockHybridBackend {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        "native"
+    }
+
+    fn supported_modalities(&self) -> &[dubu_server::media::MediaModality] {
+        use dubu_server::media::MediaModality::*;
+        &[Image, Video, Tts, Stt, Music, ThreeD]
+    }
+
+    fn supported_models(&self) -> Vec<String> {
+        self.image_models
+            .iter()
+            .chain(self.video_models)
+            .chain(self.tts_models)
+            .chain(self.stt_models)
+            .chain(self.music_models)
+            .chain(self.three_d_models)
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+
+    fn supports(&self, modality: dubu_server::media::MediaModality, model_id: &str) -> bool {
+        use dubu_server::media::MediaModality::*;
+        match modality {
+            Image => self.image_models.contains(&model_id),
+            Video => self.video_models.contains(&model_id),
+            Tts => self.tts_models.contains(&model_id),
+            Stt => self.stt_models.contains(&model_id),
+            Music => self.music_models.contains(&model_id),
+            ThreeD => self.three_d_models.contains(&model_id),
+        }
+    }
+
+    fn generate_image<'a>(
+        &'a self,
+        model: &'a str,
+        _payload: &'a Value,
+    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.lock().unwrap().push(format!("image:{model}"));
+            Ok(dubu_server::media::MediaArtifact::new(
+                b"\x89PNG\r\n\x1a\nnative-img".to_vec(),
+                "native.png",
+                "image/png",
+                json!({"engine": "native"}),
+            ))
+        })
+    }
+
+    fn generate_video<'a>(
+        &'a self,
+        model: &'a str,
+        _payload: &'a Value,
+    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.lock().unwrap().push(format!("video:{model}"));
+            Ok(dubu_server::media::MediaArtifact::new(
+                b"ftypmp4-native-video".to_vec(),
+                "native.mp4",
+                "video/mp4",
+                json!({"engine": "native"}),
+            ))
+        })
+    }
+
+    fn synthesize_speech<'a>(
+        &'a self,
+        req: &'a dubu_server::media::TtsRequest,
+    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+        let calls = Arc::clone(&self.calls);
+        let model = req.model.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push(format!("tts:{model}"));
+            Ok(dubu_server::media::MediaArtifact::new(
+                pcm16_to_wav(&[0, 0, 100, 0], 16000, 1),
+                "speech.wav",
+                "audio/wav",
+                json!({}),
+            ))
+        })
+    }
+
+    fn transcribe_audio<'a>(
+        &'a self,
+        req: &'a dubu_server::media::SttRequest,
+    ) -> dubu_server::media::MediaFuture<'a, TranscriptResult> {
+        let calls = Arc::clone(&self.calls);
+        let model = req.model.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push(format!("stt:{model}"));
+            Ok(TranscriptResult {
+                text: "hello native world".to_owned(),
+                language: Some("en".to_owned()),
+                duration: Some(0.5),
+                segments: Vec::new(),
+                words: Vec::new(),
+            })
+        })
+    }
+
+    fn synthesize_music<'a>(
+        &'a self,
+        req: &'a dubu_server::media::MusicRequest,
+    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+        let calls = Arc::clone(&self.calls);
+        let model = req.model.clone();
+        Box::pin(async move {
+            calls.lock().unwrap().push(format!("music:{model}"));
+            Ok(dubu_server::media::MediaArtifact::new(
+                pcm16_to_wav(&[1, 0, 2, 0], 24000, 1),
+                "track.wav",
+                "audio/wav",
+                json!({}),
+            ))
+        })
+    }
+
+    fn generate_3d<'a>(
+        &'a self,
+        model: &'a str,
+        _payload: &'a Value,
+    ) -> dubu_server::media::MediaFuture<'a, dubu_server::media::MediaArtifact> {
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.lock().unwrap().push(format!("3d:{model}"));
+            Ok(dubu_server::media::MediaArtifact::new(
+                b"glTF-binary-mock".to_vec(),
+                "mesh.glb",
+                "model/gltf-binary",
+                json!({"triangles": 14400}),
+            ))
+        })
+    }
+}
+
+async fn spawn_media_router(svc: Arc<MediaService>) -> std::net::SocketAddr {
+    let app = build_router(svc, None, true, "127.0.0.1").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+#[tokio::test]
+async fn native_only_backend_serves_image_video_audio_music_and_3d_without_comfyui() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = catalog_media_dir();
+    let mut cfg = MediaConfig::native_only(
+        tmp.path().join("state"),
+        media_dir.join("models.json"),
+        media_dir.join("workflows"),
+    );
+    cfg.poll_interval = Duration::from_millis(20);
+    let svc = MediaService::new(cfg, None, None).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    svc.register_backend(Arc::new(MockHybridBackend {
+        id: "mock-native",
+        image_models: &["dreamlite2-mobile", "flux-3-image-klein"],
+        video_models: &["minimax-h3-video"],
+        tts_models: &["drama-3"],
+        stt_models: &["tinyasr"],
+        music_models: &["groova-music"],
+        three_d_models: &["minimax-h3-3d"],
+        calls: Arc::clone(&calls),
+    }));
+    let addr = spawn_media_router(Arc::clone(&svc)).await;
+
+    let (st, _hdr, body) = raw_http(addr, "GET", "/healthz", None, None).await;
+    assert_eq!(st, 200);
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], json!("ok"));
+    assert_eq!(health["backend_mode"], json!("native"));
+    assert_eq!(health["comfy_reachable"], json!(false));
+
+    let (st, _hdr, body) = raw_http(addr, "GET", "/v1/media/health", None, None).await;
+    assert_eq!(st, 200);
+    let mhealth: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        mhealth["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["id"] == "mock-native" && b["ready"] == true)
+    );
+
+    // Image generation
+    let img_req = serde_json::to_vec(&json!({
+        "model": "dreamlite2-mobile",
+        "prompt": "minimal ceramic vase",
+        "seed": 7,
+    }))
+    .unwrap();
+    let (st, _hdr, body) =
+        raw_http(addr, "POST", "/v1/images/generations", None, Some(&img_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let img_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(img_json["data"][0]["backend"], json!("mock-native"));
+
+    // Image edit
+    let edit_req = serde_json::to_vec(&json!({
+        "model": "flux-3-image-klein",
+        "prompt": "add soft rim light",
+        "reference_b64": BASE64.encode(b"\x89PNG\r\n\x1a\nref"),
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(addr, "POST", "/v1/images/edits", None, Some(&edit_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+
+    // TTS
+    let tts_req = serde_json::to_vec(&json!({
+        "model": "drama-3",
+        "input": "hello from native tts",
+        "response_format": "wav",
+    }))
+    .unwrap();
+    let (st, hdr, body) = raw_http(addr, "POST", "/v1/audio/speech", None, Some(&tts_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(hdr.to_ascii_lowercase().contains("audio/wav"));
+    assert!(body.starts_with(b"RIFF"));
+
+    // STT
+    let stt_req = serde_json::to_vec(&json!({
+        "model": "tinyasr",
+        "audio_b64": BASE64.encode(pcm16_to_wav(&[0, 0, 10, 0], 16000, 1)),
+        "filename": "clip.wav",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/audio/transcriptions",
+        None,
+        Some(&stt_req),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let stt_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(stt_json["text"], json!("hello native world"));
+
+    // Music
+    let music_req = serde_json::to_vec(&json!({
+        "model": "groova-music",
+        "prompt": "ambient piano loop",
+        "response_format": "wav",
+    }))
+    .unwrap();
+    let (st, hdr, body) = raw_http(addr, "POST", "/v1/audio/music", None, Some(&music_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(hdr.to_ascii_lowercase().contains("audio/wav"));
+    assert!(body.starts_with(b"RIFF"));
+
+    // 3D generation
+    let d3_req = serde_json::to_vec(&json!({
+        "model": "minimax-h3-3d",
+        "prompt": "wooden chair",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(addr, "POST", "/v1/3d/generations", None, Some(&d3_req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let d3_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(d3_json["data"][0]["filename"], json!("mesh.glb"));
+    assert_eq!(d3_json["data"][0]["metadata"]["triangles"], json!(14400));
+
+    // Async video job
+    let vid_req = serde_json::to_vec(&json!({
+        "model": "minimax-h3-video",
+        "prompt": "orbit shot",
+        "size": "1280x720",
+    }))
+    .unwrap();
+    let (st, _hdr, body) =
+        raw_http(addr, "POST", "/v1/videos/generations", None, Some(&vid_req)).await;
+    assert_eq!(st, 202, "{}", String::from_utf8_lossy(&body));
+    let job_json: Value = serde_json::from_slice(&body).unwrap();
+    let job_id = job_json["job_id"].as_str().unwrap().to_owned();
+    let mut done = false;
+    let mut last_job = Value::Null;
+    for _ in 0..50 {
+        let (_st, _hdr, body) =
+            raw_http(addr, "GET", &format!("/v1/media/jobs/{job_id}"), None, None).await;
+        let j: Value = serde_json::from_slice(&body).unwrap();
+        if j["status"] == "SUCCEEDED" {
+            done = true;
+            break;
+        }
+        if j["status"] == "FAILED" {
+            last_job = j;
+            break;
+        }
+        last_job = j;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(done, "native async video job did not complete: {last_job}");
+    let (st, hdr, body) = raw_http(
+        addr,
+        "GET",
+        &format!("/v1/media/jobs/{job_id}/artifact"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(hdr.to_ascii_lowercase().contains("video/mp4"));
+    assert_eq!(body, b"ftypmp4-native-video");
+
+    let recorded = calls.lock().unwrap().clone();
+    assert!(recorded.contains(&"image:dreamlite2-mobile".to_owned()));
+    assert!(recorded.contains(&"image:flux-3-image-klein".to_owned()));
+    assert!(recorded.contains(&"tts:drama-3".to_owned()));
+    assert!(recorded.contains(&"stt:tinyasr".to_owned()));
+    assert!(recorded.contains(&"music:groova-music".to_owned()));
+    assert!(recorded.contains(&"3d:minimax-h3-3d".to_owned()));
+    assert!(recorded.contains(&"video:minimax-h3-video".to_owned()));
+    svc.shutdown();
+}
+
+#[tokio::test]
+async fn hybrid_auto_mode_routes_native_and_falls_back_to_comfyui() {
+    let (comfy_url, comfy_state) = spawn_mock_comfy().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = catalog_media_dir();
+    let mut cfg = MediaConfig::new(
+        comfy_url,
+        tmp.path().join("state"),
+        media_dir.join("models.json"),
+        media_dir.join("workflows"),
+    );
+    cfg.poll_interval = Duration::from_millis(20);
+    let svc = MediaService::new(cfg, None, None).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    svc.register_backend(Arc::new(MockHybridBackend {
+        id: "mock-native",
+        image_models: &["dreamlite2-mobile"],
+        video_models: &[],
+        tts_models: &[],
+        stt_models: &[],
+        music_models: &[],
+        three_d_models: &[],
+        calls: Arc::clone(&calls),
+    }));
+    let addr = spawn_media_router(Arc::clone(&svc)).await;
+
+    // Handled natively — zero ComfyUI prompts.
+    let native_req = serde_json::to_vec(&json!({
+        "model": "dreamlite2-mobile",
+        "prompt": "paper lantern",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/images/generations",
+        None,
+        Some(&native_req),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let j: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(j["data"][0]["backend"], json!("mock-native"));
+    assert_eq!(comfy_state.lock().unwrap().prompts.len(), 0);
+
+    // Unhandled natively — falls back to ComfyUI.
+    let comfy_req = serde_json::to_vec(&json!({
+        "model": "krea-2-turbo-bf16",
+        "prompt": "mountain dawn",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(
+        addr,
+        "POST",
+        "/v1/images/generations",
+        None,
+        Some(&comfy_req),
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(comfy_state.lock().unwrap().prompts.len(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    svc.shutdown();
+}
+
+#[tokio::test]
+async fn comfyui_mode_bypasses_native_and_native_mode_errors_without_backend() {
+    let (comfy_url, comfy_state) = spawn_mock_comfy().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let media_dir = catalog_media_dir();
+
+    // ComfyUI mode ignores registered native backends.
+    let mut cfg = MediaConfig::new(
+        comfy_url,
+        tmp.path().join("comfy-state"),
+        media_dir.join("models.json"),
+        media_dir.join("workflows"),
+    );
+    cfg.backend_mode = dubu_server::media::MediaBackendMode::ComfyUi;
+    cfg.poll_interval = Duration::from_millis(20);
+    let svc = MediaService::new(cfg, None, None).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    svc.register_backend(Arc::new(MockHybridBackend {
+        id: "mock-native",
+        image_models: &["dreamlite2-mobile"],
+        video_models: &[],
+        tts_models: &[],
+        stt_models: &[],
+        music_models: &[],
+        three_d_models: &[],
+        calls: Arc::clone(&calls),
+    }));
+    let addr = spawn_media_router(Arc::clone(&svc)).await;
+    let req = serde_json::to_vec(&json!({
+        "model": "dreamlite2-mobile",
+        "prompt": "glass teapot",
+    }))
+    .unwrap();
+    let (st, _hdr, body) = raw_http(addr, "POST", "/v1/images/generations", None, Some(&req)).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(calls.lock().unwrap().len(), 0);
+    assert_eq!(comfy_state.lock().unwrap().prompts.len(), 1);
+    svc.shutdown();
+
+    // Native mode returns 503 native_backend_unavailable when no ready backend matches.
+    let native_cfg = MediaConfig::native_only(
+        tmp.path().join("native-state"),
+        media_dir.join("models.json"),
+        media_dir.join("workflows"),
+    );
+    let native_svc = MediaService::new(native_cfg, None, None).unwrap();
+    let native_addr = spawn_media_router(Arc::clone(&native_svc)).await;
+    let (st, _hdr, body) = raw_http(native_addr, "GET", "/healthz", None, None).await;
+    assert_eq!(st, 503);
+    let (st, _hdr, body_gen) = raw_http(
+        native_addr,
+        "POST",
+        "/v1/images/generations",
+        None,
+        Some(&req),
+    )
+    .await;
+    assert_eq!(st, 503, "{}", String::from_utf8_lossy(&body));
+    let err: Value = serde_json::from_slice(&body_gen).unwrap();
+    assert_eq!(err["error"]["code"], json!("native_backend_unavailable"));
+    native_svc.shutdown();
+}

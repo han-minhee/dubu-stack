@@ -2,6 +2,16 @@
 
 `dubu-server::media` runs image, video, TTS, and STT orchestration in pure Rust inside `dubu serve --media` or `dubu cluster appliance` (`[media] enabled = true`). For a complete browser UI covering media, ComfyUI/A1111/OpenAI-compatible backends, Realtime Voice, 3D Studio, and agent workflows, use [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`).
 
+## Hybrid Backend Routing (`auto` / `native` / `comfyui`)
+
+`dubu-server::media` routes each request through `MediaBackendRegistry` according to `media.backend` (`DUBU_MEDIA__BACKEND`):
+
+- **`auto` (default):** Prefer a ready registered backend (`NativeMediaBackend` or custom plugin) for the `(modality, model)` pair; fall back transparently to ComfyUI or upstream HTTP when no native handler is loaded.
+- **`native`:** Require a ready registered backend without ComfyUI (`MediaConfig::native_only(...)`). Returns `503 native_backend_unavailable` for unloaded models.
+- **`comfyui`:** Bypass registered native backends and always route to ComfyUI / upstream HTTP.
+
+`GET /v1/media/health` reports `backend_mode`, registered `backends`, and `native_compiled_models` (enabled via `model-*` Cargo features). `POST /v1/3d/generations` dispatches to any registered `MediaModality::ThreeD` backend (such as `dubu-kimchi-3d`).
+
 ## Multiple ComfyUI workers
 
 Use the [gateway config](../serving.md#one-gateway-for-multiple-inference-nodes) with `dubu cluster gateway nodes.json` or `dubu serve --media`. Leave `media.upstream_url` unset on trusted direct ComfyUI URLs. Install identical models, custom nodes, and workflows on each worker, and give the coordinator exclusive access to its state directory.

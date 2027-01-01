@@ -401,6 +401,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "Enable embedded ComfyUI/audio media routes"
     ),
     (
+        "media.backend",
+        "DUBU_MEDIA__BACKEND",
+        "string",
+        "Media backend routing policy: auto, native, or comfyui"
+    ),
+    (
         "media.extra_comfy_urls",
         "DUBU_MEDIA__EXTRA_COMFY_URLS",
         "list",
@@ -717,6 +723,7 @@ impl DubuConfig {
             "admission.max_junction_c" => self.admission.max_junction_c = parse_num(key, val)?,
             "admission.coordination_file" => self.admission.coordination_file = opt_path(val),
             "media.enabled" => self.media.enabled = parse_bool(key, val)?,
+            "media.backend" => self.media.backend = val.trim().to_ascii_lowercase(),
             "media.extra_comfy_urls" => {
                 self.media.extra_comfy_urls = val
                     .split(',')

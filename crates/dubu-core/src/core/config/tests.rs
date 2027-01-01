@@ -307,6 +307,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
         ("admission.max_junction_c", "95.0"),
         ("admission.coordination_file", "/tmp/coord.json"),
         ("media.enabled", "true"),
+        ("media.backend", "native"),
         ("media.extra_comfy_urls", "http://127.0.0.1:8189"),
         ("media.max_active_jobs", "16"),
         ("media.comfy_url", "http://127.0.0.1:8188"),
