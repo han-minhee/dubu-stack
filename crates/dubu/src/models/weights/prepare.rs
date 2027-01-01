@@ -561,6 +561,7 @@ pub(super) fn prepare_raw_slice_into(
         | DType::Q5_0
         | DType::Q5_1
         | DType::IQ3_XXS
+        | DType::IQ3_S
         | DType::IQ4_NL
         | DType::IQ4_XS
         | DType::Q5_K
@@ -761,6 +762,7 @@ pub(crate) fn upload_matrix(dev: &Device, p: PreparedTensor) -> WeightMatrix {
         | DType::Q5_0
         | DType::Q5_1
         | DType::IQ3_XXS
+        | DType::IQ3_S
         | DType::IQ4_NL
         | DType::IQ4_XS
         | DType::NVFP4

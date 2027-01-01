@@ -80,6 +80,103 @@ impl HostMoeLayout {
     }
 }
 
+/// Projection format tag for host-side super-tile eligibility routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupertileMoeProjFormat {
+    UProg24,
+    U3Sliced,
+    Other,
+}
+
+impl SupertileMoeProjFormat {
+    pub fn from_layout(layout: HostMoeLayout) -> Self {
+        match layout {
+            HostMoeLayout::UProg24 => Self::UProg24,
+            HostMoeLayout::U3Sliced => Self::U3Sliced,
+            HostMoeLayout::Q8_0SoA { .. }
+            | HostMoeLayout::F32
+            | HostMoeLayout::U2I8
+            | HostMoeLayout::GgmlRaw { .. } => Self::Other,
+        }
+    }
+}
+
+impl PackedMoeProj {
+    pub fn supertile_format(&self) -> SupertileMoeProjFormat {
+        match self {
+            Self::UProg24 { .. } => SupertileMoeProjFormat::UProg24,
+            Self::U3Sliced { .. } => SupertileMoeProjFormat::U3Sliced,
+            Self::HostSpilled(h) => SupertileMoeProjFormat::from_layout(h.layout),
+            _ => SupertileMoeProjFormat::Other,
+        }
+    }
+}
+
+/// Opt-in super-tile / Stream-K dispatch plan for packed-MoE and NemoChonk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub struct PackedMoeSupertileRoute {
+    pub use_supertile: bool,
+    pub streamk_stage1_flat: bool,
+    pub streamk_stage2_lds: bool,
+}
+
+/// Classify a packed-MoE / NemoChonk shape into legacy or opt-in super-tile
+/// Stream-K routing. Invalid shapes/formats always return the legacy fallback.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub fn select_packed_moe_supertile_route(
+    level: u8,
+    streamk: bool,
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    n_experts: usize,
+    min_batch: usize,
+    gate: SupertileMoeProjFormat,
+    up: SupertileMoeProjFormat,
+    down: SupertileMoeProjFormat,
+    ungated_u3_stage1: bool,
+) -> PackedMoeSupertileRoute {
+    let shape_eligible = batch >= min_batch
+        && k_used > 0
+        && (1..=512).contains(&n_experts)
+        && h.is_multiple_of(128)
+        && d_ff.is_multiple_of(128);
+    let formats_match = if ungated_u3_stage1 {
+        up == SupertileMoeProjFormat::U3Sliced
+            && matches!(
+                down,
+                SupertileMoeProjFormat::UProg24 | SupertileMoeProjFormat::U3Sliced
+            )
+    } else {
+        gate == SupertileMoeProjFormat::UProg24
+            && up == SupertileMoeProjFormat::UProg24
+            && matches!(
+                down,
+                SupertileMoeProjFormat::UProg24 | SupertileMoeProjFormat::U3Sliced
+            )
+    };
+    if level == 0 || !shape_eligible || !formats_match {
+        return PackedMoeSupertileRoute::default();
+    }
+    let mut route = PackedMoeSupertileRoute {
+        use_supertile: true,
+        ..Default::default()
+    };
+    if level >= 4 && streamk {
+        if batch <= 16 {
+            route.streamk_stage1_flat = !ungated_u3_stage1
+                && gate == SupertileMoeProjFormat::UProg24
+                && up == SupertileMoeProjFormat::UProg24;
+        } else {
+            route.streamk_stage2_lds = down == SupertileMoeProjFormat::UProg24;
+        }
+    }
+    route
+}
+
 /// Host-RAM-backed 3D MoE projection planes (`[n_experts, rows_per_expert, cols]`).
 #[derive(Debug, Clone)]
 pub struct HostSpilledMoeProj {
@@ -540,4 +637,118 @@ pub(crate) fn make_moe_proj_budgeted<'a>(
     };
     *bytes_out += proj.byte_size();
     proj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supertile_format_classifies_packed_and_host_spilled_layouts() {
+        assert_eq!(
+            SupertileMoeProjFormat::from_layout(HostMoeLayout::UProg24),
+            SupertileMoeProjFormat::UProg24
+        );
+        assert_eq!(
+            SupertileMoeProjFormat::from_layout(HostMoeLayout::U3Sliced),
+            SupertileMoeProjFormat::U3Sliced
+        );
+        for layout in [
+            HostMoeLayout::F32,
+            HostMoeLayout::U2I8,
+            HostMoeLayout::Q8_0SoA {
+                qs_row_stride_u32: 8,
+                scales_per_row_u32: 1,
+            },
+            HostMoeLayout::GgmlRaw { dtype: DType::Q4_K },
+        ] {
+            assert_eq!(
+                SupertileMoeProjFormat::from_layout(layout),
+                SupertileMoeProjFormat::Other
+            );
+        }
+    }
+
+    #[test]
+    fn packed_moe_supertile_streamk_route_is_opt_in_and_shape_gated() {
+        use SupertileMoeProjFormat::{Other, U3Sliced, UProg24};
+
+        let qwen_small = select_packed_moe_supertile_route(
+            4, true, 8, 512, 512, 8, 256, 1, UProg24, UProg24, UProg24, false,
+        );
+        assert!(qwen_small.use_supertile);
+        assert!(qwen_small.streamk_stage1_flat);
+        assert!(!qwen_small.streamk_stage2_lds);
+
+        let qwen_large = select_packed_moe_supertile_route(
+            4, true, 512, 512, 512, 8, 256, 128, UProg24, UProg24, U3Sliced, false,
+        );
+        assert!(qwen_large.use_supertile);
+        assert!(!qwen_large.streamk_stage1_flat);
+        assert!(!qwen_large.streamk_stage2_lds, "U3 down has no LDS kernel");
+
+        let qwen_large_uprog_down = select_packed_moe_supertile_route(
+            4, true, 512, 512, 512, 8, 256, 128, UProg24, UProg24, UProg24, false,
+        );
+        assert!(qwen_large_uprog_down.streamk_stage2_lds);
+
+        // NemoChonk ungated U3 stage1 only uses Stream-K for UProg24 down at LDS.
+        let nemo_large = select_packed_moe_supertile_route(
+            4, true, 512, 512, 512, 8, 256, 128, Other, U3Sliced, UProg24, true,
+        );
+        assert!(nemo_large.use_supertile);
+        assert!(!nemo_large.streamk_stage1_flat);
+        assert!(nemo_large.streamk_stage2_lds);
+
+        let nemo_u3_down = select_packed_moe_supertile_route(
+            4, true, 512, 512, 512, 8, 256, 128, Other, U3Sliced, U3Sliced, true,
+        );
+        assert!(nemo_u3_down.use_supertile);
+        assert!(!nemo_u3_down.streamk_stage1_flat);
+        assert!(!nemo_u3_down.streamk_stage2_lds);
+
+        let nemo_small = select_packed_moe_supertile_route(
+            4, true, 8, 512, 512, 8, 256, 1, Other, U3Sliced, UProg24, true,
+        );
+        assert!(nemo_small.use_supertile);
+        assert!(!nemo_small.streamk_stage1_flat);
+
+        // Opt-in gates and fallbacks.
+        let no_streamk = select_packed_moe_supertile_route(
+            4, false, 512, 512, 512, 8, 256, 128, UProg24, UProg24, UProg24, false,
+        );
+        assert!(no_streamk.use_supertile);
+        assert!(!no_streamk.streamk_stage1_flat && !no_streamk.streamk_stage2_lds);
+
+        let level3 = select_packed_moe_supertile_route(
+            3, true, 512, 512, 512, 8, 256, 128, UProg24, UProg24, UProg24, false,
+        );
+        assert!(level3.use_supertile);
+        assert!(!level3.streamk_stage1_flat && !level3.streamk_stage2_lds);
+
+        let level0 = select_packed_moe_supertile_route(
+            0, true, 512, 512, 512, 8, 256, 128, UProg24, UProg24, UProg24, false,
+        );
+        assert_eq!(level0, PackedMoeSupertileRoute::default());
+
+        // Shape/format mismatches safely fall back to legacy.
+        assert_eq!(
+            select_packed_moe_supertile_route(
+                4, true, 512, 96, 512, 8, 256, 128, UProg24, UProg24, UProg24, false
+            ),
+            PackedMoeSupertileRoute::default()
+        );
+        assert_eq!(
+            select_packed_moe_supertile_route(
+                4, true, 512, 512, 512, 8, 513, 128, UProg24, UProg24, UProg24, false
+            ),
+            PackedMoeSupertileRoute::default()
+        );
+        assert_eq!(
+            select_packed_moe_supertile_route(
+                4, true, 512, 512, 512, 8, 256, 128, UProg24, U3Sliced, UProg24, false
+            ),
+            PackedMoeSupertileRoute::default()
+        );
+    }
 }

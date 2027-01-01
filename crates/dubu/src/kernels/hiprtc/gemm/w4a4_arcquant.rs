@@ -663,7 +663,19 @@ pub fn w4a4_validate_buffers(shape: &W4a4LaunchShape, buffers: &W4a4LaunchBuffer
         (buffers.out, shape.out_words),
     ];
     for (buf, min_words) in expected {
-        if buf.dtype != DType::F32 || buf.words < min_words || buf.byte_end < buf.byte_start {
+        if buf.dtype != DType::F32 || buf.words < min_words {
+            return false;
+        }
+        let Some(span) = buf.byte_end.checked_sub(buf.byte_start) else {
+            return false;
+        };
+        let Some(min_bytes) = u64::try_from(min_words)
+            .ok()
+            .and_then(|words| words.checked_mul(4))
+        else {
+            return false;
+        };
+        if span < min_bytes {
             return false;
         }
     }
@@ -1439,6 +1451,31 @@ mod tests {
         let mut bad = valid;
         bad.out.words = shape.out_words - 1;
         assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        // Inconsistent byte descriptors cannot bypass overlap detection or the
+        // minimum span check even when `words` is sufficient.
+        let mut bad = valid;
+        bad.out.byte_start = 32;
+        bad.out.byte_end = 32;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        let mut bad = valid;
+        bad.out.byte_start = 64;
+        bad.out.byte_end = 32;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        let mut bad = valid;
+        bad.out.byte_start = 0;
+        bad.out.byte_end = (shape.out_words as u64) * 4 - 1;
+        assert!(!w4a4_validate_buffers(&shape, &bad));
+
+        let mut overflow_shape = shape;
+        overflow_shape.out_words = usize::MAX / 4 + 1;
+        let mut overflow = valid;
+        overflow.out.words = overflow_shape.out_words;
+        overflow.out.byte_start = 0;
+        overflow.out.byte_end = u64::MAX;
+        assert!(!w4a4_validate_buffers(&overflow_shape, &overflow));
     }
 
     #[test]
@@ -1469,5 +1506,113 @@ mod tests {
             result.extrapolated_full_dense_us.is_finite()
                 && result.extrapolated_full_dense_us >= result.per_tile_us
         );
+    }
+
+    #[test]
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    #[ignore = "live gpu01 HIP benchmark; run with --ignored --nocapture --test-threads=1"]
+    fn live_gpu_w4a4_arcquant_pp512_benchmark() {
+        use crate::kernels::gemm as kernel_gemm;
+        use crate::kernels::{BackendPreference, Device};
+
+        let dev = Device::init(BackendPreference::Hip).expect("HIP device init failed");
+        let (m, n, k) = (PP512_M, PP512_N, PP512_K);
+        let outlier_channels = [13usize, 77, 201];
+        let x = synthetic_matrix(m, k, &outlier_channels, 4.0, 0x1234);
+        let w = synthetic_matrix(n, k, &outlier_channels, 4.0, 0x5678);
+
+        let bench_ms = |warmup: usize, iters: usize, run: &dyn Fn()| -> f64 {
+            for _ in 0..warmup {
+                run();
+            }
+            dev.sync().expect("warmup sync failed");
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                run();
+                dev.sync().expect("iter sync failed");
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            samples[samples.len() / 2]
+        };
+
+        // FP16 WMMA baseline on the same dense pp512 operands.
+        let mut w_f16_words = Vec::with_capacity(n * k / 2);
+        for pair in w.as_chunks::<2>().0 {
+            let h0 = half::f16::from_f32(pair[0]).to_bits() as u32;
+            let h1 = half::f16::from_f32(pair[1]).to_bits() as u32;
+            w_f16_words.push(h0 | (h1 << 16));
+        }
+        let g_x = dev.create_f32(&x);
+        let g_w16 = dev.create_u32(&w_f16_words);
+        let g_out16 = dev.empty_f32(m * n);
+        let fp16_run = || {
+            kernel_gemm::gemm_f16_packed(&dev, &g_w16, &g_x, &g_out16, m, n, k);
+        };
+        let fp16_ms = bench_ms(2, 8, &fp16_run);
+        let fp16_tflops = 2.0 * (m as f64) * (n as f64) * (k as f64) / (fp16_ms * 1.0e9);
+
+        for rank in ArcQuantResidualRank::ALL {
+            let split = split_arcquant_residual(&x, &w, m, n, k, rank).unwrap();
+            let qx = quantize_symmetric_int4_matrix(&split.x_main, m, k, W4A4_GROUP_SIZE).unwrap();
+            let qw = quantize_symmetric_int4_matrix(&split.w_main, n, k, W4A4_GROUP_SIZE).unwrap();
+            let shape = w4a4_launch_shape(m, n, k, rank).unwrap();
+
+            let x_res_bytes: Vec<u8> = split
+                .x_residual_f16
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let w_res_bytes: Vec<u8> = split
+                .w_residual_f16
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+
+            let g_xq = dev.create_u32_from_bytes(&qx.packed);
+            let g_xs = dev.create_f32(&qx.scales);
+            let g_xsum = dev.create_u32_from_bytes(bytemuck::cast_slice(&qx.group_sums));
+            let g_wq = dev.create_u32_from_bytes(&qw.packed);
+            let g_ws = dev.create_f32(&qw.scales);
+            let g_wsum = dev.create_u32_from_bytes(bytemuck::cast_slice(&qw.group_sums));
+            let g_xres = dev.create_u32_from_bytes(&x_res_bytes);
+            let g_wres = dev.create_u32_from_bytes(&w_res_bytes);
+            let g_out = dev.empty_f32(m * n);
+
+            assert_eq!(g_xq.len, shape.x_packed_words);
+            assert_eq!(g_wq.len, shape.w_packed_words);
+            assert_eq!(g_xs.len, shape.x_scale_words);
+            assert_eq!(g_ws.len, shape.w_scale_words);
+            assert_eq!(g_xsum.len, shape.x_sum_words);
+            assert_eq!(g_wsum.len, shape.w_sum_words);
+            assert_eq!(g_xres.len, shape.x_residual_words);
+            assert_eq!(g_wres.len, shape.w_residual_words);
+            assert_eq!(g_out.len, shape.out_words);
+
+            let encoding = Int4Encoding::SignedSymmetric;
+            let run_w4a4 = || {
+                assert!(
+                    try_gemm_w4a4_arcquant(
+                        &dev, &g_xq, &g_xs, &g_xsum, &g_wq, &g_ws, &g_wsum, &g_xres, &g_wres,
+                        &g_out, m, n, k, rank, encoding,
+                    ),
+                    "live W4A4 ARCQuant launch rejected on gpu01 (r={})",
+                    rank.channels()
+                );
+            };
+            let w4a4_ms = bench_ms(2, 8, &run_w4a4);
+            let w4a4_tflops = 2.0 * (m as f64) * (n as f64) * (k as f64) / (w4a4_ms * 1.0e9);
+            let got = dev.read_f32(&g_out).unwrap();
+            assert!(got.iter().all(|v| v.is_finite()));
+            let expected = arcquant_reference_gemm(&x, &w, m, n, k, rank).unwrap();
+            let max_abs_err = max_abs_err(&got, &expected);
+            let rel_err = relative_l1_err(&got, &expected);
+            let speedup = fp16_ms / w4a4_ms;
+            println!(
+                "{{\"M\":{m},\"N\":{n},\"K\":{k},\"r\":{},\"w4a4_ms\":{w4a4_ms:.4},\"w4a4_tflops\":{w4a4_tflops:.3},\"fp16_ms\":{fp16_ms:.4},\"fp16_tflops\":{fp16_tflops:.3},\"speedup\":{speedup:.3},\"max_abs_err\":{max_abs_err:.6},\"rel_err\":{rel_err:.6}}}",
+                rank.channels()
+            );
+        }
     }
 }

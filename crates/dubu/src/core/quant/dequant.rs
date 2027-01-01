@@ -1,6 +1,6 @@
 use super::{
-    IQ3_GRID, IQ4_VALUES, KVALUES_FP4, e8m0_to_f32_half, f16_bits_to_f32, get_scale_min_k4,
-    ue4m3_to_f32,
+    IQ3_GRID, IQ3S_GRID, IQ4_VALUES, KVALUES_FP4, e8m0_to_f32_half, f16_bits_to_f32,
+    get_scale_min_k4, ue4m3_to_f32,
 };
 use crate::core::dtype::{CoreError, DType, Result};
 use half::{bf16, f16};
@@ -270,6 +270,57 @@ pub fn dequantize_q2_k_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
                 shift += 2;
             }
             q = &q[32..];
+        }
+    }
+    Ok(())
+}
+/// Dequantize GGML `IQ3_S` (3.4375 bpw, 110-byte / 256-element blocks) into `dst`.
+pub fn dequantize_iq3_s_row(src: &[u8], dst: &mut [f32]) -> Result<()> {
+    let cols = dst.len();
+    let expected = DType::IQ3_S.row_bytes(cols)?;
+    if src.len() < expected {
+        return Err(CoreError::ShapeMismatch(format!(
+            "iq3_s row needs {expected} bytes, got {}",
+            src.len()
+        )));
+    }
+    let blocks = cols / 256;
+    for b in 0..blocks {
+        let off = b * 110;
+        let block = &src[off..off + 110];
+        let d = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let qs = &block[2..66];
+        let qh = &block[66..74];
+        let signs = &block[74..106];
+        let scales = &block[106..110];
+        let out = &mut dst[b * 256..(b + 1) * 256];
+        let mut y = 0usize;
+        for pair in 0..4 {
+            let scale_byte = scales[pair];
+            let db1 = d * (1.0 + 2.0 * (scale_byte & 0x0f) as f32);
+            let db2 = d * (1.0 + 2.0 * (scale_byte >> 4) as f32);
+            for sub in 0..2 {
+                let db = if sub == 0 { db1 } else { db2 };
+                let qh_byte = qh[2 * pair + sub] as usize;
+                let qs_base = pair * 16 + sub * 8;
+                let signs_base = pair * 8 + sub * 4;
+                for l in 0..4 {
+                    // 9-bit grid index: qs byte gives bits 0..8, qh bit 2l (or 2l+1) gives bit 8.
+                    let grid1_idx = qs[qs_base + 2 * l] as usize | ((qh_byte << (8 - 2 * l)) & 256);
+                    let grid2_idx =
+                        qs[qs_base + 2 * l + 1] as usize | ((qh_byte << (7 - 2 * l)) & 256);
+                    let grid1 = IQ3S_GRID[grid1_idx].to_le_bytes();
+                    let grid2 = IQ3S_GRID[grid2_idx].to_le_bytes();
+                    let s = signs[signs_base + l];
+                    for j in 0..4 {
+                        out[y + j] =
+                            db * grid1[j] as f32 * if s & (1 << j) != 0 { -1.0 } else { 1.0 };
+                        out[y + 4 + j] =
+                            db * grid2[j] as f32 * if s & (1 << (j + 4)) != 0 { -1.0 } else { 1.0 };
+                    }
+                    y += 8;
+                }
+            }
         }
     }
     Ok(())
@@ -556,6 +607,7 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
         DType::Q4_0 => dequantize_q4_0_row(src, dst),
         DType::IQ3_XXS | DType::IQ4_NL => dequantize_iq_row(dtype, src, dst),
+        DType::IQ3_S => dequantize_iq3_s_row(src, dst),
         DType::IQ4_XS => dequantize_iq4_xs_row(src, dst),
         DType::Q5_0 => dequantize_q5_0_row(src, dst),
         DType::Q5_1 => dequantize_q5_1_row(src, dst),

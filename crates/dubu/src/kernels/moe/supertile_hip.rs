@@ -285,6 +285,61 @@ pub fn select_supertile_regime(m: usize) -> SupertileRegime {
     }
 }
 
+/// Opt-in Stream-K regime selection for a super-tile stage pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub struct SupertileStreamkRoute {
+    /// Use the flat 16x64 Stream-K stage1 kernel (small-M regime).
+    pub stage1_flat: bool,
+    /// Use the 64x128 LDS Stream-K stage2 kernel (large-M regime).
+    pub stage2_lds: bool,
+}
+
+/// Pure host routing for level-4 Stream-K opt-in.
+///
+/// NemoChonk has a single ungated U3 stage1 (no flat Stream-K kernel), so
+/// `has_stage1_gate_up` is false and it only uses Stream-K on UProg24 stage2.
+/// Qwen4 provides UProg24 gate/up stage1 and supports both regimes.
+#[allow(dead_code)]
+pub fn select_supertile_streamk_route(
+    level: u8,
+    streamk: bool,
+    batch: usize,
+    has_stage1_gate_up: bool,
+    has_stage2_uprog24_down: bool,
+) -> SupertileStreamkRoute {
+    if level < 4 || !streamk {
+        return SupertileStreamkRoute::default();
+    }
+    match select_supertile_regime(batch) {
+        SupertileRegime::Flat16x64StreamK { .. } => SupertileStreamkRoute {
+            stage1_flat: has_stage1_gate_up,
+            stage2_lds: false,
+        },
+        SupertileRegime::Lds64x128 => SupertileStreamkRoute {
+            stage1_flat: false,
+            stage2_lds: has_stage2_uprog24_down,
+        },
+    }
+}
+
+/// Pure shape eligibility shared by device-gated super-tile dispatch and tests.
+#[allow(dead_code)]
+pub fn supertile_shape_eligible(
+    batch: usize,
+    h: usize,
+    d_ff: usize,
+    k_used: usize,
+    n_experts: usize,
+    min_batch: usize,
+) -> bool {
+    batch >= min_batch
+        && k_used > 0
+        && (1..=512).contains(&n_experts)
+        && h.is_multiple_of(128)
+        && d_ff.is_multiple_of(128)
+}
+
 /// MoE WMMA K-block width.
 #[allow(dead_code)]
 pub const MOE_BK: usize = 64;
@@ -414,11 +469,14 @@ fn supertile_eligible(
 ) -> bool {
     dev.supports_cmma_f16_f32
         && dev.profile.plane_dim == 32
-        && batch >= qwen4_supertile_min_batch()
-        && k_used > 0
-        && (1..=512).contains(&n_experts)
-        && h.is_multiple_of(128)
-        && d_ff.is_multiple_of(128)
+        && supertile_shape_eligible(
+            batch,
+            h,
+            d_ff,
+            k_used,
+            n_experts,
+            qwen4_supertile_min_batch(),
+        )
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -1884,7 +1942,8 @@ fn nemochonk_dq3_dq4_supertile_impl(
     limit: f32,
 ) -> bool {
     use crate::kernels::hiprtc;
-    if qwen4_supertile_level() == 0
+    let level = qwen4_supertile_level();
+    if level == 0
         || dev.recipe_rq_wmma_policy() == crate::core::RqWmmaPolicy::Fp16Only
         || std::env::var_os("DUBU_DEV_NO_I8_RQ_WMMA").is_some()
     {
@@ -1920,6 +1979,10 @@ fn nemochonk_dq3_dq4_supertile_impl(
     let dn_bp_stride = h.div_ceil(4) * 4 * (d_ff / 32) * 2;
     let dn_b1_stride = 4 * dn_sc_stride;
     let dn_b2_stride = 8 * dn_sc_stride;
+    let streamk =
+        select_supertile_streamk_route(level, moe_streamk_enabled(), batch, false, !down_is_u3);
+    let use_lds_streamk = streamk.stage2_lds && !down_is_u3;
+    let stage2_grid_tiles = supertile_stage_grid_tiles(dev, h / 128, max_super);
 
     if !hiprtc::try_moe_supertile_build(
         dev,
@@ -2006,7 +2069,27 @@ fn nemochonk_dq3_dq4_supertile_impl(
                 dn_b2_stride,
                 dn_b1_stride,
                 dn_sc_stride,
-                supertile_stage_grid_tiles(dev, h / 128, max_super),
+                stage2_grid_tiles,
+                use_atomic,
+            )
+        } else if use_lds_streamk {
+            streamk_launch::launch_stage2_lds(
+                dev,
+                down_a,
+                down_b,
+                down_sc,
+                aq,
+                as_,
+                super_meta,
+                super_count,
+                top_w,
+                dst,
+                h,
+                d_ff,
+                k_used,
+                dn_bp_stride,
+                dn_sc_stride,
+                stage2_grid_tiles,
                 use_atomic,
             )
         } else {
@@ -2027,7 +2110,7 @@ fn nemochonk_dq3_dq4_supertile_impl(
                 h / 128,
                 dn_bp_stride,
                 dn_sc_stride,
-                supertile_stage_grid_tiles(dev, h / 128, max_super),
+                stage2_grid_tiles,
                 use_atomic,
             )
         }
@@ -2223,6 +2306,42 @@ mod supertile_streamk_tests {
         // Guard math must never permit reading past end_k even with saturating near usize::MAX.
         let huge = usize::MAX;
         assert!(!macro_prefetch_in_bounds(huge, huge, MOE_BK, MOE_BK_STEP));
+    }
+
+    #[test]
+    fn supertile_streamk_route_widens_nemochonk_and_gates_legacy_fallback() {
+        // Shape eligibility requires 128-aligned H/d_ff, k>0, 1..=512 experts.
+        assert!(supertile_shape_eligible(512, 512, 512, 8, 256, 128));
+        assert!(!supertile_shape_eligible(64, 512, 512, 8, 256, 128));
+        assert!(!supertile_shape_eligible(512, 96, 512, 8, 256, 128));
+        assert!(!supertile_shape_eligible(512, 512, 96, 8, 256, 128));
+        assert!(!supertile_shape_eligible(512, 512, 512, 0, 256, 128));
+        assert!(!supertile_shape_eligible(512, 512, 512, 8, 0, 128));
+        assert!(!supertile_shape_eligible(512, 512, 512, 8, 513, 128));
+
+        // Qwen4 UProg24 gate/up: flat Stream-K for small-M, LDS Stream-K for large-M.
+        let q_small = select_supertile_streamk_route(4, true, 8, true, true);
+        assert!(q_small.stage1_flat && !q_small.stage2_lds);
+        let q_large = select_supertile_streamk_route(4, true, 512, true, true);
+        assert!(!q_large.stage1_flat && q_large.stage2_lds);
+
+        // NemoChonk ungated U3 stage1: only UProg24 down uses LDS Stream-K at large-M.
+        let n_large = select_supertile_streamk_route(4, true, 512, false, true);
+        assert!(!n_large.stage1_flat && n_large.stage2_lds);
+        let n_u3_down = select_supertile_streamk_route(4, true, 512, false, false);
+        assert_eq!(n_u3_down, SupertileStreamkRoute::default());
+        let n_small = select_supertile_streamk_route(4, true, 8, false, true);
+        assert_eq!(n_small, SupertileStreamkRoute::default());
+
+        // Opt-in gates: DUBU_MOE_STREAMK off or level < 4 keeps legacy kernels.
+        assert_eq!(
+            select_supertile_streamk_route(4, false, 512, true, true),
+            SupertileStreamkRoute::default()
+        );
+        assert_eq!(
+            select_supertile_streamk_route(3, true, 512, true, true),
+            SupertileStreamkRoute::default()
+        );
     }
 
     #[test]
