@@ -665,6 +665,10 @@ pub fn dequantize_w4_symmetric_per_row(
                 *dst = (q as f32) * scale;
             }
         });
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "W4 dequantization overflowed to non-finite values"
+    );
     Ok(out)
 }
 
@@ -707,6 +711,14 @@ fn add_low_rank_f16_product(
         "low-rank R length {} != rank({rank}) * cols({cols})",
         r_f16.len()
     );
+    ensure!(
+        l_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant L factor contains NaN/Inf"
+    );
+    ensure!(
+        r_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant R factor contains NaN/Inf"
+    );
     out.par_chunks_mut(cols)
         .enumerate()
         .try_for_each(|(i, out_row)| -> Result<()> {
@@ -723,11 +735,28 @@ fn add_low_rank_f16_product(
             }
             Ok(())
         })?;
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "low-rank reconstruction overflowed to non-finite values"
+    );
     Ok(())
 }
 
 /// Reconstruct `L_f16 * R_f16 + dequant_w4(packed_q)` for a quantized SVDQuant tensor.
 pub fn reconstruct_svdquant_w4a4(result: &SvdQuantW4A4Result) -> Result<Vec<f32>> {
+    validate_svdquant_rank(result.rank)?;
+    ensure!(
+        result.scales.iter().all(|s| s.is_finite()),
+        "SVDQuant scales contain NaN/Inf"
+    );
+    ensure!(
+        result.l_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant L factor contains NaN/Inf"
+    );
+    ensure!(
+        result.r_f16.iter().all(|v| v.to_f32().is_finite()),
+        "SVDQuant R factor contains NaN/Inf"
+    );
     let mut out = dequantize_w4_symmetric_per_row(
         &result.packed_q,
         &result.scales,
@@ -742,6 +771,10 @@ pub fn reconstruct_svdquant_w4a4(result: &SvdQuantW4A4Result) -> Result<Vec<f32>
         result.rank,
         &mut out,
     )?;
+    ensure!(
+        out.iter().all(|v| v.is_finite()),
+        "SVDQuant reconstruction contains non-finite values"
+    );
     Ok(out)
 }
 
@@ -1258,8 +1291,16 @@ fn decode_to_f32(dtype: &str, bytes: &[u8], name: &str) -> Result<Vec<f32>> {
     }
 }
 
+fn validate_media_quant_config(cfg: &MediaQuantConfig) -> Result<()> {
+    if let MediaQuantFormat::SvdQuantW4A4 { rank } = cfg.format {
+        validate_svdquant_rank(rank)?;
+    }
+    Ok(())
+}
+
 /// Analyze a single `.safetensors` DiT or text-encoder file without writing output.
 pub fn analyze_media_safetensors(input: &Path, cfg: &MediaQuantConfig) -> Result<MediaQuantPlan> {
+    validate_media_quant_config(cfg)?;
     let (_data_base, _meta, entries) = read_single_safetensors_header(input)?;
     let mut quantized_tensors = 0usize;
     let mut preserved_tensors = 0usize;
@@ -1387,6 +1428,7 @@ pub fn quantize_media_safetensors(
     output: &Path,
     cfg: &MediaQuantConfig,
 ) -> Result<MediaQuantReport> {
+    validate_media_quant_config(cfg)?;
     let input_bytes = std::fs::metadata(input)
         .with_context(|| format!("stat {}", input.display()))?
         .len();
@@ -2354,6 +2396,83 @@ mod tests {
     }
 
     #[test]
+    fn svdquant_entrypoints_reject_invalid_direct_rank_before_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_path = tmp.path().join("invalid_rank_input.safetensors");
+        let out_path = tmp.path().join("invalid_rank_output.safetensors");
+        let payload = vec![0u8; 16 * 16 * 4];
+        let hdr = serde_json::to_vec(&json!({
+            "__metadata__": { "format": "pt" },
+            "blocks.0.attn.to_q.weight": {
+                "dtype": "F32",
+                "shape": [16, 16],
+                "data_offsets": [0, payload.len()]
+            }
+        }))
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hdr);
+        raw.extend_from_slice(&payload);
+        std::fs::write(&in_path, &raw).unwrap();
+
+        let cfg = MediaQuantConfig {
+            format: MediaQuantFormat::SvdQuantW4A4 { rank: 8 },
+            min_elements: 16,
+            min_dim: 16,
+            write_receipt: true,
+        };
+        assert!(analyze_media_safetensors(&in_path, &cfg).is_err());
+        let err = quantize_media_safetensors(&in_path, &out_path, &cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid SVDQuant rank"),
+            "unexpected error: {err}"
+        );
+        assert!(!out_path.exists());
+        assert!(!out_path.with_extension("receipt.json").exists());
+        assert!(!out_path.with_extension("safetensors.tmp").exists());
+    }
+
+    #[test]
+    fn svdquant_reconstruction_rejects_non_finite_factors_and_overflow() {
+        let w = lcg_gaussianish(8 * 16, 99);
+        let base = quantize_svdquant_w4a4(&w, 8, 16, 16).unwrap();
+        assert!(
+            reconstruct_svdquant_w4a4(&base)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+
+        let mut nan_l = base.clone();
+        nan_l.l_f16[0] = f16::from_f32(f32::NAN);
+        assert!(reconstruct_svdquant_w4a4(&nan_l).is_err());
+        let mut inf_l = base.clone();
+        inf_l.l_f16[3] = f16::from_f32(f32::INFINITY);
+        assert!(reconstruct_svdquant_w4a4(&inf_l).is_err());
+        let mut nan_r = base.clone();
+        nan_r.r_f16[1] = f16::from_f32(f32::NAN);
+        assert!(reconstruct_svdquant_w4a4(&nan_r).is_err());
+        let mut inf_r = base.clone();
+        inf_r.r_f16[2] = f16::from_f32(f32::INFINITY);
+        assert!(reconstruct_svdquant_w4a4(&inf_r).is_err());
+        let mut nan_scale = base.clone();
+        nan_scale.scales[0] = f32::NAN;
+        assert!(reconstruct_svdquant_w4a4(&nan_scale).is_err());
+        let mut inf_scale = base.clone();
+        inf_scale.scales[0] = f32::INFINITY;
+        assert!(reconstruct_svdquant_w4a4(&inf_scale).is_err());
+
+        let mut overflow = base.clone();
+        for b in overflow.packed_q[..overflow.packed_cols].iter_mut() {
+            *b = 0x77;
+        }
+        overflow.scales[0] = f32::MAX;
+        assert!(overflow.scales[0].is_finite());
+        assert!(reconstruct_svdquant_w4a4(&overflow).is_err());
+    }
+
+    #[test]
     fn svdquant_safetensors_roundtrip_emits_metadata_and_receipt() {
         let tmp = tempfile::tempdir().unwrap();
         let in_path = tmp.path().join("mini_dit_bf16.safetensors");
@@ -2423,7 +2542,11 @@ mod tests {
         assert!(receipt_path.is_file());
         let receipt_val: Value =
             serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
-        assert_eq!(receipt_val["output_sha256"], rep.output_sha256);
+        let disk_bytes = std::fs::read(&out_path).unwrap();
+        let disk_sha256 = hex::encode(Sha256::digest(&disk_bytes));
+        assert_eq!(disk_sha256, rep.output_sha256);
+        assert_eq!(disk_sha256, receipt_val["output_sha256"].as_str().unwrap());
+        assert_eq!(disk_bytes.len() as u64, rep.output_bytes);
         assert_eq!(receipt_val["format"], "svdquant-w4a4-r16");
         assert!(
             (receipt_val["aggregate_psnr_db"].as_f64().unwrap() - rep.aggregate_psnr_db).abs()
@@ -2485,5 +2608,73 @@ mod tests {
         // Packed low-rank factors decode as finite FP16 values.
         assert_eq!(svd_l.end - svd_l.start, 128 * 16 * 2);
         assert_eq!(svd_r.end - svd_r.start, 16 * 256 * 2);
+
+        let read_entry = |e: &InputTensorEntry| -> Vec<u8> {
+            let mut f = File::open(&out_path).unwrap();
+            f.seek(SeekFrom::Start(base + e.start as u64)).unwrap();
+            let mut buf = vec![0u8; e.end - e.start];
+            f.read_exact(&mut buf).unwrap();
+            buf
+        };
+        let packed_q = read_entry(w);
+        let scale_bytes = read_entry(ws);
+        let l_bytes = read_entry(svd_l);
+        let r_bytes = read_entry(svd_r);
+        assert_eq!(packed_q.len(), 128 * 128);
+        assert_eq!(scale_bytes.len(), 128 * 4);
+        assert_eq!(l_bytes.len(), 128 * 16 * 2);
+        assert_eq!(r_bytes.len(), 16 * 256 * 2);
+        let scales: Vec<f32> = scale_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let l_f16: Vec<f16> = l_bytes
+            .chunks_exact(2)
+            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let r_f16: Vec<f16> = r_bytes
+            .chunks_exact(2)
+            .map(|c| f16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let disk_result = SvdQuantW4A4Result {
+            rows: 128,
+            cols: 256,
+            rank: 16,
+            packed_cols: 128,
+            packed_q,
+            scales,
+            l_f16,
+            r_f16,
+            psnr_db: 0.0,
+            sqnr_db: 0.0,
+            max_abs_err: 0.0,
+        };
+        let reconstructed = reconstruct_svdquant_w4a4(&disk_result).unwrap();
+        assert_eq!(reconstructed.len(), 128 * 256);
+        assert!(reconstructed.iter().all(|v| v.is_finite()));
+        let reference: Vec<f32> = linear_bf16
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        let (psnr_db, sqnr_db, max_abs_err) =
+            distortion_metrics(&reference, &reconstructed).unwrap();
+        assert!(psnr_db.is_finite() && sqnr_db.is_finite());
+        assert!(
+            (receipt_val["aggregate_psnr_db"].as_f64().unwrap() - psnr_db).abs() < 1e-9,
+            "receipt PSNR mismatch: {} vs {psnr_db}",
+            receipt_val["aggregate_psnr_db"]
+        );
+        assert!(
+            (receipt_val["aggregate_sqnr_db"].as_f64().unwrap() - sqnr_db).abs() < 1e-9,
+            "receipt SQNR mismatch: {} vs {sqnr_db}",
+            receipt_val["aggregate_sqnr_db"]
+        );
+        assert_eq!(
+            receipt_val["max_abs_err"].as_f64().unwrap() as f32,
+            max_abs_err
+        );
+        let sample = &receipt_val["sample_tensors"][0];
+        assert!((sample["psnr_db"].as_f64().unwrap() - psnr_db).abs() < 1e-9);
+        assert!((sample["sqnr_db"].as_f64().unwrap() - sqnr_db).abs() < 1e-9);
     }
 }

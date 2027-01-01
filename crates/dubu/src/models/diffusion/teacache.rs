@@ -433,22 +433,12 @@ impl TaylorSeerForecaster {
     }
 
     /// Extrapolate the feature vector at `target_step`, or return `None` when a full
-    /// evaluation is required.
+    /// evaluation is required. Honors [`TaylorSeerForecaster::should_forecast`].
     pub fn forecast(&self, target_step: usize) -> Option<Vec<f32>> {
-        if !self.is_enabled() {
-            return None;
-        }
-        let need = self.config.order.checked_add(1)?;
-        if self.history.len() < need {
+        if !self.should_forecast(target_step) {
             return None;
         }
         let last = self.history.back()?;
-        if target_step < last.step {
-            return None;
-        }
-        if target_step == last.step {
-            return Some(last.feature.clone());
-        }
         let n = last.feature.len();
         if n == 0 {
             return Some(Vec::new());
@@ -529,6 +519,9 @@ impl TaylorSeerForecaster {
 
     /// Write a forecast into `out`, returning `Ok(false)` when a full evaluation is needed.
     pub fn forecast_into(&self, target_step: usize, out: &mut [f32]) -> Result<bool> {
+        if !self.should_forecast(target_step) {
+            return Ok(false);
+        }
         match self.forecast(target_step) {
             Some(feature) => {
                 ensure!(
@@ -1128,5 +1121,28 @@ mod tests {
         huge.record(0, &[f32::MAX * 0.5]).unwrap();
         huge.record(1, &[f32::MAX * 0.75]).unwrap();
         assert!(huge.forecast(4).is_none());
+    }
+
+    #[test]
+    fn taylor_seer_forecast_enforces_should_forecast_gate() {
+        let cfg = TaylorSeerConfig {
+            order: 1,
+            warmup_steps: 0,
+            forecast_interval: 2,
+            total_steps: 10,
+            min_steps_to_enable: 5,
+        };
+        let mut fc = TaylorSeerForecaster::new(cfg);
+        fc.record(0, &[0.0]).unwrap();
+        fc.record(1, &[1.0]).unwrap();
+        assert!(!fc.should_forecast(4));
+        assert!(fc.forecast(4).is_none());
+        let mut out = [0.0f32; 1];
+        assert!(!fc.forecast_into(4, &mut out).unwrap());
+        assert_eq!(out[0], 0.0);
+
+        assert!(fc.should_forecast(2));
+        let pred = fc.forecast(2).unwrap();
+        assert!((pred[0] - 2.0).abs() < 1e-6);
     }
 }

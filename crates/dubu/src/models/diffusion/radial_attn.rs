@@ -204,7 +204,7 @@ impl RadialAttnMask {
                 break;
             }
             let radius = if config.decay_factor == 2.0 {
-                1usize.checked_shl(band as u32).unwrap_or(max_distance)
+                (1usize.checked_shl(band as u32).unwrap_or(max_distance)).min(max_distance)
             } else {
                 let raw = (config.decay_factor as f64).powi(band as i32).round();
                 if !raw.is_finite() || raw < 1.0 {
@@ -475,6 +475,25 @@ mod tests {
         );
         assert_eq!(d4.ring_distances(), &[2, 4, 8]);
         assert!(d64.theoretical_speedup() > 10.0);
+    }
+
+    #[test]
+    fn dyadic_ring_distances_are_bounded_by_max_distance() {
+        let cfg = RadialAttnConfig::new(6, 64)
+            .with_block_size(64)
+            .with_local_window_blocks(1)
+            .with_num_bands(4)
+            .with_protect_first_frame(false);
+        let mask = RadialAttnMask::generate(&cfg).unwrap();
+        assert_eq!(mask.num_blocks(), 6);
+        let max_distance = mask.num_blocks() - 1;
+        assert_eq!(max_distance, 5);
+        assert!(
+            mask.ring_distances().iter().all(|&d| d <= max_distance),
+            "ring distances {:?} exceed max_distance {max_distance}",
+            mask.ring_distances()
+        );
+        assert_eq!(mask.ring_distances(), &[2, 4, 5]);
     }
 
     #[test]
