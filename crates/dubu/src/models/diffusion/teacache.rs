@@ -1598,7 +1598,7 @@ mod tests {
         let zeros_g = dref.create_f32(&zeros);
         for (k, &step) in [0usize, 2, 5].iter().enumerate() {
             assert_eq!(gpu.decide(step, 8, &fp(k)), TeaCacheDecision::Compute);
-            let out_g = dref.create_f32(&vec![r(step); 16]);
+            let out_g = dref.create_f32(&[r(step); 16]);
             gpu.store_residual_gpu(dref, &out_g, &zeros_g, 16);
         }
         assert_eq!(gpu.decide(7, 8, &fp(2)), TeaCacheDecision::ReuseCached);

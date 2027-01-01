@@ -117,8 +117,8 @@ mod tests {
         let mut out = [0.0f32; BLOCK_ELEMS];
         dequantize_row(DType::IQ3_S, &block, &mut out).unwrap();
         let expected = [7.0f32, 5.0, 9.0, 5.0];
-        for chunk in out.chunks_exact(4) {
-            assert_eq!(chunk, expected);
+        for chunk in out.as_chunks::<4>().0 {
+            assert_eq!(chunk, &expected);
         }
     }
 
