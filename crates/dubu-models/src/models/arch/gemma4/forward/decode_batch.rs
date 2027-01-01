@@ -7,13 +7,7 @@ use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use dubu_kernels::kernels::{Device, GpuBuffer};
 use dubu_kv::kv::{PagedKvCache, SequenceKv};
 
-/// Per-step batched multi-slot KV metadata (`B <= MAX_SPEC_VERIFY_K`).
-pub struct BatchedDecodeInfo<'a> {
-    pub block_tables: &'a GpuBuffer,
-    pub positions: &'a GpuBuffer,
-    pub seq_lens: &'a GpuBuffer,
-    pub max_blocks: usize,
-}
+pub use crate::models::model::BatchedDecodeInfo;
 #[allow(clippy::too_many_arguments)]
 pub fn gpu_forward_gemma4_verify_last_k_into_scratch(
     dev: &Device,

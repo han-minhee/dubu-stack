@@ -25,6 +25,54 @@ cuda = ["dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "dubu-models/cuda
 cpu = ["dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-models/cpu", "dubu-engine/cpu", "dubu-bench/cpu"]
 usb4-rdma = ["dubu-dist/usb4-rdma", "dubu-models/usb4-rdma", "dubu-engine/usb4-rdma", "dubu-bench/usb4-rdma"]
 
+model-qwen4 = ["dubu-models/model-qwen4", "dubu-engine/model-qwen4", "dubu-bench/model-qwen4"]
+model-gemma4 = ["dubu-models/model-gemma4", "dubu-engine/model-gemma4", "dubu-bench/model-gemma4"]
+model-deepseek41 = ["dubu-models/model-deepseek41", "dubu-engine/model-deepseek41", "dubu-bench/model-deepseek41"]
+model-inkling2 = ["dubu-models/model-inkling2", "dubu-engine/model-inkling2", "dubu-bench/model-inkling2"]
+model-minimax-m3 = ["dubu-models/model-minimax-m3", "dubu-engine/model-minimax-m3", "dubu-bench/model-minimax-m3"]
+model-hy4-flash = ["dubu-models/model-hy4-flash", "dubu-engine/model-hy4-flash", "dubu-bench/model-hy4-flash"]
+model-ernie55 = ["dubu-models/model-ernie55", "dubu-engine/model-ernie55", "dubu-bench/model-ernie55"]
+model-nemochonk = ["dubu-models/model-nemochonk", "dubu-engine/model-nemochonk", "dubu-bench/model-nemochonk"]
+model-muse-glimmer = ["dubu-models/model-muse-glimmer", "dubu-engine/model-muse-glimmer", "dubu-bench/model-muse-glimmer"]
+model-ling3 = ["dubu-models/model-ling3", "dubu-engine/model-ling3", "dubu-bench/model-ling3"]
+models-frontier = [
+    "model-qwen4",
+    "model-gemma4",
+    "model-deepseek41",
+    "model-inkling2",
+    "model-minimax-m3",
+    "model-hy4-flash",
+    "model-ernie55",
+    "model-nemochonk",
+    "model-muse-glimmer",
+    "model-ling3",
+]
+diffusion-core = ["dubu-models/diffusion-core", "dubu-engine/diffusion-core", "dubu-bench/diffusion-core"]
+model-flux3 = ["diffusion-core", "dubu-models/model-flux3", "dubu-engine/model-flux3", "dubu-bench/model-flux3"]
+model-krea2 = ["diffusion-core", "dubu-models/model-krea2", "dubu-engine/model-krea2", "dubu-bench/model-krea2"]
+model-magi2 = ["diffusion-core", "dubu-models/model-magi2", "dubu-engine/model-magi2", "dubu-bench/model-magi2"]
+model-minimax-h3 = ["diffusion-core", "dubu-models/model-minimax-h3", "dubu-engine/model-minimax-h3", "dubu-bench/model-minimax-h3"]
+model-dreamlite2 = ["diffusion-core", "dubu-models/model-dreamlite2", "dubu-engine/model-dreamlite2", "dubu-bench/model-dreamlite2"]
+diffusion = [
+    "model-flux3",
+    "model-krea2",
+    "model-magi2",
+    "model-minimax-h3",
+    "model-dreamlite2",
+]
+audio-core = ["diffusion-core", "dubu-models/audio-core", "dubu-engine/audio-core", "dubu-bench/audio-core"]
+model-tinyasr = ["audio-core", "dubu-models/model-tinyasr", "dubu-engine/model-tinyasr", "dubu-bench/model-tinyasr"]
+model-groova-music = ["audio-core", "dubu-models/model-groova-music", "dubu-engine/model-groova-music", "dubu-bench/model-groova-music"]
+model-llada3-live = ["audio-core", "dubu-models/model-llada3-live", "dubu-engine/model-llada3-live", "dubu-bench/model-llada3-live"]
+model-drama3 = ["audio-core", "dubu-models/model-drama3", "dubu-engine/model-drama3", "dubu-bench/model-drama3"]
+audio = [
+    "model-tinyasr",
+    "model-groova-music",
+    "model-llada3-live",
+    "model-drama3",
+]
+models-all = ["models-frontier", "diffusion", "audio"]
+
 [dependencies]
 dubu-core.workspace = true
 dubu-tokenizer.workspace = true

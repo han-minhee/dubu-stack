@@ -24,7 +24,7 @@ impl TransformerModel {
         scratch: &mut ExecutionScratch,
         ctrl: &mut ScopedRunControl<'_>,
         verify_all_tokens: bool,
-        batched_decode: Option<&crate::models::arch::gemma4::BatchedDecodeInfo<'_>>,
+        batched_decode: Option<&crate::models::model::BatchedDecodeInfo<'_>>,
         lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<()> {
         let _q4k_model = Q4kPrefillModelGuard::enter(Q4kPrefillModel::from_gemma4(

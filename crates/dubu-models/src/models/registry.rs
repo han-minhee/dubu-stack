@@ -69,10 +69,11 @@ impl ModelFamilyRegistry {
         Self::default()
     }
 
-    /// Create a registry pre-populated with all built-in `dubu-stack` model families.
+    /// Create a registry pre-populated with all compiled-in `dubu-stack` model families.
     pub fn builtin() -> Self {
         let mut reg = Self::new();
         let llm = ModelCapabilityFlags::llm_default();
+        #[cfg(any(feature = "model-qwen4", feature = "model-deepseek41"))]
         let llm_mtp = ModelCapabilityFlags {
             mtp_spec: true,
             ..llm
@@ -83,32 +84,44 @@ impl ModelFamilyRegistry {
             ("qwen3", &[], "Qwen 3", llm),
             ("qwen3_moe", &["qwen3moe"], "Qwen 3 MoE", llm),
             ("mixtral", &[], "Mixtral", llm),
+            #[cfg(feature = "model-qwen4")]
             ("qwen4", &["qwen4_moe", "qwen4-35b-a3b"], "Qwen 4", llm_mtp),
+            #[cfg(feature = "model-gemma4")]
             ("gemma4", &["gemma-4", "gemma4-31b"], "Gemma 4", llm),
+            #[cfg(feature = "model-deepseek41")]
             (
                 "deepseek_v41",
                 &["deepseek41", "deepseek-v4.1-flash"],
                 "DeepSeek V4.1 Flash",
                 llm_mtp,
             ),
+            #[cfg(feature = "model-inkling2")]
             ("inkling2", &["inkling2_loop"], "Inkling 2", llm),
+            #[cfg(feature = "model-minimax-m3")]
             ("minimax_m3", &["minimax-m3"], "MiniMax M3", llm),
+            #[cfg(feature = "model-hy4-flash")]
             ("hy4_flash", &["hy4-flash"], "HY4 Flash", llm),
+            #[cfg(feature = "model-ernie55")]
             ("ernie55", &["ernie-5.5"], "ERNIE 5.5", llm),
+            #[cfg(feature = "model-nemochonk")]
             (
                 "nemochonk",
                 &["mistral5_nemochonk", "mistral-5-nano"],
                 "NemoChonk",
                 llm,
             ),
+            #[cfg(feature = "model-muse-glimmer")]
             ("muse_glimmer", &["muse-glimmer"], "Muse Glimmer", llm),
+            #[cfg(feature = "model-ling3")]
             ("ling3", &["ling-3", "ling-3-3-flash"], "Ling 3", llm),
+            #[cfg(feature = "model-llada3-live")]
             (
                 "llada3_live",
                 &["llada3-live", "llada_live", "llada3_live_text"],
                 "LLaDA 3.0 Live",
                 ModelCapabilityFlags { audio: true, ..llm },
             ),
+            #[cfg(feature = "model-drama3")]
             (
                 "fish_omni",
                 &["drama3", "drama-3", "fish_omni_text"],
@@ -124,47 +137,62 @@ impl ModelFamilyRegistry {
                 capabilities: caps,
             });
         }
-        let diff = ModelCapabilityFlags::diffusion_default();
-        for &(id, aliases, name) in &[
-            (
-                "flux3_klein",
-                &["flux3", "flux.3-klein"][..],
-                "FLUX.3 Klein",
-            ),
-            ("krea2_turbo", &["krea2"][..], "Krea 2 Turbo"),
-            ("magi2", &["magi-2"][..], "MAGI-2"),
-            ("minimax_h3", &["minimax-h3"][..], "MiniMax H3"),
-            (
-                "dreamlite2",
-                &["dreamlite-2", "dreamlite2-mobile"][..],
-                "DreamLite2",
-            ),
-        ] {
-            reg.register(ModelFamilySpec {
-                canonical_id: id.to_owned(),
-                aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
-                display_name: name.to_owned(),
-                capabilities: diff,
-            });
+        #[cfg(feature = "diffusion-core")]
+        {
+            let diff = ModelCapabilityFlags::diffusion_default();
+            let builtins_diff: &[(&str, &[&str], &str)] = &[
+                #[cfg(feature = "model-flux3")]
+                (
+                    "flux3_klein",
+                    &["flux3", "flux.3-klein"][..],
+                    "FLUX.3 Klein",
+                ),
+                #[cfg(feature = "model-krea2")]
+                ("krea2_turbo", &["krea2"][..], "Krea 2 Turbo"),
+                #[cfg(feature = "model-magi2")]
+                ("magi2", &["magi-2"][..], "MAGI-2"),
+                #[cfg(feature = "model-minimax-h3")]
+                ("minimax_h3", &["minimax-h3"][..], "MiniMax H3"),
+                #[cfg(feature = "model-dreamlite2")]
+                (
+                    "dreamlite2",
+                    &["dreamlite-2", "dreamlite2-mobile"][..],
+                    "DreamLite2",
+                ),
+            ];
+            for &(id, aliases, name) in builtins_diff {
+                reg.register(ModelFamilySpec {
+                    canonical_id: id.to_owned(),
+                    aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+                    display_name: name.to_owned(),
+                    capabilities: diff,
+                });
+            }
         }
-        let audio = ModelCapabilityFlags {
-            audio: true,
-            ..ModelCapabilityFlags::default()
-        };
-        for &(id, aliases, name) in &[
-            ("tinyasr", &["tiny-asr"][..], "TinyASR"),
-            (
-                "groova_music",
-                &["groova", "groova-music"][..],
-                "GroovaMusic",
-            ),
-        ] {
-            reg.register(ModelFamilySpec {
-                canonical_id: id.to_owned(),
-                aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
-                display_name: name.to_owned(),
-                capabilities: audio,
-            });
+        #[cfg(feature = "audio-core")]
+        {
+            let audio = ModelCapabilityFlags {
+                audio: true,
+                ..ModelCapabilityFlags::default()
+            };
+            let builtins_audio: &[(&str, &[&str], &str)] = &[
+                #[cfg(feature = "model-tinyasr")]
+                ("tinyasr", &["tiny-asr"][..], "TinyASR"),
+                #[cfg(feature = "model-groova-music")]
+                (
+                    "groova_music",
+                    &["groova", "groova-music"][..],
+                    "GroovaMusic",
+                ),
+            ];
+            for &(id, aliases, name) in builtins_audio {
+                reg.register(ModelFamilySpec {
+                    canonical_id: id.to_owned(),
+                    aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+                    display_name: name.to_owned(),
+                    capabilities: audio,
+                });
+            }
         }
         reg
     }
@@ -204,28 +232,46 @@ mod tests {
     #[test]
     fn builtin_registry_resolves_aliases_and_allows_extensions() {
         let mut reg = ModelFamilyRegistry::builtin();
-        let q4 = reg.find_by_alias("qwen4-35b-a3b").expect("qwen4 alias");
-        assert_eq!(q4.canonical_id, "qwen4");
-        assert!(q4.capabilities.mtp_spec);
-        assert!(q4.capabilities.npu_bridge);
+        assert!(reg.find_by_alias("llama3").is_some());
+        assert!(reg.find_by_alias("qwen3").is_some());
 
-        let h3 = reg.find_by_alias("minimax-h3").expect("minimax-h3 alias");
-        assert!(h3.capabilities.diffusion);
-        assert!(!h3.capabilities.prefix_cache);
-
-        let dl2 = reg.find_by_alias("dreamlite-2").expect("dreamlite2 alias");
-        assert!(dl2.capabilities.diffusion);
-        let ll = reg.find_by_alias("llada3-live").expect("llada3-live alias");
-        assert!(ll.capabilities.audio);
-        let d3 = reg.find_by_alias("drama3").expect("drama3 alias");
-        assert_eq!(d3.canonical_id, "fish_omni");
-        assert!(d3.capabilities.audio);
+        #[cfg(feature = "model-qwen4")]
+        {
+            let q4 = reg.find_by_alias("qwen4-35b-a3b").expect("qwen4 alias");
+            assert_eq!(q4.canonical_id, "qwen4");
+            assert!(q4.capabilities.mtp_spec);
+            assert!(q4.capabilities.npu_bridge);
+        }
+        #[cfg(feature = "model-minimax-h3")]
+        {
+            let h3 = reg.find_by_alias("minimax-h3").expect("minimax-h3 alias");
+            assert!(h3.capabilities.diffusion);
+            assert!(!h3.capabilities.prefix_cache);
+        }
+        #[cfg(feature = "model-dreamlite2")]
+        {
+            let dl2 = reg.find_by_alias("dreamlite-2").expect("dreamlite2 alias");
+            assert!(dl2.capabilities.diffusion);
+        }
+        #[cfg(feature = "model-llada3-live")]
+        {
+            let ll = reg.find_by_alias("llada3-live").expect("llada3-live alias");
+            assert!(ll.capabilities.audio);
+        }
+        #[cfg(feature = "model-drama3")]
+        {
+            let d3 = reg.find_by_alias("drama3").expect("drama3 alias");
+            assert_eq!(d3.canonical_id, "fish_omni");
+            assert!(d3.capabilities.audio);
+        }
+        #[cfg(feature = "model-tinyasr")]
         assert!(
             reg.find_by_alias("tinyasr")
                 .expect("tinyasr")
                 .capabilities
                 .audio
         );
+        #[cfg(feature = "model-groova-music")]
         assert!(
             reg.find_by_alias("groova-music")
                 .expect("groova")

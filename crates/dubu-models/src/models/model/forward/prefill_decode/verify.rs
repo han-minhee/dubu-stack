@@ -10,20 +10,22 @@ use dubu_kv::kv::{PagedKvCache, SequenceKv};
 impl TransformerModel {
     /// Returns whether the loaded model includes an embedded Qwen4 Multi-Token Prediction (MTP) head.
     pub fn has_mtp(&self) -> bool {
-        matches!(
-            &self.weights.variant,
-            ModelWeightsVariant::Qwen4(w) if w.mtp.is_some()
-        ) || matches!(
-            &self.weights.variant,
-            ModelWeightsVariant::Hy4Flash(w) if w.mtp.is_some()
-        )
+        match &self.weights.variant {
+            #[cfg(feature = "model-qwen4")]
+            ModelWeightsVariant::Qwen4(w) => w.mtp.is_some(),
+            #[cfg(feature = "model-hy4-flash")]
+            ModelWeightsVariant::Hy4Flash(w) => w.mtp.is_some(),
+            _ => false,
+        }
     }
 
     /// True when the loaded model supports zero-VRAM self-draft forward steps (e.g. `UProg24` hi-plane
     /// / reduced-topK routing on MiniMax M3 or Qwen 4).
     pub fn supports_self_draft(&self) -> bool {
         match &self.weights.variant {
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => w.supports_self_draft(),
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => w.supports_self_draft(),
             _ => false,
         }
@@ -46,6 +48,7 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::models::arch::minimax_m3::gpu_forward_minimax_m3_draft_into_scratch(
                     &self.dev,
@@ -62,6 +65,7 @@ impl TransformerModel {
                     self.dist.as_ref(),
                 )
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_draft_into_scratch(
                     &self.dev,
@@ -228,6 +232,7 @@ impl TransformerModel {
                     Q4kPrefillSite::lm_head(self.config.n_layers),
                 );
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 crate::models::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist_npu(
                     &self.dev,
@@ -246,6 +251,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_verify_last_k_into_scratch_dist_npu(
                     &self.dev,
@@ -263,6 +269,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::models::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch_npu(
                     &self.dev,
@@ -281,6 +288,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::models::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k_npu(
                     &self.dev,
@@ -299,6 +307,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-inkling2")]
             ModelWeightsVariant::Inkling2(w) => {
                 crate::models::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch_npu(
                     &self.dev,
@@ -317,6 +326,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => {
                 crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -334,6 +344,7 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -351,6 +362,7 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -368,6 +380,7 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => {
                 crate::models::arch::ling3::gpu_forward_ling3_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -385,6 +398,7 @@ impl TransformerModel {
                     verify_k,
                 )?;
             }
+            #[cfg(feature = "model-ernie55")]
             ModelWeightsVariant::Ernie55(_) => {
                 return Err(crate::models::config::ModelError::Unsupported(
                     "multi-position speculative verification not implemented for this architecture"

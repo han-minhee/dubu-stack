@@ -3,10 +3,14 @@
 //! Exposed under `dubu_models::models::audio` and `dubu::research::models::audio`.
 
 pub mod codec_ops;
+#[cfg(feature = "model-drama3")]
 pub mod drama3;
 pub mod dsp;
+#[cfg(feature = "model-groova-music")]
 pub mod groova_music;
+#[cfg(feature = "model-llada3-live")]
 pub mod llada3_live;
+#[cfg(feature = "model-tinyasr")]
 pub mod tinyasr;
 
 pub use codec_ops::{

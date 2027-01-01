@@ -133,13 +133,17 @@ impl<'a, Row> TableColumn<'a, Row> {
 }
 
 pub(crate) fn terminal_width() -> usize {
+    #[cfg(feature = "tui")]
     if std::io::stdout().is_terminal() {
-        crossterm::terminal::size()
+        return crossterm::terminal::size()
             .map(|(w, _)| usize::from(w))
-            .unwrap_or(120)
-    } else {
-        usize::MAX
+            .unwrap_or(120);
     }
+    #[cfg(not(feature = "tui"))]
+    if std::io::stdout().is_terminal() {
+        return 120;
+    }
+    usize::MAX
 }
 
 /// Borderless, two-space-separated table matching Magnitude's layout.

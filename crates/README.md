@@ -40,6 +40,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The embedded router omits admin routes. Pass the router to `axum::serve` on a loopback listener. The caller controls shutdown. Use `Model::stream` with an unbounded Tokio channel for incremental output. Generation blocks the calling thread.
 
-The default backend is `wgpu`. For a specific build disable default features and enable `cpu`, `hip`, `cuda`, `vulkan`, `metal` or `metal-native` consistently across both dependencies. Enable `dubu/research` for `Model::research` and the low-level `dubu::research` modules. See [Extending](docs/extending.md) for adding new model families, optimization passes, or accelerator backends.
+The default backend is `wgpu` with `models-all`. For an embedded or single-target build, disable default features and select one backend plus only the needed model families and subsystems:
+
+```toml
+# Minimal Qwen4 CPU engine
+dubu = { version = "0.1.0", default-features = false, features = ["cpu", "model-qwen4"] }
+dubu-server = { version = "0.1.0", default-features = false, features = ["cpu", "model-qwen4"] }
+```
+
+Available hardware features: `cpu`, `wgpu`, `vulkan`, `metal`, `metal-native`, `hip`, `cuda`, `usb4-rdma`. Available model groups: `model-*` (individual frontier LLMs, diffusion, and audio engines), `models-frontier`, `diffusion`, `audio`, and `models-all`. Optional subsystems: `dubu/research`, `dubu-server/{media,realtime,gateway}`, and `dubu-cli/{tui,serve,cluster,quantize,bench,media}`. See [Extending](docs/extending.md#feature-gated--embedded-builds) for the full matrix.
 
 Install `dubu-cli` for the `dubu` command (headless server + Ops TUI with `Status`, `Models`, `Console`, `System` tabs and `Ctrl+K` palette). Use [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`) for the unified WebUI and coding/media agent. The `xtask` package is for maintainers.

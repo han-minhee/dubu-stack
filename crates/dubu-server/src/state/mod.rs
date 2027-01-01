@@ -374,8 +374,10 @@ pub struct ServerState {
     pub reserve_ram_fraction: Option<f64>,
     pub(crate) api_key: Option<String>,
     pub(crate) admin_key: Option<String>,
+    #[cfg(feature = "media")]
     pub(crate) media_service: Option<Arc<crate::media::MediaService>>,
     pub(crate) media_upstream: Option<crate::supervisor::MediaUpstream>,
+    #[cfg(feature = "media")]
     pub(crate) http_client: reqwest::Client,
     pub(crate) admission_hook: Option<crate::supervisor::AdmissionHook>,
     pub(crate) coordination_file: Option<PathBuf>,
@@ -674,6 +676,7 @@ impl ServerState {
         self
     }
 
+    #[cfg(feature = "media")]
     pub fn with_media_service(mut self, service: Arc<crate::media::MediaService>) -> Self {
         self.media_service = Some(service);
         self
@@ -716,6 +719,7 @@ impl ServerState {
         let coordination_file = stack.admission.coordination_file.clone();
         let suffix_batcher = suffix_batcher_for_stack(&stack);
         let dubu_cfg = stack.clone();
+        #[cfg(feature = "media")]
         let http_client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
@@ -730,8 +734,10 @@ impl ServerState {
             reserve_ram_fraction: stack.engine.reserve_ram_fraction,
             api_key,
             admin_key,
+            #[cfg(feature = "media")]
             media_service: None,
             media_upstream: None,
+            #[cfg(feature = "media")]
             http_client,
             admission_hook: None,
             coordination_file,

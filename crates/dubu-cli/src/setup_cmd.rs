@@ -146,7 +146,7 @@ pub enum ModelsAction {
         /// Staged ComfyUI media model root to verify against models.json
         #[arg(long)]
         media_root: Option<PathBuf>,
-        #[arg(long, default_value = dubu_server::media::DEFAULT_LOCK_PATH)]
+        #[arg(long, default_value = dubu_core::core::media_lock::DEFAULT_LOCK_PATH)]
         lock: PathBuf,
         #[arg(long = "model")]
         models: Vec<String>,
@@ -632,8 +632,8 @@ pub async fn run_models(
             modality,
         } => {
             if media {
-                let lock_data = dubu_server::media::load_lock(std::path::Path::new(
-                    dubu_server::media::DEFAULT_LOCK_PATH,
+                let lock_data = dubu_core::core::media_lock::load_lock(std::path::Path::new(
+                    dubu_core::core::media_lock::DEFAULT_LOCK_PATH,
                 ))?;
                 let mut items: Vec<_> = lock_data
                     .models
@@ -963,42 +963,52 @@ pub async fn run_models(
             modality,
         } => {
             if let Some(mroot) = media_root {
-                let lock_data = dubu_server::media::load_lock(&lock)?;
-                let selected: Vec<String> = if let Some(mod_filter) = modality.as_deref() {
-                    lock_data
-                        .models
-                        .iter()
-                        .filter(|(id, entry)| {
-                            entry.modality_str() == mod_filter
-                                && (models.is_empty() || models.contains(id))
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect()
-                } else {
-                    models
-                };
-                let filter = (!selected.is_empty()).then_some(selected.as_slice());
-                let report = dubu_server::media::verify_model_root(&mroot, &lock_data, filter)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                } else if report.ok {
-                    println!(
-                        "{} Media models verified ({})",
-                        output::status_badge(BadgeLevel::Ok, "OK"),
-                        mroot.display()
-                    );
-                } else {
-                    println!(
-                        "{} {} media artifact verification failure(s) under {}",
-                        output::status_badge(BadgeLevel::Error, "FAIL"),
-                        report.failure_count,
-                        mroot.display()
-                    );
+                #[cfg(all(feature = "serve", feature = "media"))]
+                {
+                    let lock_data = dubu_core::core::media_lock::load_lock(&lock)?;
+                    let selected: Vec<String> = if let Some(mod_filter) = modality.as_deref() {
+                        lock_data
+                            .models
+                            .iter()
+                            .filter(|(id, entry)| {
+                                entry.modality_str() == mod_filter
+                                    && (models.is_empty() || models.contains(id))
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect()
+                    } else {
+                        models
+                    };
+                    let filter = (!selected.is_empty()).then_some(selected.as_slice());
+                    let report = dubu_server::media::verify_model_root(&mroot, &lock_data, filter)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else if report.ok {
+                        println!(
+                            "{} Media models verified ({})",
+                            output::status_badge(BadgeLevel::Ok, "OK"),
+                            mroot.display()
+                        );
+                    } else {
+                        println!(
+                            "{} {} media artifact verification failure(s) under {}",
+                            output::status_badge(BadgeLevel::Error, "FAIL"),
+                            report.failure_count,
+                            mroot.display()
+                        );
+                    }
+                    if !report.ok {
+                        bail!(
+                            "{} media artifact verification failures",
+                            report.failure_count
+                        );
+                    }
                 }
-                if !report.ok {
+                #[cfg(not(all(feature = "serve", feature = "media")))]
+                {
+                    let _ = (mroot, lock, models, modality);
                     bail!(
-                        "{} media artifact verification failures",
-                        report.failure_count
+                        "media root verification requires Cargo features `serve,media`; rebuild with --features serve,media"
                     );
                 }
                 return Ok(());

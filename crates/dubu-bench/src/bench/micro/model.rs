@@ -222,7 +222,10 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
         }
 
         if profile {
-            if engine.model.config.arch == dubu_models::models::ModelArch::MiniMaxM3 {
+            #[cfg(feature = "model-minimax-m3")]
+            let handled_m3 = if engine.model.config.arch
+                == dubu_models::models::ModelArch::MiniMaxM3
+            {
                 let print_m3_profile =
                     |title: &str, p: dubu_models::models::MiniMaxM3DecodeProfile| {
                         println!("\n--- {title} ---");
@@ -309,7 +312,16 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
                 if is_amd_uma && let Some(p) = engine.profile_minimax_m3_prefill(512)? {
                     print_m3_profile("Synced Prefill Operator Profile (512 tok)", p);
                 }
-            } else if engine.model.config.arch == dubu_models::models::ModelArch::Qwen4 {
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "model-minimax-m3"))]
+            let handled_m3 = false;
+            #[cfg(feature = "model-qwen4")]
+            let handled_q4 = if !handled_m3
+                && engine.model.config.arch == dubu_models::models::ModelArch::Qwen4
+            {
                 let print_q4_profile = |title: &str, p: dubu_models::models::Qwen4DecodeProfile| {
                     println!("\n--- {title} ---");
                     println!(
@@ -372,7 +384,17 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
                 if is_amd_uma && let Some(p) = engine.profile_qwen4_prefill(512)? {
                     print_q4_profile("Synced Prefill Operator Profile (512 tok)", p);
                 }
-            } else if engine.model.config.arch == dubu_models::models::ModelArch::Hy4Flash {
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "model-qwen4"))]
+            let handled_q4 = false;
+            #[cfg(feature = "model-hy4-flash")]
+            let handled_hy4 = if !handled_m3
+                && !handled_q4
+                && engine.model.config.arch == dubu_models::models::ModelArch::Hy4Flash
+            {
                 let print_hy4_profile =
                     |title: &str, p: dubu_models::models::Hy4FlashDecodeProfile| {
                         println!("\n--- {title} ---");
@@ -462,11 +484,21 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
                 if is_amd_uma && let Some(p) = engine.profile_hy4_flash_prefill(512)? {
                     print_hy4_profile("Synced Prefill Operator Profile (512 tok)", p);
                 }
-            } else if matches!(
-                engine.model.config.arch,
-                dubu_models::models::ModelArch::MuseGlimmer
-                    | dubu_models::models::ModelArch::NemoChonk
-            ) {
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "model-hy4-flash"))]
+            let handled_hy4 = false;
+            if !handled_m3
+                && !handled_q4
+                && !handled_hy4
+                && matches!(
+                    engine.model.config.arch,
+                    dubu_models::models::ModelArch::MuseGlimmer
+                        | dubu_models::models::ModelArch::NemoChonk
+                )
+            {
                 let print_scoped = |title: &str, p: dubu_models::models::ScopedForwardProfile| {
                     let sum_ms: f64 = p.layers.iter().map(|l| l.total_ms).sum();
                     println!("\n--- {title} ---");
@@ -508,63 +540,67 @@ pub fn run_model_bench(dev: Device, req: &ModelBenchRequest, stack: &DubuConfig)
                     "Scoped Prefill Operator Profile (512 tok)",
                     engine.profile_scoped_prefill(512)?,
                 );
-            } else {
-                let print_profile = |title: &str, p: dubu_models::models::Gemma4DecodeProfile| {
-                    println!("\n--- {title} ---");
-                    println!(
-                        "  Embed + PLE init : {:7.2} ms ({:5.1}%)",
-                        p.embed_and_ple_init_ms,
-                        100.0 * p.embed_and_ple_init_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  Q/K/V proj       : {:7.2} ms ({:5.1}%)",
-                        p.qkv_proj_ms,
-                        100.0 * p.qkv_proj_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  RoPE + KV write  : {:7.2} ms ({:5.1}%)",
-                        p.rope_kv_ms,
-                        100.0 * p.rope_kv_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  FlashAttention   : {:7.2} ms ({:5.1}%)",
-                        p.flash_attn_ms,
-                        100.0 * p.flash_attn_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  O proj + post    : {:7.2} ms ({:5.1}%)",
-                        p.o_proj_ms,
-                        100.0 * p.o_proj_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  FFN GeGLU + post : {:7.2} ms ({:5.1}%)",
-                        p.ffn_ms,
-                        100.0 * p.ffn_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  PLE gate + proj  : {:7.2} ms ({:5.1}%)",
-                        p.ple_layer_ms,
-                        100.0 * p.ple_layer_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
-                        engine.model.config.vocab_size,
-                        p.lm_head_ms,
-                        100.0 * p.lm_head_ms / p.total_ms.max(1e-6)
-                    );
-                    println!(
-                        "  Synced total     : {:7.2} ms ({} kernel launches)",
-                        p.total_ms, p.kernel_launches
-                    );
-                };
-                if let Some(p) = engine.profile_decode()? {
-                    print_profile("Synced Decode Operator Profile (1 tok)", p);
-                }
-                if let Some(p) = engine.profile_prefill(64)? {
-                    print_profile("Synced Prefill Operator Profile (64 tok)", p);
-                }
-                if is_amd_uma && let Some(p) = engine.profile_prefill(512)? {
-                    print_profile("Synced Prefill Operator Profile (512 tok)", p);
+            } else if !handled_m3 && !handled_q4 && !handled_hy4 {
+                #[cfg(feature = "model-gemma4")]
+                {
+                    let print_profile =
+                        |title: &str, p: dubu_models::models::Gemma4DecodeProfile| {
+                            println!("\n--- {title} ---");
+                            println!(
+                                "  Embed + PLE init : {:7.2} ms ({:5.1}%)",
+                                p.embed_and_ple_init_ms,
+                                100.0 * p.embed_and_ple_init_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  Q/K/V proj       : {:7.2} ms ({:5.1}%)",
+                                p.qkv_proj_ms,
+                                100.0 * p.qkv_proj_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  RoPE + KV write  : {:7.2} ms ({:5.1}%)",
+                                p.rope_kv_ms,
+                                100.0 * p.rope_kv_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  FlashAttention   : {:7.2} ms ({:5.1}%)",
+                                p.flash_attn_ms,
+                                100.0 * p.flash_attn_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  O proj + post    : {:7.2} ms ({:5.1}%)",
+                                p.o_proj_ms,
+                                100.0 * p.o_proj_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  FFN GeGLU + post : {:7.2} ms ({:5.1}%)",
+                                p.ffn_ms,
+                                100.0 * p.ffn_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  PLE gate + proj  : {:7.2} ms ({:5.1}%)",
+                                p.ple_layer_ms,
+                                100.0 * p.ple_layer_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  LM head [V={}] : {:7.2} ms ({:5.1}%)",
+                                engine.model.config.vocab_size,
+                                p.lm_head_ms,
+                                100.0 * p.lm_head_ms / p.total_ms.max(1e-6)
+                            );
+                            println!(
+                                "  Synced total     : {:7.2} ms ({} kernel launches)",
+                                p.total_ms, p.kernel_launches
+                            );
+                        };
+                    if let Some(p) = engine.profile_decode()? {
+                        print_profile("Synced Decode Operator Profile (1 tok)", p);
+                    }
+                    if let Some(p) = engine.profile_prefill(64)? {
+                        print_profile("Synced Prefill Operator Profile (64 tok)", p);
+                    }
+                    if is_amd_uma && let Some(p) = engine.profile_prefill(512)? {
+                        print_profile("Synced Prefill Operator Profile (512 tok)", p);
+                    }
                 }
             }
         }

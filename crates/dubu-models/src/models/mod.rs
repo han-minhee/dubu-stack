@@ -1,9 +1,11 @@
 //! Transformer architectures, weight loaders, LoRA/Heretic hooks, and execution scratch buffers.
 
 pub mod arch;
+#[cfg(feature = "audio-core")]
 pub mod audio;
 pub mod config;
 pub mod cpu_ref;
+#[cfg(feature = "diffusion-core")]
 pub mod diffusion;
 pub mod dist;
 pub mod lora;
@@ -15,9 +17,13 @@ pub mod scratch;
 pub mod speculative_hybrid;
 pub mod weights;
 
+#[cfg(feature = "model-gemma4")]
 pub use arch::gemma4::Gemma4DecodeProfile;
+#[cfg(feature = "model-hy4-flash")]
 pub use arch::hy4_flash::Hy4FlashDecodeProfile;
+#[cfg(feature = "model-minimax-m3")]
 pub use arch::minimax_m3::MiniMaxM3DecodeProfile;
+#[cfg(feature = "model-qwen4")]
 pub use arch::qwen4::Qwen4DecodeProfile;
 pub use config::{FfnActivation, FrontierConfig, ModelArch, ModelConfig, ModelError, Result};
 pub use cpu_ref::CpuReferenceModel;

@@ -67,3 +67,35 @@ Matches are merged in ascending `priority` order so general hardware recipes pro
 - Standard embedding depends only on `dubu` (`Model::load`, `Model::builder()`).
 - Research and post-training tools (such as `dubu-jjigae`) enable `dubu` with `features = ["research"]` to access `dubu::research::*` without exposing internal tooling crates.
 - Keep unified WebUI/Studio features in `dubu-kimchi`, Heretic/abliteration in `dubu-jjigae`, Python research/macro-benchmarks in `dubu-elastic`, and formal/kernel verification in `dubu-verify`.
+
+## Feature-Gated & Embedded Builds
+
+All runtime crates default to full-featured builds (`wgpu` + `models-all`), while disabling default features lets you compile a small embedded engine for a single model family and hardware backend.
+
+| Group | Features |
+| --- | --- |
+| Backends | `cpu`, `wgpu`, `vulkan`, `metal`, `metal-native`, `hip`, `cuda`, `usb4-rdma` |
+| Frontier LLMs | `model-qwen4`, `model-gemma4`, `model-deepseek41`, `model-inkling2`, `model-minimax-m3`, `model-hy4-flash`, `model-ernie55`, `model-nemochonk`, `model-muse-glimmer`, `model-ling3`, `models-frontier` |
+| Diffusion | `diffusion-core`, `model-flux3`, `model-krea2`, `model-magi2`, `model-minimax-h3`, `model-dreamlite2`, `diffusion` |
+| Audio | `audio-core` (implies `diffusion-core`), `model-tinyasr`, `model-groova-music`, `model-llada3-live`, `model-drama3`, `audio` |
+| Aggregates | `models-all`, `full` |
+| `dubu` SDK | `research` (exposes `dubu::research::*`) |
+| `dubu-server` | `media`, `realtime`, `gateway`, `full` |
+| `dubu-cli` | `tui`, `serve`, `cluster` (implies `serve` + `dubu-server/gateway`), `quantize`, `bench`, `media`, `full` |
+
+```sh
+# Minimal embedded Qwen4 CPU engine (SDK crate only)
+cargo check --no-default-features --features "cpu,model-qwen4" -p dubu
+
+# Minimal single-model HTTP server (no media/realtime/gateway)
+cargo check --no-default-features --features "cpu,model-qwen4" -p dubu-server
+
+# Headless single-model CLI + server (no TUI, quantizer, or bench)
+cargo check --no-default-features --features "cpu,model-qwen4,serve" -p dubu-cli
+
+# Single diffusion engine without LLM frontier weights
+cargo check --no-default-features --features "cpu,model-dreamlite2" -p dubu-models
+
+# Full default CLI + server + TUI + all models
+cargo build --locked --release -p dubu-cli
+```

@@ -9,12 +9,16 @@ use dubu_engine::engine::{Engine, EngineConfig, GenerateParams};
 use dubu_kernels::kernels::Device;
 use dubu_kv::kv::KvDType;
 use dubu_models::models::LoadOptions;
+#[cfg(feature = "media")]
+use dubu_server::MediaUpstream;
 use dubu_server::auth::read_secret_file;
+#[cfg(feature = "media")]
 use dubu_server::media::{MediaConfig, MediaService};
-use dubu_server::{CatalogModel, MediaUpstream, ModelRole, ServerDefaults, ServerState};
+use dubu_server::{CatalogModel, ModelRole, ServerDefaults, ServerState};
 
 use crate::run_cmd::run_if_worker_rank;
 
+#[cfg(feature = "cluster")]
 pub(crate) async fn gateway(
     nodes: &std::path::Path,
     config: Option<&std::path::Path>,
@@ -27,11 +31,16 @@ pub(crate) async fn gateway(
     if stack.media.enabled && stack.media.upstream_url.is_some() {
         bail!("gateway mode requires direct ComfyUI endpoints");
     }
+    #[cfg(feature = "media")]
     let media = stack
         .media
         .enabled
         .then(|| local_media(&stack))
         .transpose()?;
+    #[cfg(not(feature = "media"))]
+    if stack.media.enabled {
+        bail!("media routes require Cargo feature `media`; rebuild with --features media");
+    }
     let server = &stack.server;
     let result = dubu_server::gateway::serve(
         &server.host,
@@ -40,15 +49,18 @@ pub(crate) async fn gateway(
         server.api_key_file.as_deref(),
         server.max_body_bytes,
         std::time::Duration::from_secs(server.request_timeout_secs),
+        #[cfg(feature = "media")]
         media.clone(),
     )
     .await;
+    #[cfg(feature = "media")]
     if let Some(service) = media {
         service.shutdown();
     }
     result
 }
 
+#[cfg(feature = "media")]
 fn local_media(stack: &DubuConfig) -> Result<Arc<MediaService>> {
     let mut mcfg = MediaConfig::new(
         stack.media.comfy_url.clone(),
@@ -71,11 +83,16 @@ fn local_media(stack: &DubuConfig) -> Result<Arc<MediaService>> {
     MediaService::new(mcfg, None, None)
 }
 
+#[cfg(feature = "media")]
+type MediaServiceHandle = Option<Arc<MediaService>>;
+#[cfg(not(feature = "media"))]
+type MediaServiceHandle = ();
+
 fn wire_server_integrations(
     mut state: ServerState,
     stack: &DubuConfig,
     enable_media: bool,
-) -> Result<(ServerState, Option<Arc<MediaService>>)> {
+) -> Result<(ServerState, MediaServiceHandle)> {
     let api_key = stack
         .server
         .api_key_file
@@ -92,23 +109,33 @@ fn wire_server_integrations(
         state = state.with_auth_keys(api_key, admin_key);
     }
 
+    #[cfg(feature = "media")]
     let mut media_service_handle = None;
+    #[cfg(not(feature = "media"))]
+    let media_service_handle = ();
     if enable_media || stack.media.enabled {
-        if let Some(ref origin) = stack.media.upstream_url {
-            let bearer = stack
-                .media
-                .upstream_key_file
-                .as_deref()
-                .map(read_secret_file)
-                .transpose()?;
-            state = state.with_media_upstream(MediaUpstream {
-                origin: origin.clone(),
-                bearer,
-            });
-        } else {
-            let service = local_media(stack)?;
-            media_service_handle = Some(Arc::clone(&service));
-            state = state.with_media_service(service);
+        #[cfg(feature = "media")]
+        {
+            if let Some(ref origin) = stack.media.upstream_url {
+                let bearer = stack
+                    .media
+                    .upstream_key_file
+                    .as_deref()
+                    .map(read_secret_file)
+                    .transpose()?;
+                state = state.with_media_upstream(MediaUpstream {
+                    origin: origin.clone(),
+                    bearer,
+                });
+            } else {
+                let service = local_media(stack)?;
+                media_service_handle = Some(Arc::clone(&service));
+                state = state.with_media_service(service);
+            }
+        }
+        #[cfg(not(feature = "media"))]
+        {
+            bail!("media routes require Cargo feature `media`; rebuild with --features media");
         }
     }
 
@@ -515,9 +542,12 @@ pub(crate) async fn cmd_serve(
 
     let (state, media_service) = wire_server_integrations(base_state, &stack, enable_media)?;
     let res = dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
+    #[cfg(feature = "media")]
     if let Some(svc) = media_service {
         svc.shutdown();
     }
+    #[cfg(not(feature = "media"))]
+    let _ = media_service;
     res
 }
 

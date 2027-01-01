@@ -4,17 +4,27 @@
     clippy::unnecessary_cast
 )]
 
+#[cfg(feature = "model-deepseek41")]
 pub mod deepseek41;
+#[cfg(feature = "model-ernie55")]
 pub mod ernie55;
+#[cfg(feature = "model-gemma4")]
 pub mod gemma4;
 pub mod graph;
+#[cfg(feature = "model-hy4-flash")]
 pub mod hy4_flash;
+#[cfg(feature = "model-inkling2")]
 pub mod inkling2;
+#[cfg(feature = "model-ling3")]
 pub mod ling3;
+#[cfg(feature = "model-minimax-m3")]
 pub mod minimax_m3;
+#[cfg(feature = "model-muse-glimmer")]
 pub mod muse_glimmer;
+#[cfg(feature = "model-nemochonk")]
 pub mod nemochonk;
 pub mod offload_table;
+#[cfg(feature = "model-qwen4")]
 pub mod qwen4;
 #[cfg(test)]
 mod tests;

@@ -1092,6 +1092,7 @@ fn collect_npu_prewarm_weights(
     }
     match &model.weights.variant {
         dubu_models::models::ModelWeightsVariant::Standard => {}
+        #[cfg(feature = "model-gemma4")]
         dubu_models::models::ModelWeightsVariant::Gemma4(g) => {
             for layer in &g.layers {
                 if let Some(m) = &layer.wqkv {
@@ -1114,6 +1115,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-qwen4")]
         dubu_models::models::ModelWeightsVariant::Qwen4(q) => {
             for layer in &q.layers {
                 match &layer.attn {
@@ -1155,6 +1157,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-deepseek41")]
         dubu_models::models::ModelWeightsVariant::DeepSeekV41(ds) => {
             for layer in &ds.layers {
                 refs.push(&layer.wq_a);
@@ -1167,6 +1170,7 @@ fn collect_npu_prewarm_weights(
                 push_frontier_ffn_prewarm(&mut refs, &layer.ffn);
             }
         }
+        #[cfg(feature = "model-ernie55")]
         dubu_models::models::ModelWeightsVariant::Ernie55(er) => {
             for layer in &er.layers {
                 refs.push(&layer.wq_a);
@@ -1217,6 +1221,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-hy4-flash")]
         dubu_models::models::ModelWeightsVariant::Hy4Flash(hy) => {
             for layer in &hy.layers {
                 refs.push(&layer.mla.wq_a);
@@ -1246,6 +1251,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-inkling2")]
         dubu_models::models::ModelWeightsVariant::Inkling2(ink) => {
             for layer in &ink.layers {
                 refs.push(&layer.wq);
@@ -1259,6 +1265,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-ling3")]
         dubu_models::models::ModelWeightsVariant::Ling3(lg) => {
             for layer in &lg.layers {
                 match &layer.attn {
@@ -1300,6 +1307,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-minimax-m3")]
         dubu_models::models::ModelWeightsVariant::MiniMaxM3(mm) => {
             for layer in &mm.layers {
                 refs.push(&layer.wq);
@@ -1338,6 +1346,7 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[cfg(feature = "model-muse-glimmer")]
         dubu_models::models::ModelWeightsVariant::MuseGlimmer(mg) => {
             for layer in &mg.layers {
                 refs.push(&layer.wq);
@@ -1350,6 +1359,7 @@ fn collect_npu_prewarm_weights(
                 refs.push(&layer.ffn_down);
             }
         }
+        #[cfg(feature = "model-nemochonk")]
         dubu_models::models::ModelWeightsVariant::NemoChonk(nc) => {
             for layer in &nc.layers {
                 match &layer.attn {
@@ -1405,6 +1415,8 @@ fn collect_npu_prewarm_weights(
                 }
             }
         }
+        #[allow(unreachable_patterns)]
+        _ => {}
     }
     refs
 }

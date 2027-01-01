@@ -28,9 +28,7 @@ use crate::models::diffusion::gpu_ops::{
     rms_norm_rotary_tables_inplace_gpu, sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu,
     split_rows_gpu,
 };
-use crate::models::diffusion::minimax_h3_ops::{
-    LinearLayer, rms_norm, single_stream_attention, swiglu_mlp,
-};
+use crate::models::diffusion::ops::{LinearLayer, rms_norm, single_stream_attention, swiglu_mlp};
 use crate::models::diffusion::teacache::{
     TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,
     TeaCacheHostState, TeaCacheStats, resolve_taylorseer_cache,

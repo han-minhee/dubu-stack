@@ -3,18 +3,30 @@
 //! Exposed under `dubu_models::models::diffusion` and `dubu::research::models::diffusion`
 //! so the standalone `dubu` inference facade stays minimal.
 
+#[cfg(feature = "model-dreamlite2")]
 pub mod dreamlite2;
+#[cfg(feature = "model-flux3")]
 pub mod flux3_klein;
 pub mod gpu_ops;
+#[cfg(feature = "model-krea2")]
 pub mod krea2_turbo;
+#[cfg(feature = "model-magi2")]
 pub mod magi2;
+#[cfg(feature = "model-magi2")]
 pub mod magi2_earvae;
+#[cfg(feature = "model-magi2")]
 pub mod magi2_pipeline;
+#[cfg(feature = "model-magi2")]
 pub mod magi2_turbovae;
+#[cfg(feature = "model-minimax-h3")]
 pub mod minimax_h3;
+#[cfg(feature = "model-minimax-h3")]
 pub mod minimax_h3_gpu;
+#[cfg(feature = "model-minimax-h3")]
 pub mod minimax_h3_ops;
+#[cfg(feature = "model-minimax-h3")]
 pub mod minimax_h3_vae;
+pub mod ops;
 pub mod radial_attn;
 pub mod teacache;
 

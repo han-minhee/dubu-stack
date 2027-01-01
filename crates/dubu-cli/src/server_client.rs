@@ -55,7 +55,7 @@ pub(crate) fn configured_client(
                 .server
                 .api_key_file
                 .as_deref()
-                .map(dubu_server::auth::read_secret_file)
+                .map(read_secret_file)
                 .transpose()?;
         }
         if client.admin_key.is_none() {
@@ -63,11 +63,21 @@ pub(crate) fn configured_client(
                 .server
                 .admin_key_file
                 .as_deref()
-                .map(dubu_server::auth::read_secret_file)
+                .map(read_secret_file)
                 .transpose()?;
         }
     }
     Ok((url, client))
+}
+
+fn read_secret_file(path: &std::path::Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("read secret file {}", path.display()))?;
+    let trimmed = raw.trim().to_owned();
+    if trimmed.is_empty() {
+        bail!("secret file {} is empty", path.display());
+    }
+    Ok(trimmed)
 }
 
 fn env_key(name: &str) -> Option<String> {

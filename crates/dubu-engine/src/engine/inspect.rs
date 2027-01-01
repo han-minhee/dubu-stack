@@ -3,10 +3,17 @@ use dubu_dist::dist::WorkerCommand;
 use dubu_kv::kv::{
     KvCompactionStats, KvDType, KvOffloadStats, KvPersistStats, KvRopeShiftSpec, PrefixMatchInfo,
 };
+#[cfg(feature = "model-gemma4")]
+use dubu_models::models::Gemma4DecodeProfile;
+#[cfg(feature = "model-hy4-flash")]
+use dubu_models::models::Hy4FlashDecodeProfile;
+#[cfg(feature = "model-minimax-m3")]
+use dubu_models::models::MiniMaxM3DecodeProfile;
+#[cfg(feature = "model-qwen4")]
+use dubu_models::models::Qwen4DecodeProfile;
 use dubu_models::models::{
-    Gemma4DecodeProfile, HereticTargetSpec, Hy4FlashDecodeProfile, LayerSpec,
-    MiniMaxM3DecodeProfile, ModelArch, Qwen4DecodeProfile, ScopedForwardOptions,
-    ScopedForwardOutput, ScopedForwardProfile,
+    HereticTargetSpec, LayerSpec, ModelArch, ScopedForwardOptions, ScopedForwardOutput,
+    ScopedForwardProfile,
 };
 use dubu_tokenizer::tokenizer::ChatMessage;
 use std::time::Instant;
@@ -668,6 +675,7 @@ impl Engine {
         Ok(res?)
     }
 
+    #[cfg(feature = "model-gemma4")]
     pub fn profile_decode(&self) -> Result<Option<Gemma4DecodeProfile>> {
         let mut kv = self
             .kv
@@ -707,6 +715,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-gemma4")]
     pub fn profile_prefill(&self, n_tokens: usize) -> Result<Option<Gemma4DecodeProfile>> {
         let mut kv = self
             .kv
@@ -740,6 +749,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-qwen4")]
     pub fn profile_qwen4_decode(&self) -> Result<Option<Qwen4DecodeProfile>> {
         let mut kv = self
             .kv
@@ -778,6 +788,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-qwen4")]
     pub fn profile_qwen4_prefill(&self, n_tokens: usize) -> Result<Option<Qwen4DecodeProfile>> {
         let mut kv = self
             .kv
@@ -811,6 +822,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-minimax-m3")]
     pub fn profile_minimax_m3_decode(&self) -> Result<Option<MiniMaxM3DecodeProfile>> {
         let mut kv = self
             .kv
@@ -849,6 +861,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-minimax-m3")]
     pub fn profile_minimax_m3_prefill(
         &self,
         n_tokens: usize,
@@ -885,6 +898,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-hy4-flash")]
     pub fn profile_hy4_flash_decode(&self) -> Result<Option<Hy4FlashDecodeProfile>> {
         let mut kv = self
             .kv
@@ -923,6 +937,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "model-hy4-flash")]
     pub fn profile_hy4_flash_prefill(
         &self,
         n_tokens: usize,

@@ -25,7 +25,7 @@ use crate::models::diffusion::gpu_ops::{
     read_safetensors_header, read_st_f32, rms_norm_modulate_gpu,
     rms_norm_rotary_tables_inplace_gpu, sigmoid_mul_chunked, sinusoidal_timestep_embedding,
 };
-use crate::models::diffusion::minimax_h3_ops::{LinearLayer, rms_norm};
+use crate::models::diffusion::ops::{LinearLayer, rms_norm};
 use crate::models::diffusion::teacache::{
     TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,
     TeaCacheHostState, TeaCacheStats, resolve_taylorseer_cache,

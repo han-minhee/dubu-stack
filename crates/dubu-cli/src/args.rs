@@ -5,7 +5,11 @@ use anyhow::{Result, ensure};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use dubu_engine::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
 
-use crate::{admin_cmd, bench_media_cmd, eval, output, setup_cmd};
+#[cfg(all(feature = "bench", feature = "diffusion"))]
+use crate::bench_media_cmd;
+#[cfg(feature = "bench")]
+use crate::eval;
+use crate::{admin_cmd, output, setup_cmd};
 
 const AFTER_HELP: &str = "\
 Quick start:
@@ -59,6 +63,7 @@ pub(crate) struct Cli {
     pub command: Option<Commands>,
 }
 
+#[cfg(feature = "serve")]
 const SERVE_AFTER_HELP: &str = "\
 Optional overrides via -s/--set (run `dubu config keys` for all keys):
   -s ssd.offload=auto|always|off     Table streaming (auto=headroom, always=lowest RAM, off=RAM/GPU)
@@ -167,6 +172,7 @@ impl LoraCliArgs {
     }
 }
 
+#[cfg(feature = "bench")]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum HardwareSuiteArg {
     Autotune,
@@ -178,6 +184,7 @@ pub(crate) enum HardwareSuiteArg {
     All,
 }
 
+#[cfg(feature = "bench")]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum SnapshotKindArg {
     Logits,
@@ -192,6 +199,7 @@ pub(crate) enum DoctorFixArg {
     Deps,
 }
 
+#[cfg(feature = "bench")]
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum BenchAction {
@@ -200,6 +208,7 @@ pub(crate) enum BenchAction {
     /// Benchmark isolated layers, sub-model slices, or operator breakdowns
     Layers(Box<eval::EvalLayersArgs>),
     /// Benchmark native diffusion DiT blocks with synthetic weights across models and formats
+    #[cfg(feature = "diffusion")]
     #[command(visible_alias = "diffusion")]
     Media(bench_media_cmd::BenchMediaArgs),
     /// Run synthetic UMA, NPU, quant-lab, RDMA, or topology simulation microbenchmarks
@@ -364,6 +373,7 @@ pub(crate) enum ConfigAction {
     },
 }
 
+#[cfg(feature = "cluster")]
 #[derive(Subcommand, Debug)]
 pub(crate) enum ClusterAction {
     /// Route requests across inference servers listed in a JSON inventory
@@ -446,6 +456,7 @@ pub(crate) enum Commands {
         lora: LoraCliArgs,
     },
     /// Start the headless OpenAI-compatible HTTP server (zero-arg = Router Mode)
+    #[cfg(feature = "serve")]
     #[command(after_help = SERVE_AFTER_HELP)]
     Serve {
         /// Optional local model path or installed model ID (omit for Router Mode)
@@ -487,6 +498,7 @@ pub(crate) enum Commands {
         lora: LoraCliArgs,
     },
     /// Quantize and shard a GGUF or HF safetensors model into .dubu files
+    #[cfg(feature = "quantize")]
     Quantize {
         /// Input GGUF file or Hugging Face safetensors directory
         input: PathBuf,
@@ -567,6 +579,7 @@ pub(crate) enum Commands {
         action: Option<setup_cmd::ModelsAction>,
     },
     /// Run performance, quantization, layer, hardware, simulation, and LoRA benchmarks
+    #[cfg(feature = "bench")]
     Bench {
         #[command(subcommand)]
         action: Box<BenchAction>,
@@ -603,6 +616,7 @@ pub(crate) enum Commands {
         action: admin_cmd::AdminAction,
     },
     /// Bootstrap appliances, run distributed workers, or manage Compose stacks
+    #[cfg(feature = "cluster")]
     Cluster {
         #[command(subcommand)]
         action: ClusterAction,

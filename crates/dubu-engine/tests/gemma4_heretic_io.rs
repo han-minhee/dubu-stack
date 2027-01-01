@@ -1,3 +1,5 @@
+#![cfg(feature = "model-gemma4")]
+
 use dubu_core::gguf::{GgmlType, GgufFile, GgufValue, GgufWriter};
 use dubu_engine::engine::{Engine, EngineConfig};
 use dubu_kernels::kernels::{BackendPreference, Device};
