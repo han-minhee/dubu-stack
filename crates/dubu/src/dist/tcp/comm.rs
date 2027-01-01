@@ -3,12 +3,12 @@ use super::stripe_pool::*;
 use super::usb4_upgrade::*;
 use crate::dist::bootstrap::{BootstrapPeer, exchange_peers_with_ctrl};
 use crate::dist::net::{
-    PeerLinkInfo, PeerLinkKind, discover_usb4_interfaces_with_override, is_link_local_ipv4,
-    is_local_usb4_ip, tune_tcp_stream,
+    PeerLinkInfo, PeerLinkKind, Usb4Interface, discover_usb4_interfaces_with_override,
+    is_link_local_ipv4, is_local_usb4_ip, tune_tcp_stream,
 };
 use crate::dist::{AtomicCommStats, DistError, NodeCapability, Result, WireDType};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -35,6 +35,31 @@ pub struct TcpConnectOptions {
     pub require_usb4_ip: bool,
     pub explicit_usb4_addr: Option<String>,
 }
+/// Resolve the reported `link_speed_gbps` for an active USB4-IP primary stream.
+///
+/// Prefer the local USB4 interface that owns the *primary* stream's local address (after an
+/// upgrade this differs from the initial bootstrap/base stream address). Fall back to a
+/// matching link-local interface when the upgraded endpoint is link-local, then to the
+/// highest-priority discovered interface.
+pub(super) fn resolve_usb4_link_speed_gbps(
+    primary_local_ip: Option<IpAddr>,
+    primary_remote_ip: Option<IpAddr>,
+    usb4_ifaces: &[Usb4Interface],
+) -> f64 {
+    if let Some(iface) = primary_local_ip.and_then(|ip| is_local_usb4_ip(ip, usb4_ifaces)) {
+        return iface.link_speed_gbps;
+    }
+    let prefer_link_local = primary_local_ip.is_some_and(is_link_local_ipv4)
+        || primary_remote_ip.is_some_and(is_link_local_ipv4);
+    if prefer_link_local && let Some(iface) = usb4_ifaces.iter().find(|i| i.is_link_local) {
+        return iface.link_speed_gbps;
+    }
+    usb4_ifaces
+        .first()
+        .map(|i| i.link_speed_gbps)
+        .unwrap_or(20.0)
+}
+
 pub(super) fn dist_io_timeout() -> Duration {
     let secs = std::env::var("DUBU_DIST_TIMEOUT_SECS")
         .ok()
@@ -201,7 +226,7 @@ impl TcpComm {
         };
 
         let io_timeout = dist_io_timeout();
-        let mut raw_peers = establish_base_mesh(
+        let (mut raw_peers, relayed_peers) = establish_base_mesh(
             rank, world_size, &listener, &all_peers, &ctrl, io_timeout, true,
         )?;
         drop(ctrl);
@@ -215,6 +240,7 @@ impl TcpComm {
                 continue;
             }
             let (mut base_stream, i_dialed_base) = raw_peers[peer_rank].take().unwrap();
+            let is_relayed = relayed_peers[peer_rank];
             let peer_usb4_addrs = all_peers
                 .get(peer_rank)
                 .and_then(|p| p.capability.as_ref())
@@ -223,12 +249,30 @@ impl TcpComm {
 
             let local_ip = base_stream.local_addr().ok().map(|a| a.ip());
             let remote_ip = base_stream.peer_addr().ok().map(|a| a.ip());
-            let base_already_usb4 = usb4_active
-                && (local_ip.is_some_and(|ip| is_local_usb4_ip(ip, &usb4_ifaces).is_some())
-                    || (local_ip.is_some_and(is_link_local_ipv4)
-                        && remote_ip.is_some_and(is_link_local_ipv4)));
+            let local_base_usb4 =
+                usb4_active && base_stream_is_usb4(local_ip, remote_ip, &usb4_ifaces);
+            // Exchange each side's base-link classification so both peers agree whether to
+            // enter USB4 upgrade negotiation (and so relayed legs are only USB4 when both
+            // worker->hub legs are USB4).
+            let peer_base_usb4 = {
+                base_stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                base_stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                let mut peer_flag = [0u8; 1];
+                let my_flag = [u8::from(local_base_usb4)];
+                if rank < peer_rank {
+                    base_stream.write_all(&my_flag)?;
+                    base_stream.flush()?;
+                    base_stream.read_exact(&mut peer_flag)?;
+                } else {
+                    base_stream.read_exact(&mut peer_flag)?;
+                    base_stream.write_all(&my_flag)?;
+                    base_stream.flush()?;
+                }
+                peer_flag[0] == 1
+            };
+            let base_already_usb4 = local_base_usb4 && peer_base_usb4;
 
-            let upgraded = if usb4_active && !base_already_usb4 {
+            let upgraded = if usb4_active && !base_already_usb4 && !is_relayed {
                 try_upgrade_to_usb4(
                     rank,
                     peer_rank,
@@ -250,10 +294,12 @@ impl TcpComm {
                 };
             primary_stream.set_read_timeout(Some(io_timeout))?;
             primary_stream.set_write_timeout(Some(io_timeout))?;
+            let primary_local_ip = primary_stream.local_addr().ok().map(|a| a.ip());
+            let primary_remote_ip = primary_stream.peer_addr().ok().map(|a| a.ip());
 
             if opts.require_usb4_ip && !is_usb4_ip {
                 return Err(DistError::Unsupported(format!(
-                    "USB4-IP link could not be established between rank {rank} ({:?}) and peer {peer_rank} ({peer_usb4_addrs:?}); check direct USB4 cable and Windows Firewall on USB4NET",
+                    "USB4-IP link could not be established between rank {rank} ({:?}) and peer {peer_rank} ({peer_usb4_addrs:?}); check the direct USB4 cable and allow dubu on Windows Firewall (Public/Private profiles) for the USB4NET adapter, or run macOS / a firewall-open node as rank 0",
                     usb4_ifaces
                         .iter()
                         .map(|i| format!("{}:{}", i.name, i.ipv4))
@@ -261,15 +307,21 @@ impl TcpComm {
                 )));
             }
 
-            let stripes = negotiate_and_open_stripes(
-                rank,
-                peer_rank,
-                &mut primary_stream,
-                i_dialed_primary,
-                is_usb4_ip,
-                &usb4_listeners,
-                &mut usb4_stash,
-            )?;
+            let stripes = if is_relayed {
+                // Keep relayed worker-to-worker edges on the single rank-0 spliced socket
+                // rather than opening extra direct ports that are blocked by peer firewalls.
+                Vec::new()
+            } else {
+                negotiate_and_open_stripes(
+                    rank,
+                    peer_rank,
+                    &mut primary_stream,
+                    i_dialed_primary,
+                    is_usb4_ip,
+                    &usb4_listeners,
+                    &mut usb4_stash,
+                )?
+            };
 
             let local_addr_str = primary_stream
                 .local_addr()
@@ -280,11 +332,7 @@ impl TcpComm {
                 .map(|a| a.to_string())
                 .unwrap_or_default();
             let link_speed_gbps = if is_usb4_ip {
-                local_ip
-                    .and_then(|ip| is_local_usb4_ip(ip, &usb4_ifaces))
-                    .map(|i| i.link_speed_gbps)
-                    .or_else(|| usb4_ifaces.first().map(|i| i.link_speed_gbps))
-                    .unwrap_or(20.0)
+                resolve_usb4_link_speed_gbps(primary_local_ip, primary_remote_ip, &usb4_ifaces)
             } else {
                 0.0
             };

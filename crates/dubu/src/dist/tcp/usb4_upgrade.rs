@@ -61,16 +61,46 @@ pub(super) fn write_usb4_hello(
     Ok(())
 }
 
+/// Deduplicate and order candidate peer USB4 addresses so link-local (`169.254.x.x`)
+/// direct P2P endpoints are always dialed before stale routable addresses.
+pub(super) fn order_usb4_dial_addrs(addrs: &[String]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr_str in addrs {
+        let Ok(sa) = addr_str.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        if !out.contains(&sa) {
+            out.push(sa);
+        }
+    }
+    // Stable partition: link-local first, preserving discovery order within each group.
+    out.sort_by_key(|sa| u8::from(!is_link_local_ipv4(sa.ip())));
+    out
+}
+
+/// Returns `true` when the established base stream already rides a local USB4 interface.
+///
+/// The both-endpoints-link-local fallback is only used when discovery found no USB4 interface
+/// at all (e.g. `networksetup` failure); when an interface is present, a mismatched link-local
+/// address such as Windows Wi-Fi/Bluetooth APIPA must not be mistaken for the USB4 link.
+pub(super) fn base_stream_is_usb4(
+    local_ip: Option<IpAddr>,
+    remote_ip: Option<IpAddr>,
+    usb4_ifaces: &[Usb4Interface],
+) -> bool {
+    local_ip.is_some_and(|ip| is_local_usb4_ip(ip, usb4_ifaces).is_some())
+        || (usb4_ifaces.is_empty()
+            && local_ip.is_some_and(is_link_local_ipv4)
+            && remote_ip.is_some_and(is_link_local_ipv4))
+}
+
 pub(super) fn dial_usb4_addrs(
     addrs: &[String],
     my_rank: usize,
     stripe_idx: u32,
     timeout_per_addr: Duration,
 ) -> Option<TcpStream> {
-    for addr_str in addrs {
-        let Ok(sa) = addr_str.parse::<SocketAddr>() else {
-            continue;
-        };
+    for sa in order_usb4_dial_addrs(addrs) {
         if let Ok(mut s) = TcpStream::connect_timeout(&sa, timeout_per_addr) {
             let _ = s.set_nonblocking(false);
             let _ = s.set_nodelay(true);
@@ -141,9 +171,7 @@ pub(super) fn try_upgrade_to_usb4(
 ) -> Result<Option<(TcpStream, bool)>> {
     let local_ip = base_stream.local_addr().ok().map(|a| a.ip());
     let remote_ip = base_stream.peer_addr().ok().map(|a| a.ip());
-    let already_usb4 = local_ip.is_some_and(|ip| is_local_usb4_ip(ip, usb4_ifaces).is_some())
-        || (local_ip.is_some_and(is_link_local_ipv4) && remote_ip.is_some_and(is_link_local_ipv4));
-    if already_usb4 {
+    if base_stream_is_usb4(local_ip, remote_ip, usb4_ifaces) {
         return Ok(None);
     }
     if remote_ip.is_some_and(|ip| ip.is_loopback()) {
@@ -160,7 +188,8 @@ pub(super) fn try_upgrade_to_usb4(
     // Phase A: lower rank dials higher rank's USB4 listener.
     // Phase B: if Phase A fails, higher rank dials lower rank's USB4 listener.
     let dial_timeout = Duration::from_millis(800);
-    let accept_timeout = Duration::from_millis(1500);
+    // Generous accept window: the dialer may try several peer USB4 addresses sequentially.
+    let accept_timeout = Duration::from_millis(2500);
     base_stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     base_stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
