@@ -1,15 +1,17 @@
 #[cfg(target_os = "linux")]
-use super::config::PAGE_BYTES;
+const DIRECT_ALIGN_BYTES: usize = super::config::PAGE_BYTES;
+#[cfg(target_os = "macos")]
+const DIRECT_ALIGN_BYTES: usize = super::KV_BLOCK_ALIGN_BYTES;
 #[cfg(target_os = "linux")]
 use super::linux_uring;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::core::dtype::align_up;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ptr::NonNull;
 #[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
@@ -19,19 +21,19 @@ use std::sync::{Arc, Mutex};
 
 use super::pool_cache::*;
 
-/// RAII 4 KiB-aligned buffer for `O_DIRECT` block reads.
-#[cfg(target_os = "linux")]
+/// RAII 4 KiB-aligned buffer for direct / `F_NOCACHE` block reads and writes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct AlignedBuf {
     pub(super) ptr: NonNull<u8>,
     pub(super) layout: Layout,
     pub(super) cap: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 // SAFETY: `AlignedBuf` uniquely owns its heap allocation behind `ptr` and never aliases it.
 unsafe impl Send for AlignedBuf {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl AlignedBuf {
     fn new(cap: usize) -> Self {
         if cap == 0 {
@@ -41,8 +43,8 @@ impl AlignedBuf {
                 cap: 0,
             };
         }
-        let layout = Layout::from_size_align(cap, PAGE_BYTES).expect("valid 4KiB layout");
-        // SAFETY: `cap > 0` and alignment is a power of two (`PAGE_BYTES`).
+        let layout = Layout::from_size_align(cap, DIRECT_ALIGN_BYTES).expect("valid 4KiB layout");
+        // SAFETY: `cap > 0` and alignment is a power of two (`DIRECT_ALIGN_BYTES`).
         let raw = unsafe { alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
@@ -59,7 +61,7 @@ impl AlignedBuf {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         if self.cap > 0 {
@@ -145,9 +147,9 @@ pub(super) fn linux_advise_dontneed(file: &File, offset: u64, len: usize) {
     unsafe extern "C" {
         fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     }
-    let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+    let aligned_off = offset & !((DIRECT_ALIGN_BYTES as u64) - 1);
     let end = offset.saturating_add(len as u64);
-    let aligned_len = align_up(end.saturating_sub(aligned_off) as usize, PAGE_BYTES);
+    let aligned_len = align_up(end.saturating_sub(aligned_off) as usize, DIRECT_ALIGN_BYTES);
     if aligned_len > 0 {
         // SAFETY: Valid read-only fd; POSIX_FADV_DONTNEED advises kernel to drop clean page cache.
         unsafe {
@@ -180,7 +182,30 @@ pub(super) fn linux_o_direct_flag() -> i32 {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn apply_mac_f_nocache(file: &File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` owns a live open descriptor for the duration of the call; `fcntl` with
+    // `F_NOCACHE` takes an `int` third argument and does not retain the descriptor or pointer.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) == 0 }
+}
+
+/// Safe dm-crypt probe re-exported for `hal/storage.rs` capability wiring.
+pub(crate) fn is_dm_crypt_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_uring::path_backed_by_dm_crypt(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Positional SSD reader with Linux `O_DIRECT` + high-QD batched `io_uring` + fallback to `pread` + `POSIX_FADV_DONTNEED`.
+///
+/// On macOS this uses `F_NOCACHE` on the descriptor plus 4096 B-aligned `pread` scratch buffers.
 pub struct DirectFileReader {
     pub(super) buffered: Arc<File>,
     #[cfg(target_os = "linux")]
@@ -214,7 +239,13 @@ impl DirectFileReader {
         } else {
             (None, false)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let direct_active = if use_direct_io {
+            apply_mac_f_nocache(&buffered)
+        } else {
+            false
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let direct_active = {
             let _ = use_direct_io;
             false
@@ -324,17 +355,21 @@ impl DirectFileReader {
             ));
         }
 
-        #[cfg(target_os = "linux")]
-        if self.direct_active.load(Ordering::Relaxed)
-            && let Some(direct_file) = &self.direct
-        {
-            match self.read_direct_aligned(direct_file, offset, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(22) => {
-                    // `EINVAL`: filesystem/device rejected O_DIRECT; fall back permanently.
-                    self.direct_active.store(false, Ordering::Relaxed);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.direct_active.load(Ordering::Relaxed) {
+            #[cfg(target_os = "linux")]
+            let direct_file = self.direct.as_deref();
+            #[cfg(target_os = "macos")]
+            let direct_file = Some(self.buffered.as_ref());
+            if let Some(direct_file) = direct_file {
+                match self.read_direct_aligned(direct_file, offset, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.raw_os_error() == Some(22) => {
+                        // `EINVAL`: filesystem/device rejected direct I/O; fall back permanently.
+                        self.direct_active.store(false, Ordering::Relaxed);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         }
 
@@ -345,7 +380,7 @@ impl DirectFileReader {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn read_direct_aligned(&self, file: &File, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         read_direct_aligned_file(file, &self.buffered, offset, dst)
     }
@@ -416,9 +451,9 @@ impl DirectFileReader {
                         cursor += 1;
                         continue;
                     }
-                    let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+                    let aligned_off = offset & !((DIRECT_ALIGN_BYTES as u64) - 1);
                     let head_pad = (offset - aligned_off) as usize;
-                    let aligned_len = align_up(head_pad + len, PAGE_BYTES);
+                    let aligned_len = align_up(head_pad + len, DIRECT_ALIGN_BYTES);
                     let can_direct_span =
                         use_direct && aligned_off + (aligned_len as u64) <= self.file_len;
                     if use_direct && !can_direct_span {
@@ -438,13 +473,13 @@ impl DirectFileReader {
                 if !meta.is_empty() {
                     if use_direct {
                         if slab_buf.cap < total_bytes {
-                            slab_buf = AlignedBuf::new(align_up(total_bytes, PAGE_BYTES));
+                            slab_buf = AlignedBuf::new(align_up(total_bytes, DIRECT_ALIGN_BYTES));
                         }
                         let base_ptr = slab_buf.ptr.as_ptr();
                         for &(g_idx, slab_off, head_pad, len) in &meta {
                             let (offset, _) = spans[g_idx];
-                            let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
-                            let aligned_len = align_up(head_pad + len, PAGE_BYTES);
+                            let aligned_off = offset & !((DIRECT_ALIGN_BYTES as u64) - 1);
+                            let aligned_len = align_up(head_pad + len, DIRECT_ALIGN_BYTES);
                             // SAFETY: `slab_off + aligned_len <= total_bytes <= slab_buf.cap`.
                             reqs.push((
                                 usize::MAX,
@@ -456,7 +491,7 @@ impl DirectFileReader {
                         }
                     } else {
                         if slab_buf.cap < total_bytes {
-                            slab_buf = AlignedBuf::new(align_up(total_bytes, PAGE_BYTES));
+                            slab_buf = AlignedBuf::new(align_up(total_bytes, DIRECT_ALIGN_BYTES));
                         }
                         let base_ptr = slab_buf.ptr.as_ptr();
                         for &(g_idx, slab_off, _head_pad, len) in &meta {
@@ -631,7 +666,7 @@ impl DirectFileReader {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn read_direct_aligned_file(
     file: &File,
     buffered: &File,
@@ -639,10 +674,10 @@ pub(super) fn read_direct_aligned_file(
     dst: &mut [u8],
 ) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
-    let aligned_off = offset & !((PAGE_BYTES as u64) - 1);
+    let aligned_off = offset & !((DIRECT_ALIGN_BYTES as u64) - 1);
     let head_pad = (offset - aligned_off) as usize;
     let needed_end = head_pad + dst.len();
-    let aligned_len = align_up(needed_end, PAGE_BYTES);
+    let aligned_len = align_up(needed_end, DIRECT_ALIGN_BYTES);
     let mut scratch = AlignedBuf::new(aligned_len);
     let buf = scratch.as_mut_slice();
     let mut filled = 0usize;
@@ -655,7 +690,7 @@ pub(super) fn read_direct_aligned_file(
             ));
         }
         filled += n;
-        if filled < needed_end && !n.is_multiple_of(PAGE_BYTES) {
+        if filled < needed_end && !n.is_multiple_of(DIRECT_ALIGN_BYTES) {
             return pread_exact(buffered, offset, dst);
         }
     }
@@ -663,14 +698,16 @@ pub(super) fn read_direct_aligned_file(
     Ok(())
 }
 
-/// 4 KiB-aligned read/write SSD block file using Linux `O_DIRECT` (with automatic `EINVAL` fallback
-/// to positional I/O + `POSIX_FADV_DONTNEED`) so KV spills and tiering do not pollute UMA page cache.
+/// 4 KiB-aligned read/write SSD block file using Linux `O_DIRECT` (or macOS `F_NOCACHE`)
+/// with automatic `EINVAL` fallback to positional I/O + `POSIX_FADV_DONTNEED` so KV spills
+/// and tiering do not pollute UMA page cache.
 pub struct DirectBlockFile {
     pub(super) buffered: Arc<File>,
     #[cfg(target_os = "linux")]
     pub(super) direct: Option<Arc<File>>,
     pub(super) direct_active: AtomicBool,
     pub(super) advise_dontneed: bool,
+    pub(super) dm_crypt: bool,
 }
 
 impl DirectBlockFile {
@@ -698,7 +735,13 @@ impl DirectBlockFile {
         } else {
             (None, false)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let direct_active = if use_direct_io {
+            apply_mac_f_nocache(&buffered)
+        } else {
+            false
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let direct_active = {
             let _ = use_direct_io;
             false
@@ -710,6 +753,7 @@ impl DirectBlockFile {
             direct,
             direct_active: AtomicBool::new(direct_active),
             advise_dontneed: true,
+            dm_crypt: is_dm_crypt_path(path),
         })
     }
 
@@ -729,7 +773,13 @@ impl DirectBlockFile {
         } else {
             (None, false)
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let direct_active = if use_direct_io {
+            apply_mac_f_nocache(&buffered)
+        } else {
+            false
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let direct_active = {
             let _ = use_direct_io;
             false
@@ -741,11 +791,17 @@ impl DirectBlockFile {
             direct,
             direct_active: AtomicBool::new(direct_active),
             advise_dontneed: true,
+            dm_crypt: is_dm_crypt_path(path),
         })
     }
 
     pub fn is_direct_io(&self) -> bool {
         self.direct_active.load(Ordering::Relaxed)
+    }
+
+    /// Whether this file's backing block device sits on Linux `dm-crypt`.
+    pub fn is_dm_crypt(&self) -> bool {
+        self.dm_crypt
     }
 
     #[cfg(target_os = "linux")]
@@ -764,22 +820,27 @@ impl DirectBlockFile {
         if src.is_empty() {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.direct_active.load(Ordering::Relaxed)
-            && offset.is_multiple_of(PAGE_BYTES as u64)
-            && let Some(direct_file) = &self.direct
+            && offset.is_multiple_of(DIRECT_ALIGN_BYTES as u64)
         {
-            let aligned_len = align_up(src.len(), PAGE_BYTES);
-            let mut scratch = AlignedBuf::new(aligned_len);
-            let buf = scratch.as_mut_slice();
-            buf[..src.len()].copy_from_slice(src);
-            buf[src.len()..].fill(0);
-            match pwrite_all(direct_file, offset, buf) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(22) => {
-                    self.direct_active.store(false, Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            let direct_file = self.direct.as_deref();
+            #[cfg(target_os = "macos")]
+            let direct_file = Some(self.buffered.as_ref());
+            if let Some(direct_file) = direct_file {
+                let aligned_len = align_up(src.len(), DIRECT_ALIGN_BYTES);
+                let mut scratch = AlignedBuf::new(aligned_len);
+                let buf = scratch.as_mut_slice();
+                buf[..src.len()].copy_from_slice(src);
+                buf[src.len()..].fill(0);
+                match pwrite_all(direct_file, offset, buf) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.raw_os_error() == Some(22) => {
+                        self.direct_active.store(false, Ordering::Relaxed);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         }
 
@@ -794,16 +855,20 @@ impl DirectBlockFile {
         if dst.is_empty() {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
-        if self.direct_active.load(Ordering::Relaxed)
-            && let Some(direct_file) = &self.direct
-        {
-            match read_direct_aligned_file(direct_file, &self.buffered, offset, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(22) => {
-                    self.direct_active.store(false, Ordering::Relaxed);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.direct_active.load(Ordering::Relaxed) {
+            #[cfg(target_os = "linux")]
+            let direct_file = self.direct.as_deref();
+            #[cfg(target_os = "macos")]
+            let direct_file = Some(self.buffered.as_ref());
+            if let Some(direct_file) = direct_file {
+                match read_direct_aligned_file(direct_file, &self.buffered, offset, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.raw_os_error() == Some(22) => {
+                        self.direct_active.store(false, Ordering::Relaxed);
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         }
 
