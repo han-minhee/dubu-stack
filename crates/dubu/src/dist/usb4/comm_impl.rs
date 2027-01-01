@@ -1,3 +1,4 @@
+use super::rdma_ops::ArRingSendView;
 use super::*;
 
 impl CommBackend for Usb4Comm {
@@ -56,25 +57,54 @@ impl CommBackend for Usb4Comm {
             for chunk in data.chunks_mut(max_chunk_elems) {
                 let nbytes = chunk.len() * elem_sz;
                 let remote_off = self.inner.next_pingpong_offset(half_cap);
-                {
-                    let smr = self.inner.send_mr_slice_mut(nbytes)?;
-                    pack_and_round_wire_floats_in_place(chunk, self.wire, smr);
-                }
                 let wr_send = self.inner.alloc_wr();
-                p.qp.post_rdma_write_imm(
-                    wr_send,
-                    &self.inner.send_mr,
-                    0..nbytes,
-                    p.remote_rkey,
-                    remote_off as u64,
-                    wr_send,
-                )
-                .map_err(map_rdma_err)?;
+                if let Some(view) = self.inner.stage_tp2_ar_chunk_via_ring(chunk, self.wire)? {
+                    #[allow(clippy::match_same_arms)]
+                    match view {
+                        ArRingSendView::Shared { mr, offset } => {
+                            p.qp.post_rdma_write_imm(
+                                wr_send,
+                                mr,
+                                offset..offset + nbytes,
+                                p.remote_rkey,
+                                remote_off as u64,
+                                wr_send,
+                            )
+                            .map_err(map_rdma_err)?
+                        }
+                        ArRingSendView::Coherent { mr, offset } => {
+                            p.qp.post_rdma_write_imm(
+                                wr_send,
+                                mr,
+                                offset..offset + nbytes,
+                                p.remote_rkey,
+                                remote_off as u64,
+                                wr_send,
+                            )
+                            .map_err(map_rdma_err)?
+                        }
+                    }
+                    Usb4Inner::poll_send_and_recv_low_latency(p, Duration::from_secs(600))?;
+                } else {
+                    {
+                        let smr = self.inner.send_mr_slice_mut(nbytes)?;
+                        pack_and_round_wire_floats_in_place(chunk, self.wire, smr);
+                    }
+                    p.qp.post_rdma_write_imm(
+                        wr_send,
+                        &self.inner.send_mr,
+                        0..nbytes,
+                        p.remote_rkey,
+                        remote_off as u64,
+                        wr_send,
+                    )
+                    .map_err(map_rdma_err)?;
 
-                // Small `<= 2 MiB` TP2 ARs use the validated direct-MR low-latency poll path;
-                // larger payloads keep the existing full-MR poll behavior.
-                self.inner
-                    .poll_send_and_recv_tp2_ar(p, nbytes, Duration::from_secs(600))?;
+                    // Small `<= 2 MiB` TP2 ARs use the validated direct-MR low-latency poll
+                    // path; larger payloads keep the existing full-MR poll behavior.
+                    self.inner
+                        .poll_send_and_recv_tp2_ar(p, nbytes, Duration::from_secs(600))?;
+                }
                 let rmr = self.inner.recv_mr_slice(remote_off, nbytes)?;
                 add_wire_floats(rmr, self.wire, chunk);
                 self.inner.consume_and_refill_imm_recv(p)?;
