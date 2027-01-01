@@ -44,9 +44,9 @@ const tabs = [
 
 const llmStats: StatItem[] = [
   { value: 1.68, decimals: 2, prefix: '', suffix: '×', label: 'NemoChonk 95B decode' },
-  { value: 1309, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill (120W)' },
+  { value: 1445, decimals: 0, prefix: '', suffix: ' t/s', label: 'Qwen4 35B prefill (85W)' },
   { value: 67.4, decimals: 1, prefix: '', suffix: ' t/s', label: 'Qwen4 35B B=64' },
-  { value: 19.1, decimals: 1, prefix: '', suffix: ' t/s', label: 'DeepSeek V4.1 TP2' },
+  { value: 14.2, decimals: 1, prefix: '', suffix: ' t/s', label: 'Mistral-5 TP2 (85W)' },
 ];
 
 const llmBars: MeterRow[] = [
@@ -85,12 +85,12 @@ const llmBars: MeterRow[] = [
 ];
 
 const llmRows: CompactRow[] = [
-  { name: 'Qwen4 35B A3B · 20gb (120W)', col1: '66.5 tok/s', col2: '1,309 pp512', col3: '17.6 GiB' },
+  { name: 'Qwen4 35B A3B · 20gb (85W/120W)', col1: '66.5 tok/s', col2: '1,445 pp512', col3: '17.6 GiB' },
   { name: 'NemoChonk 95B · 42gb (120W)', col1: '46.6 tok/s', col2: '918 pp512', col3: '39.8 GiB' },
   { name: 'Muse Glimmer 30B · 20gb (120W)', col1: '12.0 tok/s', col2: '548 pp512', col3: '17.1 GiB' },
   { name: 'HY4.1 Flash · 84gb', col1: '14.4 tok/s', col2: '134 pp512', col3: '83.3 GiB' },
-  { name: 'DeepSeek V4.1 · 200gb', col1: '19.1 tok/s', col2: '2× RDMA', col3: '−19.7% size' },
-  { name: 'NemoChonk 422B · 200gb', col1: '11.7 tok/s', col2: '2× RDMA', col3: '85.7% MMLU' },
+  { name: 'Mistral-5 Flash · 200gb (85W)', col1: '14.2 tok/s', col2: '2× RDMA', col3: '68°C opt' },
+  { name: 'DeepSeek V4.1 · 200gb (85W)', col1: '12.3 tok/s', col2: '2× RDMA', col3: '66°C opt' },
 ];
 
 const servingStats: StatItem[] = [
@@ -182,19 +182,19 @@ const hardwareStats: StatItem[] = [
 ];
 
 const gpuRows: RatioRow[] = [
-  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,104 pp · 55.7 t/s' },
-  { host: '2× Strix Halo', peer: 'DeepSeek V4.1', result: '19.1 t/s · USB4-RDMA' },
-  { host: 'Apple M4 (24G)', peer: 'Muse Glimmer', result: '47.4 pp · 5.89 t/s' },
-  { host: 'Apple M4 (24G)', peer: 'Gemma 4 20gb', result: '35.9 pp · llama OOM' },
-  { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '5.60 t/s · +86% pp' },
-  { host: 'Intel GPU', peer: 'Muse Glimmer', result: '3.83 t/s · 35.9 pp' },
+  { host: 'AMD Strix Halo', peer: 'Qwen4 35B', result: '1,445 pp · 66.5 t/s' },
+  { host: '2× Strix Halo', peer: 'Mistral-5 200gb', result: '14.2 t/s · 68°C opt' },
+  { host: 'Apple M4 (24G)', peer: 'Muse Q4_K_XL', result: '50.5 pp · 6.59 t/s' },
+  { host: 'NVIDIA L4 (24G)', peer: 'Qwen2.5-7B C=4', result: '104.1 t/s · 7.47× Attn' },
+  { host: 'Snapdragon X2', peer: 'Muse Glimmer', result: '6.29 t/s · +15.7%' },
+  { host: 'Intel Ultra 7', peer: 'Muse Glimmer', result: '3.58 t/s · +43.8%' },
 ];
 
 const npuRows: RatioRow[] = [
-  { host: 'AMD Strix Halo', peer: 'XDNA 2 (XRT)', result: '19.66 TF/s · 10.06 conc.' },
-  { host: 'Apple M4', peer: 'ANE (CoreML)', result: '4.09 TF/s · 18/18 exact' },
-  { host: 'Snapdragon X2', peer: 'Hexagon V81', result: '2.49 TF/s · 3.24 conc.' },
-  { host: 'Intel Core Ultra', peer: 'NPU 5000', result: '1.03 TF/s · 1.24× 5376²' },
+  { host: 'AMD Strix Halo', peer: 'XDNA 2 (XRT)', result: '9.25 GPU-pack · 10.06 conc.' },
+  { host: 'Apple M4', peer: 'ANE (CoreML)', result: '3.64 TF/s · 3.78–4.09 conc.' },
+  { host: 'Snapdragon X2', peer: 'Hexagon V81', result: '2.87 TF/s · 3.43 conc.' },
+  { host: 'Intel Core Ultra', peer: 'NPU 5000', result: '1.03 TF/s · 0.97 conc. 3.17×' },
   { host: 'Apple M4', peer: 'ARM64 NEON', result: '149.8 GB/s CPU MoE' },
   { host: 'AMD Strix Halo', peer: 'AVX-512F', result: '96.0 GB/s CPU MoE' },
 ];
