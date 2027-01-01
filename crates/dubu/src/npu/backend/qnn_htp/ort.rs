@@ -210,13 +210,131 @@ pub(crate) fn quantize_activations_per_row_i8(
     (x_q, x_scale)
 }
 
+/// Fallback VTCM size only used when neither a runtime request, a reported VTCM value
+/// (`DUBU_QNN_VTCM_MB`), nor a known `htp_arch` generation supplies the hardware budget.
+pub const QNN_VTCM_FALLBACK_MB: usize = 8;
+/// Maximum canonical zero-spill Dual-HMX tile dimension (`1024 x 1024` FP16 = 2 MiB/tile).
+pub const QNN_VTCM_TILE_MAX_DIM: usize = 1024;
+/// Minimum canonical tile dimension when a very small VTCM budget is reported.
+pub const QNN_VTCM_TILE_MIN_DIM: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QnnVtcmSource {
+    /// Explicit `vtcm_mb` request (`> 0`) passed to the QNN HTP provider.
+    Requested,
+    /// Runtime-reported VTCM size supplied via `DUBU_QNN_VTCM_MB`.
+    ReportedEnv,
+    /// Known Hexagon HTP architecture default (V81/V79/V75/V73/V69/V68).
+    ArchDefault,
+    /// Safe 8 MiB fallback when the hardware is unknown.
+    Fallback,
+}
+
+/// Dynamically resolved QNN HTP VTCM budget and zero-spill tile dimensions.
+///
+/// The host-side zero-spill weight threshold is derived from the resolved VTCM size with a 50%
+/// safety margin for activations, double-buffer scratch, and compiler layout overhead instead of
+/// hard-coding an 8 MiB VTCM / 4 MiB weight constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QnnVtcmBudget {
+    pub arch: Option<&'static str>,
+    pub requested_vtcm_mb: usize,
+    pub reported_vtcm_mb: Option<usize>,
+    pub resolved_vtcm_mb: usize,
+    pub source: QnnVtcmSource,
+    pub direct_weight_budget_bytes: usize,
+    pub tile_k: usize,
+    pub tile_n: usize,
+}
+
+/// Zero-spill weight payload budget for a given VTCM size (bytes).
+///
+/// Reserves half of VTCM for activations, double-buffer scratch, and compiler workspace, so
+/// 4 MiB -> 2 MiB, 8 MiB -> 4 MiB, and 16 MiB -> 8 MiB weight budgets.
+pub fn zero_spill_weight_budget_bytes_for_vtcm_mb(vtcm_mb: usize) -> usize {
+    let vtcm_bytes = vtcm_mb.max(1).saturating_mul(1024 * 1024);
+    (vtcm_bytes / 2).max(256 * 1024)
+}
+
+/// Pick the largest power-of-two tile dimension in `[128, 1024]` whose paired Dual-HMX tiles
+/// (`2 * tile^2 * sizeof(u16)`) fit within the zero-spill weight budget.
+pub fn qnn_tile_dim_for_weight_budget(weight_budget_bytes: usize) -> usize {
+    let mut tile = QNN_VTCM_TILE_MAX_DIM;
+    while tile > QNN_VTCM_TILE_MIN_DIM {
+        let pair_bytes = 4usize.saturating_mul(tile).saturating_mul(tile);
+        if pair_bytes <= weight_budget_bytes {
+            break;
+        }
+        tile /= 2;
+    }
+    tile
+}
+
+/// Default VTCM MiB for a detected HTP architecture generation (V81/V79/V75 -> 8 MiB).
+pub fn arch_default_vtcm_mb(arch: Option<&str>) -> Option<usize> {
+    match arch {
+        Some("81") | Some("79") | Some("75") => Some(8),
+        Some("73") | Some("69") => Some(4),
+        Some("68") => Some(2),
+        _ => None,
+    }
+}
+
+impl QnnVtcmBudget {
+    pub fn resolve(
+        arch: Option<&'static str>,
+        requested_vtcm_mb: usize,
+        reported_vtcm_mb: Option<usize>,
+    ) -> Self {
+        let reported_vtcm_mb = reported_vtcm_mb.filter(|&mb| mb > 0);
+        let (resolved_vtcm_mb, source) = if requested_vtcm_mb > 0 {
+            (requested_vtcm_mb, QnnVtcmSource::Requested)
+        } else if let Some(mb) = reported_vtcm_mb {
+            (mb, QnnVtcmSource::ReportedEnv)
+        } else if let Some(mb) = arch_default_vtcm_mb(arch) {
+            (mb, QnnVtcmSource::ArchDefault)
+        } else {
+            (QNN_VTCM_FALLBACK_MB, QnnVtcmSource::Fallback)
+        };
+        let direct_weight_budget_bytes =
+            zero_spill_weight_budget_bytes_for_vtcm_mb(resolved_vtcm_mb);
+        let tile = qnn_tile_dim_for_weight_budget(direct_weight_budget_bytes);
+        Self {
+            arch,
+            requested_vtcm_mb,
+            reported_vtcm_mb,
+            resolved_vtcm_mb,
+            source,
+            direct_weight_budget_bytes,
+            tile_k: tile,
+            tile_n: tile,
+        }
+    }
+
+    pub fn from_env(arch: Option<&'static str>, requested_vtcm_mb: usize) -> Self {
+        let reported = std::env::var("DUBU_QNN_VTCM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        Self::resolve(arch, requested_vtcm_mb, reported)
+    }
+
+    pub fn source_label(self) -> &'static str {
+        match self.source {
+            QnnVtcmSource::Requested => "requested",
+            QnnVtcmSource::ReportedEnv => "reported_env",
+            QnnVtcmSource::ArchDefault => "arch_default",
+            QnnVtcmSource::Fallback => "fallback",
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub mod windows_ort_qnn {
     use std::collections::{HashMap, VecDeque};
     use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::core::{DType, f16_bits_to_f32, f32_to_f16_bits};
@@ -224,9 +342,9 @@ pub mod windows_ort_qnn {
     use rayon::prelude::*;
 
     use super::{
-        QnnSessionKey as SessionKey, QnnSessionKind as SessionKind, dequant_q4_packed_to_f16_kn,
-        dequant_q8_to_f16_kn, make_q4_zero_points, pack_w8_weights_per_channel_kn,
-        quant_graphs_enabled, quantize_activations_per_row_i8,
+        QnnSessionKey as SessionKey, QnnSessionKind as SessionKind, QnnVtcmBudget,
+        dequant_q4_packed_to_f16_kn, dequant_q8_to_f16_kn, make_q4_zero_points,
+        pack_w8_weights_per_channel_kn, quant_graphs_enabled, quantize_activations_per_row_i8,
     };
     use crate::npu::backend::GemmExecutor;
     use crate::npu::backend::qnn_htp::detect_htp_arch;
@@ -276,11 +394,16 @@ pub mod windows_ort_qnn {
     const QNN_MATMUL_BUCKETS: &[usize] = &[32, 64, 128, 256, 512];
     const QNN_MAX_M_BUCKET: usize = 512;
 
-    /// Zero-spill VTCM budget on Hexagon V81 (8 MiB VTCM): keeping each weight payload <= 4 MiB
-    /// eliminates the 34–60 MiB DDR layout spill/fill cliff and runs Dual-HMX at 7.1–9.6 TFLOPS.
-    const QNN_VTCM_DIRECT_WEIGHT_BYTES: usize = 4 * 1024 * 1024;
-    const QNN_VTCM_TILE_K: usize = 1024;
-    const QNN_VTCM_TILE_N: usize = 1024;
+    /// Canonical tile cap; the active tile size is derived dynamically from the resolved VTCM
+    /// budget (`QnnVtcmBudget`), never from a hard-coded 8 MiB assumption.
+    const QNN_VTCM_TILE_CAP: usize = super::QNN_VTCM_TILE_MAX_DIM;
+
+    /// Explicit HTP provider option tier captured for determinism diagnostics.
+    /// Bit 0: Tier 1 (`vtcm_mb=0`, `htp_arch`, `spill_fill_buffer=1`) succeeded.
+    /// Bit 1: Tier 2 (`vtcm_mb=8`) fallback succeeded.
+    const HTP_TIER_FULL_V81: u8 = 1;
+    const HTP_TIER_LEGACY_VTCM8: u8 = 2;
+    const HTP_TIER_LEGACY_NOSHM: u8 = 3;
 
     /// Bounded shared-memory weight tile cache (512 MiB cap, FIFO eviction).
     const SHARED_WEIGHT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -577,6 +700,10 @@ pub mod windows_ort_qnn {
         mem_info: *mut c_void,
         _anchor_session: Arc<OrtSessionHandle>,
         fns: Arc<OrtFns>,
+        /// Serializes `QnnHtpShared` `CreateTensorAsOrtValue` / `ReleaseValue` calls: the FastRPC
+        /// shared-memory allocator is shared by all sessions on the executor and its backing
+        /// bookkeeping is not documented as thread-safe.
+        alloc_guard: Mutex<()>,
     }
 
     unsafe impl Send for SharedMemPool {}
@@ -607,6 +734,7 @@ pub mod windows_ort_qnn {
 
     impl SharedTensor {
         fn alloc_f16(pool: &Arc<SharedMemPool>, rows: usize, cols: usize) -> Result<Self> {
+            let alloc = pool.alloc_guard.lock().unwrap_or_else(|e| e.into_inner());
             let dims = [rows as i64, cols as i64];
             let mut val: *mut c_void = core::ptr::null_mut();
             let st = unsafe {
@@ -631,6 +759,7 @@ pub mod windows_ort_qnn {
                     "QnnHtpShared tensor returned null data pointer".into(),
                 ));
             }
+            drop(alloc);
             Ok(Self {
                 val,
                 data: data_ptr.cast::<u16>(),
@@ -653,6 +782,11 @@ pub mod windows_ort_qnn {
     impl Drop for SharedTensor {
         fn drop(&mut self) {
             if !self.val.is_null() {
+                let _alloc = self
+                    ._pool
+                    .alloc_guard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 unsafe { (self._pool.fns.release_value)(self.val) };
             }
         }
@@ -861,8 +995,9 @@ pub mod windows_ort_qnn {
     /// Optimized for Snapdragon X2 Elite Extreme (`Hexagon V81`, `80 TOPS`):
     /// - Auto-detects `htp_arch` (`"81"`), `vtcm_mb=0` (max hardware VTCM), `enable_htp_spill_fill_buffer=1`,
     ///   and `enable_htp_shared_memory_allocator=1` (`QnnHtpShared` zero-copy FastRPC shared memory).
-    /// - Tiles large matrices onto zero-spill VTCM-resident `(K=1024, N=1024)` Dual-HMX `DualMatMul`
-    ///   graphs (`spill_bytes=0`, up to `7.1–9.6 TFLOPS` FP16 on V81) with bounded `QnnHtpShared` weight caching.
+    /// - Tiles large matrices onto dynamically sized zero-spill VTCM-resident Dual-HMX graphs
+    ///   (budget/tile dimensions derived from [`QnnVtcmBudget`], `spill_bytes=0`, up to
+    ///   `7.1–9.6 TFLOPS` FP16 on V81) with bounded `QnnHtpShared` weight caching.
     ///
     /// Note: Field drop order is load-bearing and strictly acyclic — `io_scratch` and `weight_cache`
     /// drop BEFORE `shared_pool` (`OrtAllocator`), which drops BEFORE `sessions` (`OrtSession`),
@@ -877,6 +1012,8 @@ pub mod windows_ort_qnn {
         fns: Arc<OrtFns>,
         qnn_htp_dll_c: CString,
         htp_arch_c: Option<CString>,
+        vtcm_budget: QnnVtcmBudget,
+        htp_tier: AtomicU8,
         cache_dir: PathBuf,
         quant_q4_unsupported: AtomicBool,
         quant_q8_unsupported: AtomicBool,
@@ -957,8 +1094,19 @@ pub mod windows_ort_qnn {
 
             let qnn_htp_dll_c = CString::new(qnn_htp_dll.to_string_lossy().as_bytes())
                 .map_err(|_| NpuError::RuntimeLoad("invalid QnnHtp.dll path".into()))?;
-            let htp_arch_c = detect_htp_arch(qnn_htp_dll).and_then(|a| CString::new(a).ok());
+            let detected_arch = detect_htp_arch(qnn_htp_dll);
+            let htp_arch_c = detected_arch.and_then(|a| CString::new(a).ok());
+            let vtcm_budget = QnnVtcmBudget::from_env(detected_arch, 0);
             let resolved_cache = cache_dir.unwrap_or_else(ArtifactCache::default_cache_dir);
+            tracing::info!(
+                arch = ?vtcm_budget.arch,
+                vtcm_mb = vtcm_budget.resolved_vtcm_mb,
+                vtcm_source = vtcm_budget.source_label(),
+                weight_budget_bytes = vtcm_budget.direct_weight_budget_bytes,
+                tile_k = vtcm_budget.tile_k,
+                tile_n = vtcm_budget.tile_n,
+                "resolved QNN HTP VTCM budget"
+            );
 
             Ok(Self {
                 io_scratch: Mutex::new(HashMap::new()),
@@ -970,6 +1118,8 @@ pub mod windows_ort_qnn {
                 fns,
                 qnn_htp_dll_c,
                 htp_arch_c,
+                vtcm_budget,
+                htp_tier: AtomicU8::new(0),
                 cache_dir: resolved_cache,
                 quant_q4_unsupported: AtomicBool::new(false),
                 quant_q8_unsupported: AtomicBool::new(false),
@@ -979,6 +1129,22 @@ pub mod windows_ort_qnn {
         /// Return the detected HTP architecture string (e.g. `Some("81")` on Snapdragon X2).
         pub fn htp_arch(&self) -> Option<&str> {
             self.htp_arch_c.as_ref().and_then(|c| c.to_str().ok())
+        }
+
+        /// Resolved dynamic VTCM budget (size, zero-spill weight threshold, tile dimensions).
+        pub fn vtcm_budget(&self) -> QnnVtcmBudget {
+            self.vtcm_budget
+        }
+
+        /// Active QNN provider option tier (`"v81_full"`, `"legacy_vtcm8"`, `"legacy_noshm"`, or
+        /// `"unset"` before the first session compilation).
+        pub fn htp_session_tier(&self) -> &'static str {
+            match self.htp_tier.load(Ordering::Acquire) {
+                HTP_TIER_FULL_V81 => "v81_full",
+                HTP_TIER_LEGACY_VTCM8 => "legacy_vtcm8",
+                HTP_TIER_LEGACY_NOSHM => "legacy_noshm",
+                _ => "unset",
+            }
         }
 
         /// Return `true` once the `QnnHtpShared` FastRPC zero-copy allocator is active.
@@ -1084,12 +1250,18 @@ pub mod windows_ort_qnn {
                     keys.len(),
                 )
             };
+            let mut tier = HTP_TIER_FULL_V81;
             if self
                 .fns
                 .check(st_ep, "SessionOptionsAppendExecutionProvider(QNN-V81)")
                 .is_err()
             {
                 // Tier 2: Older QNN/ORT build without `htp_arch` / `spill_fill_buffer` / `vtcm_mb=0`.
+                // This is an explicit, recorded configuration fallback (not silent): `vtcm_mb`
+                // becomes `8` instead of `0` (max hardware VTCM) and `htp_arch` is omitted.
+                tracing::warn!(
+                    "QNN HTP full V81 provider options rejected; falling back to legacy vtcm_mb=8 tier"
+                );
                 let keys_fb = [
                     c"backend_path".as_ptr(),
                     c"htp_performance_mode".as_ptr(),
@@ -1117,11 +1289,15 @@ pub mod windows_ort_qnn {
                         keys_fb.len(),
                     )
                 };
+                tier = HTP_TIER_LEGACY_VTCM8;
                 if self
                     .fns
                     .check(st_ep, "SessionOptionsAppendExecutionProvider(QNN+SHM)")
                     .is_err()
                 {
+                    tracing::warn!(
+                        "QNN HTP shared-memory allocator option rejected; falling back without QnnHtpShared"
+                    );
                     st_ep = unsafe {
                         (self.fns.append_ep)(
                             so,
@@ -1131,6 +1307,7 @@ pub mod windows_ort_qnn {
                             keys_fb.len() - 1,
                         )
                     };
+                    tier = HTP_TIER_LEGACY_NOSHM;
                 }
             }
             if let Err(e) = self
@@ -1140,6 +1317,7 @@ pub mod windows_ort_qnn {
                 unsafe { (self.fns.release_session_options)(so) };
                 return Err(e);
             }
+            self.htp_tier.store(tier, Ordering::Release);
             Ok(so)
         }
 
@@ -1183,6 +1361,7 @@ pub mod windows_ort_qnn {
                 mem_info,
                 _anchor_session: Arc::clone(anchor),
                 fns: Arc::clone(&self.fns),
+                alloc_guard: Mutex::new(()),
             });
             *guard = Some(Arc::clone(&pool));
             Some(pool)
@@ -1614,9 +1793,14 @@ pub mod windows_ort_qnn {
                 return Ok(Vec::new());
             }
 
-            // Small VTCM-resident matrices (<= 4 MiB weight): direct zero-spill single MatMul.
+            // Small VTCM-resident matrices: direct zero-spill single MatMul using the dynamically
+            // resolved weight budget (derived from reported/arch VTCM, not a fixed 8 MiB constant).
             let w_bytes = k.saturating_mul(n).saturating_mul(2);
-            if w_bytes <= QNN_VTCM_DIRECT_WEIGHT_BYTES && k <= 2048 && n <= 2048 {
+            let direct_dim_cap = self.vtcm_budget.tile_k.saturating_mul(2);
+            if w_bytes <= self.vtcm_budget.direct_weight_budget_bytes
+                && k <= direct_dim_cap
+                && n <= direct_dim_cap
+            {
                 let mut out_f32 = vec![0.0f32; m * n];
                 let mut row = 0;
                 while row < m {
@@ -1634,9 +1818,12 @@ pub mod windows_ort_qnn {
                 return Ok(out_f32);
             }
 
-            // Large LLM matrices: Zero-Spill VTCM Dual-HMX Tiling (K_TILE=1024, N_TILE=1024 paired via DualMatMul).
-            let tile_k = QNN_VTCM_TILE_K;
-            let tile_n = QNN_VTCM_TILE_N;
+            // Large LLM matrices: zero-spill VTCM Dual-HMX tiling using dynamic VTCM tile dims.
+            // DETERMINISM AUDIT: each `OrtRun` below is synchronous (FastRPC fence completed before
+            // it returns), and the paired tiles / trailing odd N-tile accumulate into `acc_f32`
+            // in fixed ascending `(m0, kb, nb)` order before `scratch.y0`/`y1` are reused.
+            let tile_k = self.vtcm_budget.tile_k.min(QNN_VTCM_TILE_CAP);
+            let tile_n = self.vtcm_budget.tile_n.min(QNN_VTCM_TILE_CAP);
             let k_tiles = k.div_ceil(tile_k);
             let n_tiles = n.div_ceil(tile_n);
 
@@ -1913,9 +2100,10 @@ pub mod windows_ort_qnn {
                 return Ok(Vec::new());
             }
             let w_bytes = k.saturating_mul(n).saturating_mul(2);
-            if w_bytes <= QNN_VTCM_DIRECT_WEIGHT_BYTES
-                && k <= 2048
-                && n <= 2048
+            let direct_dim_cap = self.vtcm_budget.tile_k.saturating_mul(2);
+            if w_bytes <= self.vtcm_budget.direct_weight_budget_bytes
+                && k <= direct_dim_cap
+                && n <= direct_dim_cap
                 && m <= QNN_MAX_M_BUCKET
             {
                 return self.run_single_direct_f16(x_f16, w_kn_f16, m, k, n);
@@ -1944,9 +2132,13 @@ pub mod windows_ort_qnn {
                 return Ok((Vec::new(), Vec::new()));
             }
 
-            // Small VTCM-resident dual direct path (<= 4 MiB total across W0 + W1).
+            // Small VTCM-resident dual direct path (both weights <= the dynamic zero-spill budget).
             let dual_w_bytes = k.saturating_mul(n).saturating_mul(4);
-            if dual_w_bytes <= QNN_VTCM_DIRECT_WEIGHT_BYTES && k <= 1024 && n <= 1024 {
+            let dual_dim_cap = self.vtcm_budget.tile_k;
+            if dual_w_bytes <= self.vtcm_budget.direct_weight_budget_bytes
+                && k <= dual_dim_cap
+                && n <= dual_dim_cap
+            {
                 let mut y0_f32 = vec![0.0f32; m * n];
                 let mut y1_f32 = vec![0.0f32; m * n];
                 let mut row = 0;
@@ -2024,9 +2216,11 @@ pub mod windows_ort_qnn {
                 return Ok((y0_f32, y1_f32));
             }
 
-            // Large DualMatMul: Zero-Spill VTCM Dual-HMX Tiling sharing X_k across W0 & W1!
-            let tile_k = QNN_VTCM_TILE_K;
-            let tile_n = QNN_VTCM_TILE_N;
+            // Large DualMatMul: zero-spill VTCM Dual-HMX tiling sharing X_k across W0 & W1.
+            // DETERMINISM AUDIT: synchronous `OrtRun` completes before the host accumulation of
+            // `scratch.y0`/`y1`; reuse occurs only after both tiles are accumulated in fixed order.
+            let tile_k = self.vtcm_budget.tile_k.min(QNN_VTCM_TILE_CAP);
+            let tile_n = self.vtcm_budget.tile_n.min(QNN_VTCM_TILE_CAP);
             let k_tiles = k.div_ceil(tile_k);
             let n_tiles = n.div_ceil(tile_n);
             let first_bucket = Self::select_m_bucket(m.min(QNN_MAX_M_BUCKET));
