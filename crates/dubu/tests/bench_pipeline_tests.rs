@@ -314,6 +314,7 @@ fn synthetic_run(
             peak_bandwidth_pct_median: Some(50.0),
             avg_kernel_launches: Some(100.0),
             avg_comm_ms: Some(0.0),
+            roofline_floors: None,
         }],
         skipped_lengths: Vec::new(),
         headline_ttft_p50_ms: 100.0,

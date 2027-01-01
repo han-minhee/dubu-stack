@@ -47,6 +47,10 @@ pub struct PerfCellResult {
     pub peak_bandwidth_pct_median: Option<f64>,
     pub avg_kernel_launches: Option<f64>,
     pub avg_comm_ms: Option<f64>,
+    /// Separated prefill roofline floors; `None` when the target exposes no
+    /// model/hardware metrics (HTTP endpoints or missing model profile).
+    #[serde(default)]
+    pub roofline_floors: Option<PerfRooflineFloors>,
 }
 
 /// Optional separated roofline floors attached to perf reports.
@@ -261,6 +265,7 @@ pub async fn run_perf_suite(target: &Target<'_>, cfg: &PerfConfig) -> Result<Per
                 }
             }
 
+            let roofline_floors = target_roofline_floors(target, prompt_len);
             cells.push(summarize_perf_cell(
                 prompt_len,
                 decode_tokens,
@@ -268,6 +273,7 @@ pub async fn run_perf_suite(target: &Target<'_>, cfg: &PerfConfig) -> Result<Per
                 repeats,
                 &all_resps,
                 total_wall_secs,
+                roofline_floors,
             ));
         }
     }
@@ -308,6 +314,53 @@ pub async fn run_perf_suite(target: &Target<'_>, cfg: &PerfConfig) -> Result<Per
     })
 }
 
+fn estimate_active_params(cfg: &crate::models::ModelConfig) -> f64 {
+    let h = cfg.hidden_size as f64;
+    let q = cfg.q_dim() as f64;
+    let kv = cfg.kv_dim() as f64;
+    let n_layers = cfg.n_layers as f64;
+    let attn = n_layers * (h * q * 2.0 + h * kv * 2.0);
+    let ffn = if cfg.n_experts > 0 {
+        let routed = cfg.n_experts_used as f64 * cfg.expert_intermediate_size as f64 * h * 3.0;
+        let shared = cfg.intermediate_size as f64 * h * 3.0;
+        n_layers * (routed + shared)
+    } else {
+        n_layers * cfg.intermediate_size as f64 * h * 3.0
+    };
+    attn + ffn
+}
+
+fn target_roofline_floors(target: &Target<'_>, prompt_tokens: usize) -> Option<PerfRooflineFloors> {
+    match target {
+        Target::Native(nat) => {
+            let weight_bytes = nat.memory_footprint().gpu_weight_bytes;
+            if weight_bytes == 0 || prompt_tokens == 0 {
+                return None;
+            }
+            let active_params = estimate_active_params(&nat.engine.model.config);
+            if !active_params.is_finite() || active_params <= 0.0 {
+                return None;
+            }
+            let profile = nat.engine.profile();
+            let bw_gbs = profile
+                .measured_stream_read_gbs
+                .unwrap_or(profile.estimated_bandwidth_gbs);
+            let tflops = profile.effective_tflops_fp16();
+            if !bw_gbs.is_finite() || bw_gbs <= 0.0 || !tflops.is_finite() || tflops <= 0.0 {
+                return None;
+            }
+            Some(PerfRooflineFloors::from_prefill_shape(
+                prompt_tokens as u64,
+                weight_bytes,
+                active_params,
+                bw_gbs * 1e9,
+                tflops * 1e12,
+            ))
+        }
+        Target::Http(_) => None,
+    }
+}
+
 fn summarize_perf_cell(
     prompt_tokens: usize,
     decode_tokens: usize,
@@ -315,6 +368,7 @@ fn summarize_perf_cell(
     repeats: usize,
     resps: &[GenResponse],
     total_wall_secs: f64,
+    roofline_floors: Option<PerfRooflineFloors>,
 ) -> PerfCellResult {
     let ttfts: Vec<f64> = resps.iter().map(|r| r.ttft_ms).collect();
     let tpots: Vec<f64> = resps
@@ -387,6 +441,7 @@ fn summarize_perf_cell(
         avg_kernel_launches: (!launches.is_empty())
             .then(|| LatencySummary::from_samples(&launches).mean),
         avg_comm_ms: (!comms.is_empty()).then(|| LatencySummary::from_samples(&comms).mean),
+        roofline_floors,
     }
 }
 
@@ -454,5 +509,50 @@ mod roofline_tests {
         let encoded = serde_json::to_string(&floors).unwrap();
         let decoded: PerfRooflineFloors = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, floors);
+    }
+
+    fn sample_cell(roofline_floors: Option<PerfRooflineFloors>) -> PerfCellResult {
+        PerfCellResult {
+            prompt_tokens: 512,
+            decode_tokens: 64,
+            concurrency: 1,
+            repeats: 2,
+            ttft_ms: LatencySummary::default(),
+            tpot_ms: LatencySummary::default(),
+            itl_ms: LatencySummary::default(),
+            prefill_tok_s_median: 1000.0,
+            decode_tok_s_per_req_median: 100.0,
+            aggregate_decode_tok_s: 100.0,
+            goodput_req_s: 1.0,
+            goodput_tok_s: 100.0,
+            slo_attainment_pct: 100.0,
+            effective_bandwidth_gbs_median: Some(200.0),
+            peak_bandwidth_pct_median: Some(50.0),
+            avg_kernel_launches: Some(12.0),
+            avg_comm_ms: Some(0.5),
+            roofline_floors,
+        }
+    }
+
+    #[test]
+    fn perf_cell_result_embeds_roofline_floors_with_legacy_default() {
+        let floors = prefill_roofline_floors(
+            PREFILL_PP512_TOKENS,
+            QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+            QWEN4_35B_A3B_ACTIVE_PARAMS,
+            STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+            STRIX_HALO_WMMA_FLOPS_PER_SEC,
+        );
+        let populated = sample_cell(Some(floors));
+        let encoded = serde_json::to_string(&populated).unwrap();
+        let decoded: PerfCellResult = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.roofline_floors, Some(floors));
+
+        // Legacy JSON without the new field deserializes with None.
+        let mut value = serde_json::to_value(sample_cell(None)).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("roofline_floors");
+        let legacy: PerfCellResult = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.roofline_floors, None);
     }
 }

@@ -870,6 +870,7 @@ fn perf_suite(slo_attainment_pct: f64) -> PerfSuiteResult {
             peak_bandwidth_pct_median: None,
             avg_kernel_launches: None,
             avg_comm_ms: None,
+            roofline_floors: None,
         }],
         skipped_lengths: Vec::new(),
         headline_ttft_p50_ms: 1.0,
