@@ -8,7 +8,7 @@ import shutil
 
 root = Path(__file__).resolve().parents[1]
 catalog = root / "catalog"
-package = root / "crates/dubu/catalog"
+package = root / "crates/dubu-catalog/catalog"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--sync", action="store_true", help="refresh packaged JSON")
 parser.add_argument("--bundle", type=Path, help="output of dubu models build")
@@ -66,7 +66,7 @@ MULTI_FILE_NATIVE = [
 weights = read(catalog / "native-weights.json")
 require(len(weights) == len({w["sha256"] for w in weights}) == 17,
         "expected seventeen distinct native weights")
-catalog_card = (root / "crates/dubu/assets/catalog-card.md").read_text(encoding="utf-8")
+catalog_card = (root / "crates/dubu-catalog/assets/catalog-card.md").read_text(encoding="utf-8")
 cards = {}
 allowed_links = {"README.md", "SHA256SUMS", "LICENSE", "LICENSE.md", "manifest.json", "benchmarks.json"}
 
@@ -203,7 +203,7 @@ if args.bundle:
     require(digest(bundle / "registry.json") ==
             (bundle / "registry.json.sha256").read_text().strip(), "registry checksum")
     require(read(bundle / "native-weights.json") == weights, "rebuild the CLI and bundle")
-    require(digest(bundle / "README.md") == digest(root / "crates/dubu/assets/catalog-card.md"),
+    require(digest(bundle / "README.md") == digest(root / "crates/dubu-catalog/assets/catalog-card.md"),
             "stale catalog card")
     registry = available_registry(read(bundle / "registry.json"))
     args.out.mkdir(parents=True, exist_ok=False)

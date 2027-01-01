@@ -114,5 +114,10 @@ reqwest = { workspace = true, optional = true, features = ["json", "multipart", 
 
 [dev-dependencies]
 bytemuck.workspace = true
-reqwest = { workspace = true, features = ["json", "multipart", "rustls-tls", "stream"] }
 tokio-tungstenite.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+reqwest = { workspace = true, features = ["json", "multipart", "native-tls", "stream"] }
+
+[target.'cfg(not(target_os = "windows"))'.dev-dependencies]
+reqwest = { workspace = true, features = ["json", "multipart", "rustls-tls", "stream"] }

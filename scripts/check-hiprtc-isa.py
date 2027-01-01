@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Exact concatenation order from crates/dubu/src/kernels/hiprtc/kernels.rs.
+# Exact concatenation order from crates/dubu-kernels/src/kernels/hiprtc/kernels.rs.
 HIPRTC_SRC_FILES = [
     "01_prelude.hip",
     "02_gemm_base.hip",
@@ -262,7 +262,7 @@ def main() -> int:
     ap.add_argument(
         "--src-dir",
         type=Path,
-        default=Path("crates/dubu/src/kernels/hiprtc/src"),
+        default=Path("crates/dubu-kernels/src/kernels/hiprtc/src"),
         help="Path to hiprtc/src directory",
     )
     ap.add_argument("--arches", default="gfx1151,gfx1150", help="Comma-separated gfx arches")
