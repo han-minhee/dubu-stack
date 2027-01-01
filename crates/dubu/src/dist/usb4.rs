@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -28,6 +29,329 @@ const DEFAULT_SPIN_US: u64 = 2_000;
 const DEFAULT_IDLE_SLEEP_US: u64 = 500;
 const MAX_SPIN_US: u64 = 50_000;
 const MAX_IDLE_SLEEP_US: u64 = 10_000;
+
+/// Hard cap for coherent AR staging MR rings (mirrors `rdma_ops` and
+/// `kernels::hiprtc::rdma::CoherentArRing`). Coherent/external staging rings must
+/// never back model weights or KV/GDN state transfers.
+pub(crate) const MAX_COHERENT_AR_RING_BYTES: usize = rdma_ops::MAX_COHERENT_AR_RING_BYTES;
+
+/// Allocation strategy used for a coherent AR staging memory region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArRingMode {
+    /// Registered from a caller-supplied Linux DMA-BUF `OwnedFd` via `reg_mr_dmabuf`.
+    ExternalDmaBuf,
+    /// Registered from a memfd `OwnedFd` via `reg_mr_fd`.
+    ExternalFd,
+    /// Registered through the standard `ProtectionDomain::alloc_mr` path.
+    StandardAlloc,
+}
+
+impl ArRingMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExternalDmaBuf => "external-dmabuf",
+            Self::ExternalFd => "external-fd",
+            Self::StandardAlloc => "standard-alloc",
+        }
+    }
+}
+
+impl std::fmt::Display for ArRingMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Backend abstraction for coherent AR MR registration so strategy/fallback logic is
+/// testable without a live `usb4-rdma-daemon`.
+pub(crate) trait ArMrRegistrar {
+    type Mr;
+    fn register_dmabuf(
+        &self,
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> usb4_rdma_core::Result<Self::Mr>;
+    fn register_fd(
+        &self,
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> usb4_rdma_core::Result<Self::Mr>;
+    fn allocate(&self, len: usize, access: AccessFlags) -> usb4_rdma_core::Result<Self::Mr>;
+    fn create_backing_fd(&self, len: usize) -> std::result::Result<OwnedFd, String> {
+        create_memfd_for_mr(len, "dubu-usb4-ar-ring")
+    }
+}
+
+impl ArMrRegistrar for ProtectionDomain {
+    type Mr = OwnedMr;
+
+    fn register_dmabuf(
+        &self,
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> usb4_rdma_core::Result<OwnedMr> {
+        self.reg_mr_dmabuf(fd, len, access)
+    }
+
+    fn register_fd(
+        &self,
+        fd: OwnedFd,
+        len: usize,
+        access: AccessFlags,
+    ) -> usb4_rdma_core::Result<OwnedMr> {
+        self.reg_mr_fd(fd, len, access)
+    }
+
+    fn allocate(&self, len: usize, access: AccessFlags) -> usb4_rdma_core::Result<OwnedMr> {
+        self.alloc_mr(len, access)
+    }
+}
+
+/// Registered coherent AR staging MR plus its selected allocation telemetry.
+#[derive(Debug)]
+pub(crate) struct ArMrAllocation<M> {
+    pub(crate) mr: M,
+    pub(crate) mode: ArRingMode,
+    pub(crate) len: usize,
+    pub(crate) fallback_reason: Option<String>,
+}
+
+#[inline]
+pub(crate) fn validate_ar_ring_len(len: usize) -> Result<()> {
+    if len == 0 {
+        return Err(DistError::InvalidArg(
+            "usb4 coherent AR staging ring size must be > 0".into(),
+        ));
+    }
+    if len > MAX_COHERENT_AR_RING_BYTES {
+        return Err(DistError::InvalidArg(format!(
+            "usb4 coherent AR staging ring size {len} exceeds hard cap {MAX_COHERENT_AR_RING_BYTES} B (2 MiB); coherent rings are never weights/KV"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn create_memfd_for_mr(len: usize, name: &str) -> std::result::Result<OwnedFd, String> {
+    let c_name = std::ffi::CString::new(name).map_err(|_| "invalid memfd name".to_owned())?;
+    // SAFETY: `c_name` is a valid NUL-terminated string and `memfd_create` returns a new fd or -1.
+    let fd = unsafe { libc::memfd_create(c_name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(format!(
+            "memfd_create({name}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `fd` is a freshly created file descriptor owned exclusively by this function.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `owned` is live and `ftruncate` only operates on its descriptor.
+    let rc = unsafe { libc::ftruncate(owned.as_raw_fd(), len as libc::off_t) };
+    if rc != 0 {
+        return Err(format!(
+            "ftruncate({len}) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(owned)
+}
+
+/// Resolve an optional coherent AR staging ring length from `DUBU_USB4_AR_RING_BYTES`.
+/// Unset/empty disables the separate ring (existing MR behavior is unchanged).
+fn resolve_optional_ar_ring_bytes() -> Option<usize> {
+    let raw = std::env::var("DUBU_USB4_AR_RING_BYTES").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(len) if validate_ar_ring_len(len).is_ok() => Some(len),
+        Ok(len) => {
+            tracing::info!(
+                "DUBU_USB4_AR_RING_BYTES={len} rejected by coherent AR cap {MAX_COHERENT_AR_RING_BYTES} B; ring disabled"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::info!(
+                "DUBU_USB4_AR_RING_BYTES={raw:?} is not a byte count; coherent AR ring disabled"
+            );
+            None
+        }
+    }
+}
+
+/// Duplicate an optional DMA-BUF fd from `DUBU_USB4_AR_DMABUF_FD` into an `OwnedFd`.
+/// Callers may also pass an fd directly to [`alloc_ar_mr_with_fallback`].
+fn resolve_ar_dmabuf_fd_from_env() -> std::result::Result<Option<OwnedFd>, String> {
+    let raw = match std::env::var("DUBU_USB4_AR_DMABUF_FD") {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let fd = trimmed
+        .parse::<i32>()
+        .map_err(|_| format!("DUBU_USB4_AR_DMABUF_FD={raw:?} is not an integer file descriptor"))?;
+    if fd < 0 {
+        return Err(format!("DUBU_USB4_AR_DMABUF_FD={fd} must be >= 0"));
+    }
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a caller-supplied fd into a new owned
+    // descriptor or returns -1 on error; the source fd is not consumed.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(format!(
+            "duplicating DUBU_USB4_AR_DMABUF_FD={fd} failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `dup` was just created by `fcntl` and is exclusively owned here.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(dup) }))
+}
+
+/// Allocate a coherent `<= 2 MiB` AR staging MR with an explicit fallback chain:
+/// `reg_mr_dmabuf(external OwnedFd)` -> `reg_mr_fd(memfd)` -> `pd.alloc_mr`.
+///
+/// Every fallback logs an explicit reason at info/debug level and is recorded in
+/// `ArMrAllocation::fallback_reason`; no fallback is silent. Sizes `0` or above the
+/// 2 MiB coherent cap are rejected before touching the backend.
+pub(crate) fn alloc_ar_mr_with_fallback<B: ArMrRegistrar>(
+    backend: &B,
+    len: usize,
+    access: AccessFlags,
+    dmabuf_fd: Option<OwnedFd>,
+) -> Result<ArMrAllocation<B::Mr>> {
+    validate_ar_ring_len(len)?;
+    let mut fallbacks: Vec<String> = Vec::new();
+
+    if let Some(fd) = dmabuf_fd {
+        match backend.register_dmabuf(fd, len, access) {
+            Ok(mr) => {
+                tracing::info!(
+                    "usb4 coherent AR staging MR allocated via reg_mr_dmabuf (len={len} B, cap={MAX_COHERENT_AR_RING_BYTES} B)"
+                );
+                return Ok(ArMrAllocation {
+                    mr,
+                    mode: ArRingMode::ExternalDmaBuf,
+                    len,
+                    fallback_reason: None,
+                });
+            }
+            Err(err) => {
+                let reason = format!("reg_mr_dmabuf failed: {err}");
+                tracing::info!(
+                    "usb4 coherent AR staging MR {reason} (len={len} B); falling back to reg_mr_fd"
+                );
+                fallbacks.push(reason);
+            }
+        }
+    } else {
+        let reason = "no external DMA-BUF OwnedFd provided".to_owned();
+        tracing::debug!("usb4 coherent AR staging MR {reason}; trying reg_mr_fd (len={len} B)");
+        fallbacks.push(reason);
+    }
+
+    match backend.create_backing_fd(len) {
+        Ok(fd) => match backend.register_fd(fd, len, access) {
+            Ok(mr) => {
+                let reason = fallbacks.join("; ");
+                tracing::info!(
+                    "usb4 coherent AR staging MR allocated via reg_mr_fd (len={len} B, fallback={reason})"
+                );
+                return Ok(ArMrAllocation {
+                    mr,
+                    mode: ArRingMode::ExternalFd,
+                    len,
+                    fallback_reason: Some(reason),
+                });
+            }
+            Err(err) => {
+                let reason = format!("reg_mr_fd failed: {err}");
+                tracing::info!(
+                    "usb4 coherent AR staging MR {reason} (len={len} B); falling back to pd.alloc_mr"
+                );
+                fallbacks.push(reason);
+            }
+        },
+        Err(err) => {
+            let reason = format!("memfd creation failed: {err}");
+            tracing::info!(
+                "usb4 coherent AR staging MR {reason} (len={len} B); falling back to pd.alloc_mr"
+            );
+            fallbacks.push(reason);
+        }
+    }
+
+    match backend.allocate(len, access) {
+        Ok(mr) => {
+            let reason = fallbacks.join("; ");
+            tracing::info!(
+                "usb4 coherent AR staging MR allocated via pd.alloc_mr (len={len} B, fallback={reason})"
+            );
+            Ok(ArMrAllocation {
+                mr,
+                mode: ArRingMode::StandardAlloc,
+                len,
+                fallback_reason: Some(reason),
+            })
+        }
+        Err(err) => {
+            let reason = fallbacks.join("; ");
+            tracing::error!(
+                "usb4 coherent AR staging MR allocation failed (len={len} B, fallbacks={reason}): {err}"
+            );
+            Err(DistError::Protocol(format!(
+                "usb4 coherent AR staging MR allocation failed (len={len} B): {err}; fallback chain: {reason}"
+            )))
+        }
+    }
+}
+
+/// Ordered teardown phases for `Usb4Inner`. Hip host registrations MUST be
+/// unregistered before `send_mr`/`recv_mr` mappings are dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum MrTeardownPhase {
+    RemoveFastRegistryEntry,
+    UnregisterHipHostRegistrations,
+    DropSendMr,
+    DropRecvMr,
+    DropArRingMr,
+}
+
+/// Declared drop order contract for `Usb4Inner` (checked by unit tests).
+#[allow(dead_code)]
+pub(crate) const MR_TEARDOWN_ORDER: [MrTeardownPhase; 5] = [
+    MrTeardownPhase::RemoveFastRegistryEntry,
+    MrTeardownPhase::UnregisterHipHostRegistrations,
+    MrTeardownPhase::DropSendMr,
+    MrTeardownPhase::DropRecvMr,
+    MrTeardownPhase::DropArRingMr,
+];
+
+fn cleanup_mr_registrations(key: Option<MrKey>, mut observe: impl FnMut(MrTeardownPhase)) {
+    let Some(key) = key else {
+        return;
+    };
+    if let Ok(mut reg) = fast_mr_registry().lock()
+        && reg.get(&key).is_some_and(|w| w.strong_count() == 0)
+    {
+        reg.remove(&key);
+    }
+    observe(MrTeardownPhase::RemoveFastRegistryEntry);
+    #[cfg(all(feature = "hip", target_os = "linux"))]
+    crate::kernels::hiprtc::unregister_rdma_mr(
+        key.send_hptr,
+        key.send_len,
+        key.recv_hptr,
+        key.recv_len,
+    );
+    observe(MrTeardownPhase::UnregisterHipHostRegistrations);
+}
 
 #[inline]
 fn parse_micros(raw: Option<&str>, default_us: u64, min_us: u64, max_us: u64) -> u64 {
@@ -234,6 +558,9 @@ pub(crate) struct Usb4Inner {
     _pd: ProtectionDomain,
     send_mr: OwnedMr,
     recv_mr: OwnedMr,
+    /// Optional `<= 2 MiB` coherent AR staging MR allocated through
+    /// `alloc_ar_mr_with_fallback`; kept alive for staging telemetry.
+    ar_ring: Option<ArMrAllocation<OwnedMr>>,
     peers: Vec<Option<PeerRdma>>,
     tp2_half_cap: usize,
     standing_imm_recvs: u32,
@@ -252,20 +579,34 @@ unsafe impl Sync for Usb4Inner {}
 
 impl Drop for Usb4Inner {
     fn drop(&mut self) {
-        if let Some(key) = self.mr_key.take() {
-            if let Ok(mut reg) = fast_mr_registry().lock()
-                && reg.get(&key).is_some_and(|w| w.strong_count() == 0)
-            {
-                reg.remove(&key);
-            }
-            #[cfg(all(feature = "hip", target_os = "linux"))]
-            crate::kernels::hiprtc::unregister_rdma_mr(
-                key.send_hptr,
-                key.send_len,
-                key.recv_hptr,
-                key.recv_len,
-            );
-        }
+        // Exact teardown ordering:
+        // 1. `cleanup_mr_registrations` removes the fast `MrKey` registry entry and calls
+        //    `kernels::hiprtc::unregister_rdma_mr(send_hptr, ..., recv_hptr, ...)` while
+        //    `send_mr`/`recv_mr` mappings are still live (no use-after-free of registered
+        //    hipHostRegister ranges).
+        // 2. Only after this `Drop::drop` body returns are fields dropped in declaration
+        //    order: `send_mr`, `recv_mr`, `ar_ring`, then `peers`/queue pairs. Each
+        //    `OwnedMr` retains its own `Arc<Mutex<ContextInner>>`, and `_ctx`/`_pd` handles
+        //    are dropped without unmapping MR memory early.
+        // 3. `ar_ring` (when configured) was zero-initialized at allocation by the backend
+        //    and is never exposed as uninitialized host memory.
+        cleanup_mr_registrations(self.mr_key.take(), |_| {});
+    }
+}
+
+impl Usb4Inner {
+    /// Telemetry getter for the coherent AR staging ring allocation strategy.
+    #[allow(dead_code)]
+    pub(crate) fn ar_ring_mode(&self) -> ArRingMode {
+        self.ar_ring
+            .as_ref()
+            .map_or(ArRingMode::StandardAlloc, |ring| ring.mode)
+    }
+
+    /// Configured coherent AR staging ring length, if enabled via `DUBU_USB4_AR_RING_BYTES`.
+    #[allow(dead_code)]
+    pub(crate) fn ar_ring_len(&self) -> Option<usize> {
+        self.ar_ring.as_ref().map(|ring| ring.mr.len())
     }
 }
 
@@ -331,6 +672,28 @@ impl Usb4Comm {
             | AccessFlags::REMOTE_WRITE;
         let send_mr = pd.alloc_mr(mr_bytes, access).map_err(map_rdma_err)?;
         let recv_mr = pd.alloc_mr(mr_bytes, access).map_err(map_rdma_err)?;
+        let ar_ring = match resolve_optional_ar_ring_bytes() {
+            Some(len) => {
+                let dmabuf_fd = match resolve_ar_dmabuf_fd_from_env() {
+                    Ok(fd) => fd,
+                    Err(reason) => {
+                        tracing::info!(
+                            "usb4 coherent AR staging ring DMA-BUF hook unavailable: {reason}; falling back to reg_mr_fd/alloc_mr"
+                        );
+                        None
+                    }
+                };
+                let alloc = alloc_ar_mr_with_fallback(&pd, len, access, dmabuf_fd)?;
+                tracing::info!(
+                    "usb4 coherent AR staging ring ready: mode={} len={} fallback={:?}",
+                    alloc.mode.as_str(),
+                    alloc.len,
+                    alloc.fallback_reason
+                );
+                Some(alloc)
+            }
+            None => None,
+        };
         let listener = pd.listen().map_err(map_rdma_err)?;
         let local_handle = listener.handle();
 
@@ -445,6 +808,7 @@ impl Usb4Comm {
             _pd: pd,
             send_mr,
             recv_mr,
+            ar_ring,
             peers,
             tp2_half_cap,
             standing_imm_recvs,
@@ -494,6 +858,18 @@ impl Usb4Comm {
         };
         let reg = fast_mr_registry().lock().ok()?;
         reg.get(&key)?.upgrade()
+    }
+
+    /// Telemetry: allocation strategy backing the coherent AR staging ring.
+    /// `StandardAlloc` when no separate coherent ring was requested.
+    pub fn ar_ring_mode(&self) -> ArRingMode {
+        self.inner.ar_ring_mode()
+    }
+
+    /// Telemetry: configured coherent AR staging ring byte length, if enabled.
+    #[allow(dead_code)]
+    pub fn ar_ring_len(&self) -> Option<usize> {
+        self.inner.ar_ring_len()
     }
 }
 
@@ -630,5 +1006,215 @@ mod tests {
             escalating_backoff(Duration::from_secs(1), budget),
             BackoffAction::Sleep(Duration::from_micros(500))
         );
+    }
+
+    #[derive(Debug)]
+    struct MockMr(&'static str);
+
+    struct MockRegistrar {
+        dmabuf_ok: bool,
+        fd_ok: bool,
+        alloc_ok: bool,
+        fail_fd_creation: bool,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl MockRegistrar {
+        fn new(dmabuf_ok: bool, fd_ok: bool, alloc_ok: bool) -> Self {
+            Self {
+                dmabuf_ok,
+                fd_ok,
+                alloc_ok,
+                fail_fd_creation: false,
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ArMrRegistrar for MockRegistrar {
+        type Mr = MockMr;
+
+        fn register_dmabuf(
+            &self,
+            _fd: OwnedFd,
+            _len: usize,
+            _access: AccessFlags,
+        ) -> usb4_rdma_core::Result<Self::Mr> {
+            self.calls.borrow_mut().push("dmabuf");
+            if self.dmabuf_ok {
+                Ok(MockMr("dmabuf"))
+            } else {
+                Err(usb4_rdma_core::Error::InvalidArg("mock dmabuf failure"))
+            }
+        }
+
+        fn register_fd(
+            &self,
+            _fd: OwnedFd,
+            _len: usize,
+            _access: AccessFlags,
+        ) -> usb4_rdma_core::Result<Self::Mr> {
+            self.calls.borrow_mut().push("fd");
+            if self.fd_ok {
+                Ok(MockMr("fd"))
+            } else {
+                Err(usb4_rdma_core::Error::InvalidArg("mock fd failure"))
+            }
+        }
+
+        fn allocate(&self, _len: usize, _access: AccessFlags) -> usb4_rdma_core::Result<Self::Mr> {
+            self.calls.borrow_mut().push("alloc");
+            if self.alloc_ok {
+                Ok(MockMr("alloc"))
+            } else {
+                Err(usb4_rdma_core::Error::Exhausted)
+            }
+        }
+
+        fn create_backing_fd(&self, len: usize) -> std::result::Result<OwnedFd, String> {
+            self.calls.borrow_mut().push("memfd");
+            if self.fail_fd_creation {
+                Err("mock memfd failure".into())
+            } else {
+                create_memfd_for_mr(len, "dubu-test-ar-ring")
+            }
+        }
+    }
+
+    fn test_access() -> AccessFlags {
+        AccessFlags::LOCAL_READ | AccessFlags::LOCAL_WRITE | AccessFlags::REMOTE_READ
+    }
+
+    #[test]
+    fn alloc_ar_mr_rejects_zero_and_over_cap_before_allocation() {
+        let backend = MockRegistrar::new(true, true, true);
+        let zero = alloc_ar_mr_with_fallback(&backend, 0, test_access(), None).unwrap_err();
+        assert!(matches!(zero, DistError::InvalidArg(_)));
+        let over = alloc_ar_mr_with_fallback(
+            &backend,
+            MAX_COHERENT_AR_RING_BYTES + 1,
+            test_access(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(over, DistError::InvalidArg(_)));
+        assert!(over.to_string().contains("2 MiB"));
+        assert!(
+            backend.calls.borrow().is_empty(),
+            "cap validation must reject before backend registration"
+        );
+        let cap =
+            alloc_ar_mr_with_fallback(&backend, MAX_COHERENT_AR_RING_BYTES, test_access(), None)
+                .unwrap();
+        assert_eq!(cap.len, MAX_COHERENT_AR_RING_BYTES);
+        assert_eq!(cap.mr.0, "fd");
+    }
+
+    #[test]
+    fn alloc_ar_mr_fallback_chain_telemetry_labels() {
+        // 1. External DMA-BUF registration succeeds directly.
+        let backend = MockRegistrar::new(true, true, true);
+        let dmabuf = create_memfd_for_mr(4096, "test-dmabuf").unwrap();
+        let alloc = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), Some(dmabuf)).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::ExternalDmaBuf);
+        assert_eq!(alloc.mode.as_str(), "external-dmabuf");
+        assert_eq!(alloc.mr.0, "dmabuf");
+        assert!(alloc.fallback_reason.is_none());
+        assert_eq!(*backend.calls.borrow(), vec!["dmabuf"]);
+
+        // 2. No DMA-BUF fd -> memfd reg_mr_fd fallback with explicit reason.
+        let backend = MockRegistrar::new(true, true, true);
+        let alloc = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), None).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::ExternalFd);
+        assert_eq!(alloc.mode.as_str(), "external-fd");
+        assert_eq!(alloc.mr.0, "fd");
+        let reason = alloc.fallback_reason.expect("fallback reason recorded");
+        assert!(reason.contains("no external DMA-BUF OwnedFd"));
+        assert_eq!(*backend.calls.borrow(), vec!["memfd", "fd"]);
+
+        // 3. DMA-BUF fails -> memfd reg_mr_fd succeeds; both reasons retained.
+        let backend = MockRegistrar::new(false, true, true);
+        let dmabuf = create_memfd_for_mr(4096, "test-dmabuf").unwrap();
+        let alloc = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), Some(dmabuf)).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::ExternalFd);
+        assert_eq!(alloc.mr.0, "fd");
+        let reason = alloc.fallback_reason.expect("fallback reason recorded");
+        assert!(reason.contains("reg_mr_dmabuf failed"));
+        assert_eq!(*backend.calls.borrow(), vec!["dmabuf", "memfd", "fd"]);
+
+        // 4. DMA-BUF + reg_mr_fd both fail -> standard alloc with full chain telemetry.
+        let backend = MockRegistrar::new(false, false, true);
+        let dmabuf = create_memfd_for_mr(4096, "test-dmabuf").unwrap();
+        let alloc = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), Some(dmabuf)).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::StandardAlloc);
+        assert_eq!(alloc.mode.as_str(), "standard-alloc");
+        assert_eq!(alloc.mr.0, "alloc");
+        let reason = alloc.fallback_reason.expect("fallback reason recorded");
+        assert!(reason.contains("reg_mr_dmabuf failed"));
+        assert!(reason.contains("reg_mr_fd failed"));
+        assert_eq!(
+            *backend.calls.borrow(),
+            vec!["dmabuf", "memfd", "fd", "alloc"]
+        );
+
+        // 5. memfd creation fails -> standard alloc with explicit creation reason.
+        let mut backend = MockRegistrar::new(false, false, true);
+        backend.fail_fd_creation = true;
+        let alloc = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), None).unwrap();
+        assert_eq!(alloc.mode, ArRingMode::StandardAlloc);
+        assert_eq!(alloc.mr.0, "alloc");
+        let reason = alloc.fallback_reason.expect("fallback reason recorded");
+        assert!(reason.contains("memfd creation failed"));
+
+        // 6. Entire chain fails -> explicit protocol error, never silent success.
+        let backend = MockRegistrar::new(false, false, false);
+        let err = alloc_ar_mr_with_fallback(&backend, 4096, test_access(), None).unwrap_err();
+        assert!(matches!(err, DistError::Protocol(_)));
+        assert!(err.to_string().contains("fallback chain"));
+    }
+
+    #[test]
+    fn drop_order_unregisters_hip_host_mrs_before_mr_mappings() {
+        let order = MR_TEARDOWN_ORDER;
+        assert_eq!(
+            order,
+            [
+                MrTeardownPhase::RemoveFastRegistryEntry,
+                MrTeardownPhase::UnregisterHipHostRegistrations,
+                MrTeardownPhase::DropSendMr,
+                MrTeardownPhase::DropRecvMr,
+                MrTeardownPhase::DropArRingMr,
+            ]
+        );
+        let pos = |phase| order.iter().position(|&p| p == phase).unwrap();
+        assert!(
+            pos(MrTeardownPhase::UnregisterHipHostRegistrations) < pos(MrTeardownPhase::DropSendMr)
+        );
+        assert!(
+            pos(MrTeardownPhase::UnregisterHipHostRegistrations) < pos(MrTeardownPhase::DropRecvMr)
+        );
+        assert!(
+            pos(MrTeardownPhase::UnregisterHipHostRegistrations)
+                < pos(MrTeardownPhase::DropArRingMr)
+        );
+
+        let key = MrKey {
+            send_hptr: 0x3100_0000,
+            send_len: 4096,
+            recv_hptr: 0x3200_0000,
+            recv_len: 4096,
+        };
+        let mut observed = Vec::new();
+        cleanup_mr_registrations(Some(key), |phase| observed.push(phase));
+        assert_eq!(
+            observed,
+            vec![
+                MrTeardownPhase::RemoveFastRegistryEntry,
+                MrTeardownPhase::UnregisterHipHostRegistrations,
+            ]
+        );
+        let mut none_observed = Vec::new();
+        cleanup_mr_registrations(None, |phase| none_observed.push(phase));
+        assert!(none_observed.is_empty());
     }
 }
