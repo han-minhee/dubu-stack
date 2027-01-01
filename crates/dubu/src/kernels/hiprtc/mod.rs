@@ -213,7 +213,7 @@ impl HiprtcRuntime {
                 "hiprtc targets RDNA gfx11*/gfx12* or CDNA gfx94*/gfx95*, got {arch}"
             ));
         }
-        let (module, _cache_hit) =
+        let (module, _cache_stats) =
             load_or_compile_hsaco(api, &arch, strict, kernels::HIPRTC_KERNEL_SRC)?;
 
         let cdna_names = [
@@ -1604,25 +1604,25 @@ mod cache_tests {
         let k1 = hsaco_cache_key(
             "gfx1151",
             "7.2",
-            false,
             "-std=c++17 -O3 -ffast-math",
             "int x;",
+            "none",
         );
         let k2 = hsaco_cache_key(
             "gfx1151",
             "7.2",
-            false,
             "-std=c++17 -O3 -ffast-math",
             "int x;",
+            "none",
         );
         let k3 = hsaco_cache_key(
             "gfx1150",
             "7.2",
-            false,
             "-std=c++17 -O3 -ffast-math",
             "int x;",
+            "none",
         );
-        let k4 = hsaco_cache_key("gfx1151", "7.2", true, "-std=c++17 -O3", "int x;");
+        let k4 = hsaco_cache_key("gfx1151", "7.2", "-std=c++17 -O3", "int x;", "none");
         assert_eq!(k1, k2);
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
@@ -1632,22 +1632,28 @@ mod cache_tests {
         let root = dir.path();
         let mut fake_elf = vec![0u8; 2048];
         fake_elf[..4].copy_from_slice(b"\x7fELF");
+        fake_elf[4] = 2; // ELFCLASS64
+        fake_elf[5] = 1; // ELFDATA2LSB
+        fake_elf[18..20].copy_from_slice(&0x00E0u16.to_le_bytes()); // EM_AMDGPU
 
         let p1 = hsaco_cache_path(root, &k1);
-        write_hsaco_cache(root, &p1, &fake_elf);
-        assert_eq!(read_hsaco_cache(&p1).as_deref(), Some(fake_elf.as_slice()));
+        write_hsaco_cache(root, &p1, &k1, &fake_elf);
+        assert_eq!(
+            read_hsaco_cache(&p1, &k1).as_deref(),
+            Some(fake_elf.as_slice())
+        );
 
         // Reject corrupt non-ELF payload and delete it on read.
         let bad = hsaco_cache_path(root, &k3);
         std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
         std::fs::write(&bad, vec![0x42u8; 2048]).unwrap();
-        assert!(read_hsaco_cache(&bad).is_none());
+        assert!(read_hsaco_cache(&bad, &k3).is_none());
         assert!(!bad.exists());
 
         // Evict oldest file when over budget.
         let p4 = hsaco_cache_path(root, &k4);
-        write_hsaco_cache(root, &p4, &fake_elf);
-        evict_hsaco_cache_lru(root, 2048);
+        write_hsaco_cache(root, &p4, &k4, &fake_elf);
+        evict_hsaco_cache_lru(root, 3000);
         assert!(!p1.exists() || !p4.exists());
         assert!(p1.exists() || p4.exists());
     }
