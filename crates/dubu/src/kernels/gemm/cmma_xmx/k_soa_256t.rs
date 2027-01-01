@@ -11,6 +11,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] bm: usize,
     #[comptime] two_m: bool,
     #[comptime] compact: bool,
 ) {
@@ -21,7 +22,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
     let n_tiles = CUBE_COUNT_X as usize;
     let swz = swizzle_tile_packed();
     let r_base = (swz % n_tiles) * 64usize;
-    let b_base = (swz / n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * bm;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -32,7 +33,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
     let spr_u32 = sb_per_row * 8usize;
     let compact_sm_row = sb_per_row * 5usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(4096usize);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(bm * 64usize));
     let mut sh_w = Shared::<[f16]>::new_slice(4096usize);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
 
@@ -43,8 +44,8 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
 
     for blk in 0..k_tiles {
         if tid < 128usize {
-            cmma_xmx_load_x_64x64_pad0(
-                x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, 128usize,
+            cmma_xmx_load_x_bm_64_pad0(
+                x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, bm, 128usize,
             );
         } else {
             let wt = tid - 128usize;
@@ -100,10 +101,10 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
             }
         }
         sync_cube();
-        cmma_xmx_step_bk64_256t_2x2(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, two_m);
+        cmma_xmx_step_bm_bk64_256t(&sh_x, &sh_w, &c0, &c1, &c2, &c3, p, bm, two_m);
         sync_cube();
     }
-    store_xmx_2x2_tiles(
+    store_xmx_bm_2x2_tiles(
         &mut sh_out,
         out,
         &c0,
@@ -118,6 +119,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_soa_xmx_64x64_bk64_256t_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        bm,
         two_m,
     );
 }

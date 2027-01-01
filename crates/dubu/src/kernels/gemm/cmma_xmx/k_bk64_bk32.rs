@@ -74,6 +74,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] bm: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -84,7 +85,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
     let n_tiles = CUBE_COUNT_X as usize;
     let swz = swizzle_tile_packed();
     let r_base = (swz % n_tiles) * 64usize;
-    let b_base = (swz / n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * bm;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -92,7 +93,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
     let k_tiles = cols_u / 64usize;
     let row_stride_v4 = (cols_u / 256usize) * 9usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(SH64_LEN);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(bm * LDK64));
     let mut sh_w = Shared::<[f16]>::new_slice(SH64_LEN);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
 
@@ -109,7 +110,9 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
     let half = tid % 2usize;
 
     for blk in 0..k_tiles {
-        cmma_xmx_load_x_64x64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        cmma_xmx_load_x_bm_64(
+            x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, bm,
+        );
         load_q4k_direct_tile_64x64(
             raw_v4,
             &mut sh_w,
@@ -121,13 +124,13 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
             blk,
         );
         sync_cube();
-        cmma_xmx_step_bk64(
-            &sh_x, &sh_w, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7, p, n_planes,
+        cmma_xmx_step_bm_bk64(
+            &sh_x, &sh_w, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7, p, n_planes, bm,
         );
         sync_cube();
     }
 
-    store_xmx_64x64_tiles(
+    store_xmx_bm_64_tiles(
         &mut sh_out,
         out,
         &c0,
@@ -147,10 +150,11 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_xmx_64x64_bk64_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        bm,
     );
 }
 
-/// Fused Intel XMX `8x16x16` Gate + Up + SwiGLU for raw GGML `Q4_K` (`64x64x64`, `22 KiB` SLM).
+/// Fused Intel XMX `8x16x16` Gate + Up + SwiGLU for raw GGML `Q4_K` (`BMx64x64`, `CubeDim = 128`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_kernel(
@@ -161,6 +165,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] bm: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = PLANE_POS as usize;
@@ -171,7 +176,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
     let n_tiles = CUBE_COUNT_X as usize;
     let swz = swizzle_tile_packed();
     let r_base = (swz % n_tiles) * 64usize;
-    let b_base = (swz / n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * bm;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -179,7 +184,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
     let k_tiles = cols_u / 64usize;
     let row_stride_v4 = (cols_u / 256usize) * 9usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(SH64_LEN);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(bm * LDK64));
     let mut sh_w = Shared::<[f16]>::new_slice(SH64_LEN);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
 
@@ -204,7 +209,9 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
     let half = tid % 2usize;
 
     for blk in 0..k_tiles {
-        cmma_xmx_load_x_64x64(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        cmma_xmx_load_x_bm_64(
+            x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, bm,
+        );
         load_q4k_direct_tile_64x64(
             g_raw,
             &mut sh_w,
@@ -216,8 +223,8 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
             blk,
         );
         sync_cube();
-        cmma_xmx_step_bk64(
-            &sh_x, &sh_w, &g0, &g1, &g2, &g3, &g4, &g5, &g6, &g7, p, n_planes,
+        cmma_xmx_step_bm_bk64(
+            &sh_x, &sh_w, &g0, &g1, &g2, &g3, &g4, &g5, &g6, &g7, p, n_planes, bm,
         );
         sync_cube();
         load_q4k_direct_tile_64x64(
@@ -231,13 +238,13 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
             blk,
         );
         sync_cube();
-        cmma_xmx_step_bk64(
-            &sh_x, &sh_w, &u0, &u1, &u2, &u3, &u4, &u5, &u6, &u7, p, n_planes,
+        cmma_xmx_step_bm_bk64(
+            &sh_x, &sh_w, &u0, &u1, &u2, &u3, &u4, &u5, &u6, &u7, p, n_planes, bm,
         );
         sync_cube();
     }
 
-    store_xmx_64x64_swiglu_tiles(
+    store_xmx_bm_64_swiglu_tiles(
         &mut sh_out,
         out,
         &g0,
@@ -264,6 +271,7 @@ pub(in crate::kernels::gemm) fn gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk64_ke
         r_base,
         batch_u,
         rows_u,
+        bm,
     );
 }
 

@@ -27,8 +27,9 @@ pub(crate) use steps::{
     cmma_xmx_load_x_64x32, cmma_xmx_step_bk32, store_xmx_64x64_tiles, zero_xmx_acc,
 };
 use steps::{
-    cmma_xmx_load_x_64x64, cmma_xmx_step_bk64, store_xmx_64x64_swiglu_tiles, store_xmx_tile,
-    store_xmx_tile_swiglu,
+    cmma_xmx_load_x_bm_32, cmma_xmx_load_x_bm_64, cmma_xmx_step_bm_bk32, cmma_xmx_step_bm_bk64,
+    store_xmx_64x64_swiglu_tiles, store_xmx_bm_64_swiglu_tiles, store_xmx_bm_64_tiles,
+    store_xmx_tile, store_xmx_tile_swiglu,
 };
 mod k_bk64_bk32;
 use k_bk64_bk32::{
@@ -39,9 +40,9 @@ use k_bk64_bk32::{
 mod k_256t_pad0;
 pub(crate) use k_256t_pad0::{can_use_xmx, can_use_xmx_256t_pad0, can_use_xmx_rq_bk64_256t};
 use k_256t_pad0::{
-    cmma_xmx_load_x_64x64_pad0, cmma_xmx_step_bk64_256t_2x2,
-    gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk32_256t_kernel,
-    gemm_q4k_direct_xmx_64x64_bk64_256t_kernel, store_xmx_2x2_tiles,
+    cmma_xmx_load_x_64x64_pad0, cmma_xmx_load_x_bm_64_pad0, cmma_xmx_step_bk64_256t_2x2,
+    cmma_xmx_step_bm_bk64_256t, gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk32_256t_kernel,
+    gemm_q4k_direct_xmx_64x64_bk64_256t_kernel, store_xmx_2x2_tiles, store_xmx_bm_2x2_tiles,
 };
 mod k_soa_256t;
 use k_soa_256t::{

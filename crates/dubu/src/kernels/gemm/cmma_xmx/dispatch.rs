@@ -1,5 +1,16 @@
 use super::*;
 
+#[inline]
+fn select_xmx_bm(batch: usize) -> usize {
+    if batch <= 16 {
+        16
+    } else if batch <= 32 {
+        32
+    } else {
+        64
+    }
+}
+
 pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_xmx(
     dev: &Device,
     raw_u32: &GpuBuffer,
@@ -18,9 +29,12 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_xmx(
     {
         return false;
     }
-    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+    let bm = select_xmx_bm(batch);
+    let two_m = dev.profile.plane_dim == 32;
+    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(bm) as u32, 1);
     unsafe {
-        if can_use_xmx_256t_pad0(dev) {
+        // Route SIMD16 bm=16 to 128t (8 planes = 2x4 grid, 100% active) instead of 256t (half idle).
+        if can_use_xmx_256t_pad0(dev) && !(bm == 16 && !two_m) {
             gemm_q4k_direct_xmx_64x64_bk64_256t_kernel::launch_unchecked(
                 &dev.client,
                 count,
@@ -31,7 +45,8 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
-                dev.profile.plane_dim == 32,
+                bm,
+                two_m,
             );
         } else {
             gemm_q4k_direct_xmx_64x64_bk64_kernel::launch_unchecked(
@@ -44,6 +59,7 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                bm,
             );
         }
     }
@@ -73,9 +89,11 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_gate_up_swiglu_xmx(
     {
         return false;
     }
-    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+    let bm = select_xmx_bm(batch);
+    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(bm) as u32, 1);
     unsafe {
-        if dev.profile.plane_dim == 32
+        if bm == 64
+            && dev.profile.plane_dim == 32
             && can_use_xmx_256t_pad0(dev)
             && (!dev.profile.unified_memory || batch >= 64)
         {
@@ -103,6 +121,7 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_gate_up_swiglu_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                bm,
             );
         }
     }
@@ -283,6 +302,7 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
     batch: u32,
     rows: u32,
     cols: u32,
+    #[comptime] bm: usize,
     #[comptime] compact: bool,
 ) {
     let tid = UNIT_POS_X as usize;
@@ -294,7 +314,7 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
     let n_tiles = CUBE_COUNT_X as usize;
     let swz = swizzle_tile_packed();
     let r_base = (swz % n_tiles) * 64usize;
-    let b_base = (swz / n_tiles) * 64usize;
+    let b_base = (swz / n_tiles) * bm;
     let batch_u = batch as usize;
     let rows_u = rows as usize;
     let cols_u = cols as usize;
@@ -304,7 +324,7 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
     let qs_stride = sb_per_row * 32usize;
     let compact_sm_row = sb_per_row * 5usize;
 
-    let mut sh_x = Shared::<[f16]>::new_slice(SH32_LEN);
+    let mut sh_x = Shared::<[f16]>::new_slice(comptime!(bm * LDK32));
     let mut sh_w = Shared::<[f16]>::new_slice(SH32_LEN);
     let mut sh_out = Shared::<[f32]>::new_slice(8usize * 128usize);
 
@@ -321,7 +341,9 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
     let w_r0 = tid / 8usize;
     let w_kc = tid % 8usize;
     for blk in 0..k_tiles {
-        cmma_xmx_load_x_64x32(x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32);
+        cmma_xmx_load_x_bm_32(
+            x, &mut sh_x, tid, blk, b_base, batch_u, vec4_cols, 1.0f32, bm,
+        );
         let sb = blk / 8usize;
         let in_sb = blk % 8usize;
         let chunk = in_sb / 2usize;
@@ -359,13 +381,13 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
             sh_w[sh_off + 3usize] = f16::cast_from(f32::cast_from(n3) * d - m);
         }
         sync_cube();
-        cmma_xmx_step_bk32(
-            &sh_x, &sh_w, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7, p, n_planes,
+        cmma_xmx_step_bm_bk32(
+            &sh_x, &sh_w, &c0, &c1, &c2, &c3, &c4, &c5, &c6, &c7, p, n_planes, bm,
         );
         sync_cube();
     }
 
-    store_xmx_64x64_tiles(
+    store_xmx_bm_64_tiles(
         &mut sh_out,
         out,
         &c0,
@@ -385,6 +407,7 @@ fn gemm_q4k_soa_xmx_64x64_bk32_kernel(
         batch_u,
         rows_u,
         1.0f32,
+        bm,
     );
 }
 
@@ -522,9 +545,12 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
         return false;
     }
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
-    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(64) as u32, 1);
+    let bm = select_xmx_bm(batch);
+    let two_m = dev.profile.plane_dim == 32;
+    let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(bm) as u32, 1);
     unsafe {
-        if can_use_xmx_256t_pad0(dev) {
+        // Route SIMD16 bm=16 to 128t (8 planes = 2x4 grid, 100% active) instead of 256t (half idle).
+        if can_use_xmx_256t_pad0(dev) && !(bm == 16 && !two_m) {
             gemm_q4k_soa_xmx_64x64_bk64_256t_kernel::launch_unchecked(
                 &dev.client,
                 count,
@@ -536,7 +562,8 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
-                dev.profile.plane_dim == 32,
+                bm,
+                two_m,
                 compact,
             );
         } else {
@@ -551,6 +578,7 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
                 batch as u32,
                 rows as u32,
                 cols as u32,
+                bm,
                 compact,
             );
         }
