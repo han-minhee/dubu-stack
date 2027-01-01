@@ -1,5 +1,8 @@
+mod exact;
 mod forward;
 mod stages;
+#[cfg(test)]
+mod tests;
 mod tiled_kernels;
 mod w16_kernels;
 

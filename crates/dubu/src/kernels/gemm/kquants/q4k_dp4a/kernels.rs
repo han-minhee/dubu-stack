@@ -1,20 +1,22 @@
 //! CubeCL Q4_K SoA x Q8_1 DP4A prefill tile kernels (`64x64`, `64x32`, `32x64`, `128x64`)
 //! plus adaptive dual-level (`Q8_hi + Q8_lo`) F32-input DP4A kernel for outlier-heavy models.
 
+use super::exact::{centered_s8_from_u4, outlier_mask_block, q4k_block_term, q8_clamped};
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use crate::kernels::gemm::pack_f32_vec4;
 use crate::kernels::q4k_scales::decode_q4k_compact_words;
 use cubecl::prelude::*;
 
 /// Unpack low and high 4-bit nibbles of a `vec4<u32>` into two `vec4<u32>` words where each
-/// byte holds a `0..=15` signed-safe `i8` lane ready for back-to-back `dp4a` (`dot4I8Packed`).
+/// byte holds the exact centered signed nibble `s = q - 8 in [-8, 7]` encoded as a
+/// two's-complement `i8` lane ready for back-to-back `dp4a` (`dot4I8Packed`).
 #[cube]
 fn unpack_q4k_vec4_lo_hi(
     qv: Vector<u32, Const<4>>,
 ) -> (Vector<u32, Const<4>>, Vector<u32, Const<4>>) {
     let mask = Vector::<u32, Const<4>>::new(0x0F0F_0F0Fu32);
-    let lo = qv & mask;
-    let hi = (qv >> Vector::<u32, Const<4>>::new(4u32)) & mask;
+    let lo = centered_s8_from_u4(qv & mask);
+    let hi = centered_s8_from_u4((qv >> Vector::<u32, Const<4>>::new(4u32)) & mask);
     (lo, hi)
 }
 
@@ -152,22 +154,23 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                     Vector::new(0u32)
                 };
             }
-            // Activation scales + folded `x_scale * sum(q)` for both Q8_1 blocks.
+            // Activation scales + raw integer block sums for both Q8_1 blocks.
             if tid < tokens_tile {
                 let tok_loc = tid;
                 let gt = b_base + tok_loc;
-                let (xs_lo, xs_hi, xs_sum_lo, xs_sum_hi) = if gt < batch_u {
+                let (xs_lo, xs_hi, sum_lo, sum_hi) = if gt < batch_u {
                     let blk = sb * 8usize + chunk * 2usize;
                     let sc_off = gt * x_blocks + blk;
-                    let s_lo = x_q8_scales[sc_off];
-                    let s_hi = x_q8_scales[sc_off + 1usize];
-                    let sum_lo = f32::cast_from(i32::reinterpret(x_q8_sums[sc_off]));
-                    let sum_hi = f32::cast_from(i32::reinterpret(x_q8_sums[sc_off + 1usize]));
-                    (s_lo, s_hi, s_lo * sum_lo, s_hi * sum_hi)
+                    (
+                        x_q8_scales[sc_off],
+                        x_q8_scales[sc_off + 1usize],
+                        f32::cast_from(i32::reinterpret(x_q8_sums[sc_off])),
+                        f32::cast_from(i32::reinterpret(x_q8_sums[sc_off + 1usize])),
+                    )
                 } else {
                     (0.0f32, 0.0f32, 0.0f32, 0.0f32)
                 };
-                sh_xds[tid] = pack_f32_vec4(xs_lo, xs_hi, xs_sum_lo, xs_sum_hi);
+                sh_xds[tid] = pack_f32_vec4(xs_lo, xs_hi, sum_lo, sum_hi);
             }
             sync_cube();
 
@@ -193,7 +196,7 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                 let xl1 = sh_xq[tokens_tile + tl];
                 let xd = sh_xds[tl];
                 let xs_lo = xd.extract(0usize);
-                let xs_sum_lo = xd.extract(2usize);
+                let sum_lo = i32::cast_from(xd.extract(2usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -217,10 +220,9 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                     }
                     let wd = wds[r];
                     let ai = r * tok_pt + t;
-                    let mut a = acc[ai];
-                    a = fma(xs_lo * wd.extract(0usize), f32::cast_from(s_lo), a);
-                    a = fma(-wd.extract(1usize), xs_sum_lo, a);
-                    acc[ai] = a;
+                    let block =
+                        q4k_block_term(xs_lo, wd.extract(0usize), wd.extract(1usize), s_lo, sum_lo);
+                    acc[ai] = acc[ai] + block;
                 }
             }
 
@@ -238,7 +240,7 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                 let xh1 = sh_xq[3usize * tokens_tile + tl];
                 let xd = sh_xds[tl];
                 let xs_hi = xd.extract(1usize);
-                let xs_sum_hi = xd.extract(3usize);
+                let sum_hi = i32::cast_from(xd.extract(3usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -262,10 +264,9 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
                     }
                     let wd = wds[r];
                     let ai = r * tok_pt + t;
-                    let mut a = acc[ai];
-                    a = fma(xs_hi * wd.extract(2usize), f32::cast_from(s_hi), a);
-                    a = fma(-wd.extract(3usize), xs_sum_hi, a);
-                    acc[ai] = a;
+                    let block =
+                        q4k_block_term(xs_hi, wd.extract(2usize), wd.extract(3usize), s_hi, sum_hi);
+                    acc[ai] = acc[ai] + block;
                 }
             }
             sync_cube();
@@ -288,13 +289,44 @@ fn gemm_q4k_q8_1_dp4a_tile_body(
     }
 }
 
+/// Per-row `RMS(x) = sqrt(mean(x^2))` for outlier classification. Non-finite lanes
+/// contribute `0`, and the caller's outlier predicate guards `rms > 0` and finite.
+#[cube(launch_unchecked, no_contraction)]
+pub(crate) fn compute_q4k_activation_row_rms_kernel(
+    x: &[Vector<f32, Const<4>>],
+    row_rms: &mut [f32],
+    batch: u32,
+    cols: u32,
+) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if r < (batch as usize) {
+        let cols_u = cols as usize;
+        let vec4_cols = cols_u / 4usize;
+        let mut sum_sq = 0.0f32;
+        for i in 0..vec4_cols {
+            let v = x[r * vec4_cols + i];
+            #[unroll]
+            for c in 0..4usize {
+                let vc = v.extract(c);
+                let finite = !(vc.is_nan() || vc.is_inf());
+                let sq = select(finite, vc * vc, 0.0f32);
+                sum_sq = sum_sq + sq;
+            }
+        }
+        row_rms[r] = f32::sqrt(sum_sq / f32::cast_from(cols_u));
+    }
+}
+
 /// Pre-quantize `f32` activations `[total_blocks * 32]` into adaptive dual-level `Q8_1`:
+/// - Every lane is strictly clamped to `[-127, 127]` (never `-128`).
+/// - Activation outliers (`|x_j| >= 12 * RMS(row)`) are zeroed out of every quantized
+///   lane, block sum, and residual, and recorded in `x_out_mask` for the exact sideband.
 /// - Always writes primary `(x_qs_hi, x_scales_hi, x_sums_hi)`.
-/// - On outlier sub-blocks (`amax^2 > outlier_ratio_sq * mean_sq`), also quantizes the exact
-///   residual `r_i = x_i - d_hi * q_hi[i]` into `(x_qs_lo, x_scales_lo, x_sums_lo)` for 15-bit
-///   effective precision (`<= amax / 32,258`, better than FP16).
+/// - On crest-factor sub-blocks (`amax^2 > outlier_ratio_sq * mean_sq`), also quantizes the
+///   residual `r_i = x_i - d_hi * q_hi[i]` for non-outlier lanes into
+///   `(x_qs_lo, x_scales_lo, x_sums_lo)`.
 /// - On normal sub-blocks, sets `x_scales_lo = 0.0` and skips writing `x_qs_lo`.
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, no_contraction)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
     x: &[Vector<f32, Const<4>>],
@@ -304,27 +336,45 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
     x_qs_lo: &mut [Vector<u32, Const<4>>],
     x_scales_lo: &mut [f32],
     x_sums_lo: &mut [i32],
+    x_row_rms: &[f32],
+    x_out_mask: &mut [u32],
     total_blocks: u32,
+    cols: u32,
     outlier_ratio_sq: f32,
 ) {
     let blk = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     if blk < (total_blocks as usize) {
+        let cols_u = cols as usize;
+        let row = (blk * 32usize) / cols_u;
+        let rms = x_row_rms[row];
         let mut xv = Array::<Vector<f32, Const<4>>>::new(8usize);
+        #[unroll]
+        for i in 0..8usize {
+            xv[i] = x[blk * 8usize + i];
+        }
+        let out_mask = outlier_mask_block(&xv, rms);
+        x_out_mask[blk] = out_mask;
+
         let mut amax = 0.0f32;
         let mut sum_sq = 0.0f32;
         #[unroll]
         for i in 0..8usize {
-            let v = x[blk * 8usize + i];
-            xv[i] = v;
+            let v = xv[i];
             #[unroll]
             for c in 0..4usize {
+                let lane = i * 4usize + c;
                 let vc = v.extract(c);
-                amax = f32::max(amax, f32::abs(vc));
-                sum_sq = fma(vc, vc, sum_sq);
+                let is_out = ((out_mask >> (lane as u32)) & 1u32) != 0u32;
+                let finite = !(vc.is_nan() || vc.is_inf());
+                let mag = select(finite, f32::abs(vc), 0.0f32);
+                amax = select(is_out, amax, f32::max(amax, mag));
+                sum_sq = select(is_out, sum_sq, sum_sq + mag * mag);
             }
         }
+        let is_zero_hi = amax <= 0.0f32;
+        let safe_amax_hi = select(is_zero_hi, 1.0f32, amax);
         let d_hi = amax * (1.0f32 / 127.0f32);
-        let inv_d_hi = select(amax > 0.0f32, 127.0f32 / amax, 0.0f32);
+        let inv_d_hi = select(is_zero_hi, 0.0f32, 127.0f32 / safe_amax_hi);
         x_scales_hi[blk] = d_hi;
         let mut qsum_hi = 0i32;
         let mut qh0 = Vector::<u32, Const<4>>::empty();
@@ -332,26 +382,14 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
         #[unroll]
         for i in 0..8usize {
             let v = xv[i];
-            let q0 = i32::cast_from(f32::clamp(
-                f32::round(v.extract(0usize) * inv_d_hi),
-                -127.0f32,
-                127.0f32,
-            ));
-            let q1 = i32::cast_from(f32::clamp(
-                f32::round(v.extract(1usize) * inv_d_hi),
-                -127.0f32,
-                127.0f32,
-            ));
-            let q2 = i32::cast_from(f32::clamp(
-                f32::round(v.extract(2usize) * inv_d_hi),
-                -127.0f32,
-                127.0f32,
-            ));
-            let q3 = i32::cast_from(f32::clamp(
-                f32::round(v.extract(3usize) * inv_d_hi),
-                -127.0f32,
-                127.0f32,
-            ));
+            let o0 = ((out_mask >> ((i * 4usize) as u32)) & 1u32) != 0u32;
+            let o1 = ((out_mask >> ((i * 4usize + 1usize) as u32)) & 1u32) != 0u32;
+            let o2 = ((out_mask >> ((i * 4usize + 2usize) as u32)) & 1u32) != 0u32;
+            let o3 = ((out_mask >> ((i * 4usize + 3usize) as u32)) & 1u32) != 0u32;
+            let q0 = select(o0, 0i32, q8_clamped(v.extract(0usize) * inv_d_hi));
+            let q1 = select(o1, 0i32, q8_clamped(v.extract(1usize) * inv_d_hi));
+            let q2 = select(o2, 0i32, q8_clamped(v.extract(2usize) * inv_d_hi));
+            let q3 = select(o3, 0i32, q8_clamped(v.extract(3usize) * inv_d_hi));
             qsum_hi += q0 + q1 + q2 + q3;
             let packed = (u32::reinterpret(q0) & 0xFFu32)
                 | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
@@ -367,8 +405,9 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
         x_qs_hi[blk * 2usize + 1usize] = qh1;
         x_sums_hi[blk] = qsum_hi;
 
-        let is_outlier = amax > 0.0f32 && (amax * amax > outlier_ratio_sq * (sum_sq * 0.03125f32));
-        if is_outlier {
+        let crest_outlier =
+            amax > 0.0f32 && (amax * amax > outlier_ratio_sq * (sum_sq * 0.03125f32));
+        if crest_outlier {
             let mut rmax = 0.0f32;
             let mut rv = Array::<Vector<f32, Const<4>>>::new(8usize);
             #[unroll]
@@ -379,44 +418,50 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
                 } else {
                     qh1.extract(i - 4usize)
                 };
-                let r0 = fma(-d_hi, i8_byte_to_f32(pw), v.extract(0usize));
-                let r1 = fma(-d_hi, i8_byte_to_f32(pw >> 8u32), v.extract(1usize));
-                let r2 = fma(-d_hi, i8_byte_to_f32(pw >> 16u32), v.extract(2usize));
-                let r3 = fma(-d_hi, i8_byte_to_f32(pw >> 24u32), v.extract(3usize));
+                let o0 = ((out_mask >> ((i * 4usize) as u32)) & 1u32) != 0u32;
+                let o1 = ((out_mask >> ((i * 4usize + 1usize) as u32)) & 1u32) != 0u32;
+                let o2 = ((out_mask >> ((i * 4usize + 2usize) as u32)) & 1u32) != 0u32;
+                let o3 = ((out_mask >> ((i * 4usize + 3usize) as u32)) & 1u32) != 0u32;
+                let r0_raw = fma(-d_hi, i8_byte_to_f32(pw), v.extract(0usize));
+                let r1_raw = fma(-d_hi, i8_byte_to_f32(pw >> 8u32), v.extract(1usize));
+                let r2_raw = fma(-d_hi, i8_byte_to_f32(pw >> 16u32), v.extract(2usize));
+                let r3_raw = fma(-d_hi, i8_byte_to_f32(pw >> 24u32), v.extract(3usize));
+                let r0 = select(o0, 0.0f32, r0_raw);
+                let r1 = select(o1, 0.0f32, r1_raw);
+                let r2 = select(o2, 0.0f32, r2_raw);
+                let r3 = select(o3, 0.0f32, r3_raw);
+                let fin0 = !(r0.is_nan() || r0.is_inf());
+                let fin1 = !(r1.is_nan() || r1.is_inf());
+                let fin2 = !(r2.is_nan() || r2.is_inf());
+                let fin3 = !(r3.is_nan() || r3.is_inf());
+                let r0 = select(fin0, r0, 0.0f32);
+                let r1 = select(fin1, r1, 0.0f32);
+                let r2 = select(fin2, r2, 0.0f32);
+                let r3 = select(fin3, r3, 0.0f32);
                 rmax = f32::max(rmax, f32::abs(r0));
                 rmax = f32::max(rmax, f32::abs(r1));
                 rmax = f32::max(rmax, f32::abs(r2));
                 rmax = f32::max(rmax, f32::abs(r3));
                 rv[i] = pack_f32_vec4(r0, r1, r2, r3);
             }
+            let is_zero_lo = rmax <= 0.0f32;
+            let safe_rmax_lo = select(is_zero_lo, 1.0f32, rmax);
             let d_lo = rmax * (1.0f32 / 127.0f32);
-            let inv_d_lo = select(rmax > 0.0f32, 127.0f32 / rmax, 0.0f32);
+            let inv_d_lo = select(is_zero_lo, 0.0f32, 127.0f32 / safe_rmax_lo);
             let mut qsum_lo = 0i32;
             let mut ql0 = Vector::<u32, Const<4>>::empty();
             let mut ql1 = Vector::<u32, Const<4>>::empty();
             #[unroll]
             for i in 0..8usize {
                 let r = rv[i];
-                let q0 = i32::cast_from(f32::clamp(
-                    f32::round(r.extract(0usize) * inv_d_lo),
-                    -127.0f32,
-                    127.0f32,
-                ));
-                let q1 = i32::cast_from(f32::clamp(
-                    f32::round(r.extract(1usize) * inv_d_lo),
-                    -127.0f32,
-                    127.0f32,
-                ));
-                let q2 = i32::cast_from(f32::clamp(
-                    f32::round(r.extract(2usize) * inv_d_lo),
-                    -127.0f32,
-                    127.0f32,
-                ));
-                let q3 = i32::cast_from(f32::clamp(
-                    f32::round(r.extract(3usize) * inv_d_lo),
-                    -127.0f32,
-                    127.0f32,
-                ));
+                let o0 = ((out_mask >> ((i * 4usize) as u32)) & 1u32) != 0u32;
+                let o1 = ((out_mask >> ((i * 4usize + 1usize) as u32)) & 1u32) != 0u32;
+                let o2 = ((out_mask >> ((i * 4usize + 2usize) as u32)) & 1u32) != 0u32;
+                let o3 = ((out_mask >> ((i * 4usize + 3usize) as u32)) & 1u32) != 0u32;
+                let q0 = select(o0, 0i32, q8_clamped(r.extract(0usize) * inv_d_lo));
+                let q1 = select(o1, 0i32, q8_clamped(r.extract(1usize) * inv_d_lo));
+                let q2 = select(o2, 0i32, q8_clamped(r.extract(2usize) * inv_d_lo));
+                let q3 = select(o3, 0i32, q8_clamped(r.extract(3usize) * inv_d_lo));
                 qsum_lo += q0 + q1 + q2 + q3;
                 let packed = (u32::reinterpret(q0) & 0xFFu32)
                     | ((u32::reinterpret(q1) & 0xFFu32) << 8u32)
@@ -443,7 +488,7 @@ pub(crate) fn quantize_f32_to_q8_1_adaptive_kernel(
 /// (`11.0 KiB` shared, `CubeDim = 128`). Consumes pre-quantized `(hi, lo)` activation buffers
 /// so quantization runs ONCE per projection (not per row tile), keeping full Wave64 occupancy
 /// while reading `x_q8_qs_lo` from L2/AHPM ONLY for sparse outlier tokens (`xs_lo > 0.0`).
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, no_contraction)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
     qs: &[Vector<u32, Const<4>>],
@@ -551,13 +596,13 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 let sh1 = x_q8_scales_hi[sc_off + 1usize];
                 let sum_h0 = f32::cast_from(i32::reinterpret(x_q8_sums_hi[sc_off]));
                 let sum_h1 = f32::cast_from(i32::reinterpret(x_q8_sums_hi[sc_off + 1usize]));
-                sh_xds_hi[tid] = pack_f32_vec4(sh0, sh1, sh0 * sum_h0, sh1 * sum_h1);
+                sh_xds_hi[tid] = pack_f32_vec4(sh0, sh1, sum_h0, sum_h1);
 
                 let sl0 = x_q8_scales_lo[sc_off];
                 let sl1 = x_q8_scales_lo[sc_off + 1usize];
                 let sum_l0 = f32::cast_from(i32::reinterpret(x_q8_sums_lo[sc_off]));
                 let sum_l1 = f32::cast_from(i32::reinterpret(x_q8_sums_lo[sc_off + 1usize]));
-                sh_xds_lo[tid] = pack_f32_vec4(sl0, sl1, sl0 * sum_l0, sl1 * sum_l1);
+                sh_xds_lo[tid] = pack_f32_vec4(sl0, sl1, sum_l0, sum_l1);
             } else {
                 sh_xds_hi[tid] = Vector::new(0.0f32);
                 sh_xds_lo[tid] = Vector::new(0.0f32);
@@ -588,7 +633,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
             let x1 = sh_xq[64usize + tl];
             let xd_h = sh_xds_hi[tl];
             let xs_h = xd_h.extract(0usize);
-            let xsum_h = xd_h.extract(2usize);
+            let sum_h = i32::cast_from(xd_h.extract(2usize));
             #[unroll]
             for r in 0..4usize {
                 let wa = w0_v[r];
@@ -612,10 +657,8 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 }
                 let wd = wds[r];
                 let ai = r * 8usize + t;
-                let mut a = acc[ai];
-                a = fma(xs_h * wd.extract(0usize), f32::cast_from(s), a);
-                a = fma(-wd.extract(1usize), xsum_h, a);
-                acc[ai] = a;
+                let block = q4k_block_term(xs_h, wd.extract(0usize), wd.extract(1usize), s, sum_h);
+                acc[ai] = acc[ai] + block;
             }
             let xd_l = sh_xds_lo[tl];
             let xs_l = xd_l.extract(0usize);
@@ -624,7 +667,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 let lo_off = gt * x_vec4_stride + x_chunk_off;
                 let xr0 = x_q8_qs_lo[lo_off];
                 let xr1 = x_q8_qs_lo[lo_off + 1usize];
-                let xsum_l = xd_l.extract(2usize);
+                let sum_l = i32::cast_from(xd_l.extract(2usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -648,10 +691,9 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                     }
                     let wd = wds[r];
                     let ai = r * 8usize + t;
-                    let mut a = acc[ai];
-                    a = fma(xs_l * wd.extract(0usize), f32::cast_from(s), a);
-                    a = fma(-wd.extract(1usize), xsum_l, a);
-                    acc[ai] = a;
+                    let block =
+                        q4k_block_term(xs_l, wd.extract(0usize), wd.extract(1usize), s, sum_l);
+                    acc[ai] = acc[ai] + block;
                 }
             }
         }
@@ -670,7 +712,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
             let x1 = sh_xq[192usize + tl];
             let xd_h = sh_xds_hi[tl];
             let xs_h = xd_h.extract(1usize);
-            let xsum_h = xd_h.extract(3usize);
+            let sum_h = i32::cast_from(xd_h.extract(3usize));
             #[unroll]
             for r in 0..4usize {
                 let wa = w0_v[r];
@@ -694,10 +736,8 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 }
                 let wd = wds[r];
                 let ai = r * 8usize + t;
-                let mut a = acc[ai];
-                a = fma(xs_h * wd.extract(2usize), f32::cast_from(s), a);
-                a = fma(-wd.extract(3usize), xsum_h, a);
-                acc[ai] = a;
+                let block = q4k_block_term(xs_h, wd.extract(2usize), wd.extract(3usize), s, sum_h);
+                acc[ai] = acc[ai] + block;
             }
             let xd_l = sh_xds_lo[tl];
             let xs_l = xd_l.extract(1usize);
@@ -706,7 +746,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                 let lo_off = gt * x_vec4_stride + x_chunk_off + 2usize;
                 let xr0 = x_q8_qs_lo[lo_off];
                 let xr1 = x_q8_qs_lo[lo_off + 1usize];
-                let xsum_l = xd_l.extract(3usize);
+                let sum_l = i32::cast_from(xd_l.extract(3usize));
                 #[unroll]
                 for r in 0..4usize {
                     let wa = w0_v[r];
@@ -730,10 +770,9 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
                     }
                     let wd = wds[r];
                     let ai = r * 8usize + t;
-                    let mut a = acc[ai];
-                    a = fma(xs_l * wd.extract(2usize), f32::cast_from(s), a);
-                    a = fma(-wd.extract(3usize), xsum_l, a);
-                    acc[ai] = a;
+                    let block =
+                        q4k_block_term(xs_l, wd.extract(2usize), wd.extract(3usize), s, sum_l);
+                    acc[ai] = acc[ai] + block;
                 }
             }
         }
@@ -755,9 +794,99 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel(
     }
 }
 
+/// Sparse outlier sideband accumulator for the F32-input adaptive Q4_K DP4A path.
+/// Outlier lanes were zeroed out of every quantized `Q8_hi`/`Q8_lo` lane and block sum, so
+/// adding `fma(w_dequant, x_j, out)` here produces exact outlier fidelity with zero
+/// double-counting. `w_dequant = d * q - m` uses the original unsigned 4-bit code.
+#[cube(launch_unchecked)]
+pub(crate) fn q4k_dp4a_outlier_sideband_kernel(
+    qs: &[Vector<u32, Const<4>>],
+    scales_mins: &[u32],
+    x: &[Vector<f32, Const<4>>],
+    x_out_mask: &[u32],
+    out: &mut [f32],
+    batch: u32,
+    rows: u32,
+    cols: u32,
+    #[comptime] compact: bool,
+) {
+    let idx = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let rows_u = rows as usize;
+    let batch_u = batch as usize;
+    if idx >= batch_u * rows_u {
+        terminate!();
+    }
+    let t = idx / rows_u;
+    let r = idx % rows_u;
+    let cols_u = cols as usize;
+    let qk_blocks = cols_u / 256usize;
+    let qs_vec4_stride = qk_blocks * 8usize;
+    let x_blocks = cols_u / 32usize;
+    let vec4_cols = cols_u / 4usize;
+    let mut acc = out[t * rows_u + r];
+
+    for sb in 0..qk_blocks {
+        for chunk in 0..4usize {
+            let (d1, m1, d2, m2) = if compact {
+                let rec = r * (qk_blocks * 5usize) + sb * 5usize;
+                decode_q4k_compact_words(scales_mins[rec], scales_mins[rec + 1usize + chunk])
+            } else {
+                let sm_base = r * (qk_blocks * 8usize) + sb * 8usize + chunk * 2usize;
+                let sm0 = scales_mins[sm_base];
+                let sm1 = scales_mins[sm_base + 1usize];
+                (
+                    unpack_f16_lo(sm0),
+                    unpack_f16_hi(sm0),
+                    unpack_f16_lo(sm1),
+                    unpack_f16_hi(sm1),
+                )
+            };
+            let blk_lo = sb * 8usize + chunk * 2usize;
+            let mlo = x_out_mask[t * x_blocks + blk_lo];
+            if mlo != 0u32 {
+                let mut lane = 0usize;
+                while lane < 32usize {
+                    if (mlo & (1u32 << (lane as u32))) != 0u32 {
+                        let col = sb * 256usize + chunk * 64usize + lane;
+                        let xv = x[t * vec4_cols + col / 4usize].extract_dynamic(col % 4usize);
+                        let qv =
+                            qs[r * qs_vec4_stride + sb * 8usize + chunk * 2usize + lane / 16usize];
+                        let word = qv.extract_dynamic((lane % 16usize) / 4usize);
+                        let sh = ((lane % 4usize) * 8usize) as u32;
+                        let nib = (word >> sh) & 0x0Fu32;
+                        let w = d1 * f32::cast_from(nib) - m1;
+                        acc = fma(w, xv, acc);
+                    }
+                    lane += 1usize;
+                }
+            }
+            let blk_hi = blk_lo + 1usize;
+            let mhi = x_out_mask[t * x_blocks + blk_hi];
+            if mhi != 0u32 {
+                let mut lane = 0usize;
+                while lane < 32usize {
+                    if (mhi & (1u32 << (lane as u32))) != 0u32 {
+                        let col = sb * 256usize + chunk * 64usize + 32usize + lane;
+                        let xv = x[t * vec4_cols + col / 4usize].extract_dynamic(col % 4usize);
+                        let qv =
+                            qs[r * qs_vec4_stride + sb * 8usize + chunk * 2usize + lane / 16usize];
+                        let word = qv.extract_dynamic((lane % 16usize) / 4usize);
+                        let sh = (((lane % 4usize) * 8usize) as u32) + 4u32;
+                        let nib = (word >> sh) & 0x0Fu32;
+                        let w = d2 * f32::cast_from(nib) - m2;
+                        acc = fma(w, xv, acc);
+                    }
+                    lane += 1usize;
+                }
+            }
+        }
+    }
+    out[t * rows_u + r] = acc;
+}
+
 /// `64x64` Q4_K SoA x Q8_1 `dp4a` prefill tile (`8 KiB` shared, `CubeDim = 128`,
 /// 4 rows x 8 tokens = 32 f32 accumulators per thread).
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, no_contraction)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_q8_1_dp4a_64x64_kernel(
     qs: &[Vector<u32, Const<4>>],
@@ -791,7 +920,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_64x64_kernel(
 }
 
 /// `64x32` Q4_K SoA x Q8_1 `dp4a` tile for small batches (`5.5 KiB` shared, 4 rows x 4 tokens).
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, no_contraction)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_q8_1_dp4a_64x32_kernel(
     qs: &[Vector<u32, Const<4>>],
@@ -825,7 +954,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_64x32_kernel(
 }
 
 /// `32x64` Q4_K SoA x Q8_1 `dp4a` tile for underfilled row grids (`6.5 KiB` shared, 4 rows x 4 tokens).
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, no_contraction)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_q8_1_dp4a_32x64_kernel(
     qs: &[Vector<u32, Const<4>>],
@@ -860,7 +989,7 @@ pub(crate) fn gemm_q4k_q8_1_dp4a_32x64_kernel(
 
 /// `128x64` Q4_K SoA x Q8_1 `dp4a` tile (`11 KiB` shared, `CubeDim = 256`,
 /// 4 rows x 8 tokens per thread; halves activation global/LDS reads vs `64x64`).
-#[cube(launch_unchecked)]
+#[cube(launch_unchecked, no_contraction)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_q4k_q8_1_dp4a_128x64_kernel(
     qs: &[Vector<u32, Const<4>>],

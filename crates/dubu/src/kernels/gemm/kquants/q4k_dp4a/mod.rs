@@ -15,15 +15,17 @@
 //! The device predicate is `Adreno && plane_dim == 64 && wgpu* && !wasm` and is scoped
 //! to Q4_K SoA only.
 
+mod exact;
 mod kernels;
 mod policy;
 #[cfg(test)]
 mod tests;
 
 use kernels::{
-    gemm_q4k_q8_1_dp4a_32x64_kernel, gemm_q4k_q8_1_dp4a_64x32_kernel,
-    gemm_q4k_q8_1_dp4a_64x64_kernel, gemm_q4k_q8_1_dp4a_128x64_kernel,
-    gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel, quantize_f32_to_q8_1_adaptive_kernel,
+    compute_q4k_activation_row_rms_kernel, gemm_q4k_q8_1_dp4a_32x64_kernel,
+    gemm_q4k_q8_1_dp4a_64x32_kernel, gemm_q4k_q8_1_dp4a_64x64_kernel,
+    gemm_q4k_q8_1_dp4a_128x64_kernel, gemm_q4k_q8_1_dp4a_adaptive_64x64_kernel,
+    q4k_dp4a_outlier_sideband_kernel, quantize_f32_to_q8_1_adaptive_kernel,
 };
 pub use policy::{
     Q4kPrefillDp4aMode, Q4kPrefillModel, Q4kPrefillModelGuard, Q4kPrefillProj, Q4kPrefillSite,
@@ -380,10 +382,22 @@ pub(crate) fn try_gemm_q4k_soa_dp4a_adaptive_f32(
     let x_qs_lo = dev.empty_u32(q_u32_len);
     let x_sc_lo = dev.empty_f32(total_blocks);
     let x_sums_lo = dev.empty_u32(total_blocks);
+    let x_row_rms = dev.empty_f32(batch);
+    let x_out_mask = dev.empty_u32(total_blocks);
 
+    let rms_cubes = (batch as u32).div_ceil(128).max(1);
     let q_cubes = (total_blocks as u32).div_ceil(128).max(1);
     let ratio_sq = q4k_dp4a_outlier_ratio_sq();
     unsafe {
+        compute_q4k_activation_row_rms_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(rms_cubes, 1, 1),
+            CubeDim::new_1d(128),
+            x.as_vec4_arg(),
+            x_row_rms.as_arg(),
+            batch as u32,
+            cols as u32,
+        );
         quantize_f32_to_q8_1_adaptive_kernel::launch_unchecked(
             &dev.client,
             CubeCount::Static(q_cubes, 1, 1),
@@ -395,7 +409,10 @@ pub(crate) fn try_gemm_q4k_soa_dp4a_adaptive_f32(
             x_qs_lo.as_vec4_arg(),
             x_sc_lo.as_arg(),
             x_sums_lo.as_arg(),
+            x_row_rms.as_arg(),
+            x_out_mask.as_arg(),
             total_blocks as u32,
+            cols as u32,
             ratio_sq,
         );
     }
@@ -417,6 +434,21 @@ pub(crate) fn try_gemm_q4k_soa_dp4a_adaptive_f32(
             x_qs_lo.as_vec4_arg(),
             x_sc_lo.as_arg(),
             x_sums_lo.as_arg(),
+            out.as_arg(),
+            batch as u32,
+            rows as u32,
+            cols as u32,
+            compact,
+        );
+        let side_cubes = ((batch * rows) as u32).div_ceil(128).max(1);
+        q4k_dp4a_outlier_sideband_kernel::launch_unchecked(
+            &dev.client,
+            CubeCount::Static(side_cubes, 1, 1),
+            CubeDim::new_1d(128),
+            qs.as_vec4_arg(),
+            scales_mins.as_arg(),
+            x.as_vec4_arg(),
+            x_out_mask.as_arg(),
             out.as_arg(),
             batch as u32,
             rows as u32,
