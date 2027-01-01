@@ -1,4 +1,19 @@
 use super::*;
+
+/// Resolve `DUBU_ENGRAM_DIRECT_IO=auto|1|0` (default `auto`, following `cfg.use_direct_io`).
+/// Sub-4 KiB rows are read through 4 KiB-aligned coalesced slabs with `io_uring`
+/// `READ_FIXED`, so direct I/O no longer amplifies IOPS or pollutes the OS page cache.
+fn engram_direct_io_enabled(cfg: &SsdOffloadConfig) -> bool {
+    match std::env::var("DUBU_ENGRAM_DIRECT_IO") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => true,
+            "0" | "false" | "off" | "no" => false,
+            _ => cfg.use_direct_io,
+        },
+        Err(_) => cfg.use_direct_io,
+    }
+}
+
 impl HostEmbeddingTable {
     pub fn load_opt_any(gguf: &GgufFile, names: &[&str]) -> Result<Option<Self>> {
         Self::load_opt_any_with_opts(gguf, names, &SsdOffloadConfig::default())
@@ -74,8 +89,7 @@ impl HostEmbeddingTable {
                 );
                 if should_offload {
                     let region = gguf.file_tensor_region(name)?;
-                    // Sub-page rows suffer 4 KiB O_DIRECT amplification and miss OS page-cache hits.
-                    let use_direct = cfg.use_direct_io && row_bytes >= 4096;
+                    let use_direct = engram_direct_io_enabled(cfg);
                     let reader = DirectFileReader::open(&region.path, use_direct).map_err(|e| {
                         ModelError::Core(crate::core::CoreError::CacheError(e.to_string()))
                     })?;
@@ -213,7 +227,7 @@ impl HostEmbeddingTable {
 
                     if pick_offload(table_bytes) {
                         let slot_bytes = qs_row_bytes + scales_row_bytes;
-                        let use_direct = cfg.use_direct_io && qs_row_bytes >= 4096;
+                        let use_direct = engram_direct_io_enabled(cfg);
                         let reader =
                             DirectFileReader::open(&qs_region.path, use_direct).map_err(|e| {
                                 ModelError::Core(crate::core::CoreError::CacheError(e.to_string()))
@@ -284,7 +298,7 @@ impl HostEmbeddingTable {
 
                     if pick_offload(table_bytes) {
                         let slot_bytes = w_row_bytes + s_row_bytes;
-                        let use_direct = cfg.use_direct_io && w_row_bytes >= 4096;
+                        let use_direct = engram_direct_io_enabled(cfg);
                         let reader =
                             DirectFileReader::open(&w_region.path, use_direct).map_err(|e| {
                                 ModelError::Core(crate::core::CoreError::CacheError(e.to_string()))
@@ -347,7 +361,7 @@ impl HostEmbeddingTable {
                 let row_bytes = entry.dtype.row_bytes(cols)?;
                 let table_bytes = region.byte_len;
                 if pick_offload(table_bytes) {
-                    let use_direct = cfg.use_direct_io && row_bytes >= 4096;
+                    let use_direct = engram_direct_io_enabled(cfg);
                     let reader = DirectFileReader::open(&region.path, use_direct).map_err(|e| {
                         ModelError::Core(crate::core::CoreError::CacheError(e.to_string()))
                     })?;

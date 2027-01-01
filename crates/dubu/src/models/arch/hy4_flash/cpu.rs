@@ -642,7 +642,8 @@ impl CpuHy4FlashModel {
                             hy4_engram_hash(&self.cfg, e_idx, &tokens[..pos], &[tok], pos);
                         let n_cols = ids.len();
                         let pdim = hy.engram_ple_dim;
-                        let ple_rows = ple_tbl.lookup_rows(&ids).unwrap();
+                        let mut ple_rows = ple_tbl.lookup_rows(&ids).unwrap();
+                        super::hy4_engram_fp8_round_trip(&mut ple_rows, pdim);
                         let mut normed_rows = vec![0.0f32; n_cols * pdim];
                         for c in 0..n_cols {
                             let r = &ple_rows[c * pdim..(c + 1) * pdim];

@@ -370,6 +370,7 @@ impl IoUringContext {
         None
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new_plain(entries: u32) -> Option<Self> {
         let config = IoUringConfig::default();
         let state = Self::try_init(entries, 0u32, &[], config)?;
@@ -579,6 +580,40 @@ impl IoUringContext {
 
     pub(crate) fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
+    }
+
+    /// Rebuild the ring without `IORING_SETUP_IOPOLL` after a filesystem/device rejects
+    /// polled direct I/O (`EINVAL`/`EOPNOTSUPP`). Registered buffers are re-registered
+    /// against the same backing slabs, so `READ_FIXED` keeps working without IOPOLL.
+    pub(crate) fn downgrade_iopoll(&self) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut guard = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if (guard.setup_flags & IORING_SETUP_IOPOLL) == 0 {
+            return true;
+        }
+        for (flags, backend) in [
+            (
+                IORING_SETUP_SQPOLL,
+                AsyncBlockStoreBackend::LinuxIoUringSqpoll,
+            ),
+            (0u32, AsyncBlockStoreBackend::LinuxIoUring),
+        ] {
+            if let Some(new_state) =
+                Self::try_init(self.entries, flags, &self.iovec_specs, self.config)
+            {
+                *guard = new_state;
+                self.backend_code
+                    .store(encode_backend(backend), Ordering::Relaxed);
+                return true;
+            }
+        }
+        self.broken.store(true, Ordering::Release);
+        false
     }
 
     /// Execute a batch of reads using `IORING_OP_READ_FIXED` into pre-registered
@@ -818,7 +853,14 @@ impl IoUringContext {
                         continue;
                     }
                     // Drain any already-submitted CQEs before declaring buffer safety.
-                    let outstanding = submitted_count.saturating_sub(to_submit + completed);
+                    // Under SQPOLL the kernel thread can consume published SQEs
+                    // independently of `io_uring_enter`, so do not subtract `to_submit`
+                    // on syscall failure.
+                    let outstanding = if is_sqpoll {
+                        submitted_count.saturating_sub(completed)
+                    } else {
+                        submitted_count.saturating_sub(to_submit + completed)
+                    };
                     let mut drained_ok = outstanding == 0;
                     if outstanding > 0 {
                         let mut drain_rem = outstanding;
@@ -910,7 +952,7 @@ impl IoUringContext {
     /// through the ring. Returns `(skipped_indices, saw_einval)` for any span that exceeded
     /// `slot_cap`, could not be 4 KiB-aligned under `O_DIRECT`, or hit `EINVAL` (which callers
     /// should satisfy via `pread` fallback).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(crate) fn submit_reads_pipelined<F>(
         &self,
         buffered_fd: i32,
@@ -954,6 +996,7 @@ impl IoUringContext {
         let cqes_ptr = unsafe { guard.cq_ptr.add(guard.cq_off.cqes as usize) as *const IoUringCqe };
 
         let is_sqpoll = (guard.setup_flags & IORING_SETUP_SQPOLL) != 0;
+        let use_fixed = guard.buffers_registered && guard.n_registered > 0;
         let use_direct_base = direct_fd.is_some();
         let mut saw_einval = false;
         let mut first_err: Option<io::Error> = None;
@@ -1008,7 +1051,11 @@ impl IoUringContext {
                 // is within the caller-owned `AlignedBuf` and exclusively owned while in flight.
                 let addr = unsafe { slab_ptr.add(slot * slot_cap) } as u64;
                 let sqe = IoUringSqe {
-                    opcode: IORING_OP_READ,
+                    opcode: if use_fixed {
+                        IORING_OP_READ_FIXED
+                    } else {
+                        IORING_OP_READ
+                    },
                     flags: 0,
                     ioprio: 0,
                     fd,
