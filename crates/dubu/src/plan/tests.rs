@@ -8,8 +8,13 @@ use crate::topo::{
 };
 
 use crate::plan::bounds::{
-    ExpertComputeDecision, PrefixKvDecision, decide_prefix_kv, decide_uncached_expert_compute,
-    decode_b1_cpu_vs_gpu_crossover_bw, prefix_kv_load_vs_recompute_crossover_bw,
+    ExpertComputeDecision, PrefillRooflineRegime, PrefixKvDecision, QWEN4_35B_A3B_ACTIVE_PARAMS,
+    QWEN4_35B_A3B_WEIGHT_BYTES_20GIB, STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+    STRIX_HALO_WMMA_FLOPS_PER_SEC, active_compute_floor_tok_s, decide_prefix_kv,
+    decide_uncached_expert_compute, decode_b1_cpu_vs_gpu_crossover_bw,
+    dram_to_compute_crossover_tokens, dram_weight_read_floor_tok_s,
+    prefix_kv_load_vs_recompute_crossover_bw, qwen4_35b_a3b_pp512_floors_1node,
+    qwen4_35b_a3b_pp512_floors_tp2_200gib, separate_prefill_roofline_floors,
     spurious_uma_copy_penalty_ms,
 };
 use crate::plan::cost::{ContentionDemand, ObjectiveWeights, waterfill_contention_group};
@@ -199,4 +204,78 @@ fn contention_waterfill_protects_decode_and_caps_npu_prefill() {
     let throttle = planner.plan_npu_prefill_throttle(215.0e9, 18.3, 18.3 * 1.15, 100.0e9);
     assert!(throttle.throttled);
     assert!(throttle.predicted_decode_itl_ms <= 18.3 * 1.15 + 1e-6);
+}
+
+#[test]
+fn pp512_dram_weight_read_floors_match_reference_targets() {
+    let one_node = qwen4_35b_a3b_pp512_floors_1node();
+    assert!(
+        (one_node.dram_weight_read_floor_tok_s - 5677.0).abs() < 2.0,
+        "1-node DRAM floor {}",
+        one_node.dram_weight_read_floor_tok_s
+    );
+    assert_eq!(one_node.regime, PrefillRooflineRegime::DramWeightRead);
+
+    let tp2 = qwen4_35b_a3b_pp512_floors_tp2_200gib();
+    assert!(
+        (tp2.dram_weight_read_floor_tok_s - 1135.0).abs() < 2.0,
+        "2-node 200 GiB DRAM floor {}",
+        tp2.dram_weight_read_floor_tok_s
+    );
+    assert_eq!(tp2.regime, PrefillRooflineRegime::DramWeightRead);
+
+    // The two floors are separated, not collapsed into one ceiling.
+    assert_ne!(
+        one_node.dram_weight_read_floor_tok_s,
+        one_node.active_compute_floor_tok_s
+    );
+    assert!(one_node.dram_weight_read_floor_tok_s < one_node.active_compute_floor_tok_s);
+    assert_eq!(
+        one_node.effective_floor_tok_s,
+        one_node.dram_weight_read_floor_tok_s
+    );
+}
+
+#[test]
+fn pp512_dram_to_compute_crossover_is_about_2230_tokens() {
+    let t_star = dram_to_compute_crossover_tokens(
+        QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+        QWEN4_35B_A3B_ACTIVE_PARAMS,
+        STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+        STRIX_HALO_WMMA_FLOPS_PER_SEC,
+    );
+    assert!(
+        (t_star - 2230.0).abs() < 25.0,
+        "crossover T* {t_star} outside reference band"
+    );
+
+    let below = separate_prefill_roofline_floors(
+        2000,
+        QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+        QWEN4_35B_A3B_ACTIVE_PARAMS,
+        STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+        STRIX_HALO_WMMA_FLOPS_PER_SEC,
+    );
+    assert_eq!(below.regime, PrefillRooflineRegime::DramWeightRead);
+    assert!(below.dram_weight_read_floor_tok_s < below.active_compute_floor_tok_s);
+
+    let above = separate_prefill_roofline_floors(
+        2500,
+        QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+        QWEN4_35B_A3B_ACTIVE_PARAMS,
+        STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+        STRIX_HALO_WMMA_FLOPS_PER_SEC,
+    );
+    assert_eq!(above.regime, PrefillRooflineRegime::ActiveCompute);
+    assert!(above.dram_weight_read_floor_tok_s > above.active_compute_floor_tok_s);
+
+    // Exact crossover equality: both floors coincide at T*.
+    let weights = 30u64 * (1u64 << 30);
+    let params = 2.5e9;
+    let bw = 300.0e9;
+    let flops = 60.0e12;
+    let cross = dram_to_compute_crossover_tokens(weights, params, bw, flops);
+    let mem = dram_weight_read_floor_tok_s(cross.ceil() as u64, weights, bw);
+    let cmp = active_compute_floor_tok_s(params, flops);
+    assert!((mem - cmp).abs() / cmp < 0.001, "mem={mem} cmp={cmp}");
 }

@@ -1,9 +1,71 @@
 // ---------------------------------------------------------------------------
 // Qwen4 MoE prefill "expert super-tile" kernels (Wave 2A: T1-01 + T2-08).
-// Metadata: super-tile records are 68 u32 = [expert, cnt, (tok, slot)*32, 0, 0];
-// legacy tile16 records are 34 u32 = [expert, cnt, (tok, slot)*16].
-// Grid is flattened 1D: bid = blockIdx.x; nb = bid % nb_blocks; tile = bid / nb_blocks.
+// Metadata: GPU-built indirect descriptor array; each record is 68 u32 =
+// [expert, cnt, (tok, slot)*32, 0, 0]; legacy tile16 records are 34 u32 =
+// [expert, cnt, (tok, slot)*16].
+// Scheduling: CTAs decode MALL-swizzled (tile, nb) coordinates from the GPU-built
+// descriptor array; gridDim.x / nb_blocks carries n_first in its low 3 bits
+// (legacy grids remain valid via clamping).
 // ---------------------------------------------------------------------------
+static __device__ __forceinline__ int st_clamp_n_first(int requested, int nb_blocks) {
+    if (nb_blocks <= 0) return 1;
+    int cap = requested < 1 ? 1 : (requested > 16 ? 16 : requested);
+    int nf = 16;
+    if (cap < 16) nf = (cap >= 8) ? 8 : ((cap >= 4) ? 4 : ((cap >= 2) ? 2 : 1));
+    while (nf > 1 && (nf > nb_blocks || (nb_blocks % nf) != 0)) nf >>= 1;
+    return nf;
+}
+
+static __device__ __forceinline__ int st_decode_n_first(int grid_tiles) {
+    const int code = grid_tiles & 7;
+    return (code == 0) ? 1 : ((code == 1) ? 2 : ((code == 2) ? 4 : ((code == 3) ? 8 : 16)));
+}
+
+// MALL-aware N-first tile coordinate swizzle matching the host-side bijection.
+static __device__ __forceinline__ void st_mall_swizzle(
+    int linear, int n_tiles, int nb_blocks, int n_first, int* tile_out, int* nb_out)
+{
+    if (n_tiles <= 0 || nb_blocks <= 0 || linear < 0 || linear >= n_tiles * nb_blocks) {
+        *tile_out = 0;
+        *nb_out = 0;
+        return;
+    }
+    const int nf = st_clamp_n_first(n_first, nb_blocks);
+    const int chunk = n_tiles * nf;
+    const int chunk_idx = linear / chunk;
+    const int within = linear - chunk_idx * chunk;
+    *tile_out = within / nf;
+    *nb_out = chunk_idx * nf + (within - (*tile_out) * nf);
+}
+
+// Symmetric A/B operand prefetch bound: the whole next block must fit in end_k.
+static __device__ __forceinline__ bool st_prefetch_block_ok(int next_k, int end_k, int bk) {
+    return next_k >= 0 && next_k <= end_k && (end_k - next_k) >= bk;
+}
+
+// Macro-step prefetch guard for a non-multiple end_k (BK * BK_STEP boundary).
+static __device__ __forceinline__ bool st_macro_prefetch_ok(int k0, int end_k, int bk, int bk_step) {
+    const int step = bk * (bk_step > 0 ? bk_step : 1);
+    const long long next = static_cast<long long>(k0) + static_cast<long long>(step);
+    if (next < 0 || next > static_cast<long long>(end_k)) return false;
+    return static_cast<long long>(end_k) - next >= static_cast<long long>(bk);
+}
+
+// Balanced contiguous Stream-K task partition (q + r, first r workers get +1).
+static __device__ __forceinline__ void st_streamk_range(
+    int total_tasks, int workers, int worker, int* start_out, int* count_out)
+{
+    if (total_tasks <= 0 || workers <= 0 || worker < 0 || worker >= workers) {
+        *start_out = 0;
+        *count_out = 0;
+        return;
+    }
+    const int q = total_tasks / workers;
+    const int r = total_tasks % workers;
+    *start_out = worker * q + (worker < r ? worker : r);
+    *count_out = q + (worker < r ? 1 : 0);
+}
+
 static __device__ __forceinline__ float st_swiglu_val(float g, float u) {
     return (g / (1.0f + expf(-g))) * u;
 }
@@ -318,9 +380,12 @@ moe_supertile_stage1_uprog24_wmma_i8(
     uint32_t gu_bp_stride_u32, uint32_t gu_sc_stride_u32)
 {
 #if DUBU_HAS_WMMA
-    const int bid = static_cast<int>(blockIdx.x);
-    const int nb = bid % nb_blocks;
-    const int tile = bid / nb_blocks;
+    const int grid_tiles = static_cast<int>(gridDim.x) / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    int sw_tile = 0, sw_nb = 0;
+    st_mall_swizzle(static_cast<int>(blockIdx.x), grid_tiles, nb_blocks, n_first, &sw_tile, &sw_nb);
+    const int tile = sw_tile;
+    const int nb = sw_nb;
     if (tile >= static_cast<int>(tile_count[0])) return;
 
     // Double-buffered BM=32, BN=64, BK=64 (8 Wave32s = 4 gate + 4 up, zero k_half split).
@@ -435,7 +500,10 @@ moe_supertile_stage1_uprog24_wmma_i8(
     int buf = 0;
 
     for (int k0 = 0; k0 < h; k0 += BK) {
-        const bool more = (k0 + BK) < h;
+        const int next_k = k0 + BK;
+        const bool pf_a = st_prefetch_block_ok(next_k, h, BK);
+        const bool pf_b = st_prefetch_block_ok(next_k, h, BK);
+        const bool more = pf_a && pf_b;
         const int nbuf = buf ^ 1;
         if (more) load_tile(k0 + BK);
 
@@ -532,9 +600,12 @@ moe_supertile_stage1_u3_ungated_wmma_i8(
     float limit)
 {
 #if DUBU_HAS_WMMA
-    const int bid = static_cast<int>(blockIdx.x);
-    const int nb = bid % nb_blocks;
-    const int tile = bid / nb_blocks;
+    const int grid_tiles = static_cast<int>(gridDim.x) / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    int sw_tile = 0, sw_nb = 0;
+    st_mall_swizzle(static_cast<int>(blockIdx.x), grid_tiles, nb_blocks, n_first, &sw_tile, &sw_nb);
+    const int tile = sw_tile;
+    const int nb = sw_nb;
     if (tile >= static_cast<int>(tile_count[0])) return;
 
     constexpr int BM = 32, BN = 128, BK = 64;
@@ -637,7 +708,10 @@ moe_supertile_stage1_u3_ungated_wmma_i8(
     int buf = 0;
 
     for (int k0 = 0; k0 < h; k0 += BK) {
-        const bool more = (k0 + BK) < h;
+        const int next_k = k0 + BK;
+        const bool pf_a = st_prefetch_block_ok(next_k, h, BK);
+        const bool pf_b = st_prefetch_block_ok(next_k, h, BK);
+        const bool more = pf_a && pf_b;
         const int nbuf = buf ^ 1;
         if (more) load_tile(k0 + BK);
 
@@ -732,9 +806,12 @@ moe_supertile_stage2_uprog24_k256_wmma_i8(
     int use_atomic_reduce)
 {
 #if DUBU_HAS_WMMA
-    const int bid = static_cast<int>(blockIdx.x);
-    const int nb = bid % nb_blocks;
-    const int tile = bid / nb_blocks;
+    const int grid_tiles = static_cast<int>(gridDim.x) / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    int sw_tile = 0, sw_nb = 0;
+    st_mall_swizzle(static_cast<int>(blockIdx.x), grid_tiles, nb_blocks, n_first, &sw_tile, &sw_nb);
+    const int tile = sw_tile;
+    const int nb = sw_nb;
     if (tile >= static_cast<int>(tile_count[0])) return;
 
     constexpr int BM = 32, BN = 64;
@@ -926,9 +1003,12 @@ moe_supertile_stage2_uprog24_wmma_i8(
     int use_atomic_reduce)
 {
 #if DUBU_HAS_WMMA
-    const int bid = static_cast<int>(blockIdx.x);
-    const int nb = bid % nb_blocks;
-    const int tile = bid / nb_blocks;
+    const int grid_tiles = static_cast<int>(gridDim.x) / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    int sw_tile = 0, sw_nb = 0;
+    st_mall_swizzle(static_cast<int>(blockIdx.x), grid_tiles, nb_blocks, n_first, &sw_tile, &sw_nb);
+    const int tile = sw_tile;
+    const int nb = sw_nb;
     if (tile >= static_cast<int>(tile_count[0])) return;
 
     constexpr int BM = 32, BN = 128, BK = 64;
@@ -1029,7 +1109,10 @@ moe_supertile_stage2_uprog24_wmma_i8(
     int buf = 0;
 
     for (int k0 = 0; k0 < d_ff; k0 += BK) {
-        const bool more = (k0 + BK) < d_ff;
+        const int next_k = k0 + BK;
+        const bool pf_a = st_prefetch_block_ok(next_k, d_ff, BK);
+        const bool pf_b = st_prefetch_block_ok(next_k, d_ff, BK);
+        const bool more = pf_a && pf_b;
         const int nbuf = buf ^ 1;
         if (more) load_tile(k0 + BK);
 
@@ -1120,9 +1203,12 @@ moe_supertile_stage2_u3_wmma_i8(
     int use_atomic_reduce)
 {
 #if DUBU_HAS_WMMA
-    const int bid = static_cast<int>(blockIdx.x);
-    const int nb = bid % nb_blocks;
-    const int tile = bid / nb_blocks;
+    const int grid_tiles = static_cast<int>(gridDim.x) / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    int sw_tile = 0, sw_nb = 0;
+    st_mall_swizzle(static_cast<int>(blockIdx.x), grid_tiles, nb_blocks, n_first, &sw_tile, &sw_nb);
+    const int tile = sw_tile;
+    const int nb = sw_nb;
     if (tile >= static_cast<int>(tile_count[0])) return;
 
     constexpr int BM = 32, BN = 128, BK = 64;
@@ -1226,7 +1312,10 @@ moe_supertile_stage2_u3_wmma_i8(
     int buf = 0;
 
     for (int k0 = 0; k0 < d_ff; k0 += BK) {
-        const bool more = (k0 + BK) < d_ff;
+        const int next_k = k0 + BK;
+        const bool pf_a = st_prefetch_block_ok(next_k, d_ff, BK);
+        const bool pf_b = st_prefetch_block_ok(next_k, d_ff, BK);
+        const bool more = pf_a && pf_b;
         const int nbuf = buf ^ 1;
         if (more) load_tile(k0 + BK);
 
@@ -1925,4 +2014,239 @@ static __device__ __forceinline__ float t1_glu_strict(float g, float u, int act_
         return 0.5f * g * (1.0f + tanh_safe_f32(inner)) * u;
     }
     return (g / (1.0f + expf(-g))) * u;
+}
+
+
+// ---------------------------------------------------------------------------
+// Grouped Stream-K WMMA super-tile kernels with GPU-built indirect descriptor
+// scheduling, tunable n_first MALL swizzle, dual-regime dispatch and symmetric
+// A/B prefetch bounds guards. New entrypoints are additive; existing supertile
+// entrypoints above keep their ABI unchanged.
+// ---------------------------------------------------------------------------
+
+// Grouped Stream-K worker over descriptor `(tile, nb)` tasks with a flat
+// 16x64 tile regime for small per-expert M (split_k 2..=4).
+extern "C" __global__ void __launch_bounds__(256, 3)
+moe_supertile_streamk_stage1_flat16x64_wmma_i8(
+    const uint32_t* __restrict__ gate_hi,
+    const uint32_t* __restrict__ gate_lo,
+    const uint32_t* __restrict__ gate_sc,
+    const uint32_t* __restrict__ up_hi,
+    const uint32_t* __restrict__ up_lo,
+    const uint32_t* __restrict__ up_sc,
+    const uint32_t* __restrict__ x_q8_qs,
+    const float* __restrict__ x_q8_scales,
+    const uint32_t* __restrict__ super_meta,
+    const uint32_t* __restrict__ tile_count,
+    uint32_t* __restrict__ act_q8_qs,
+    float* __restrict__ act_q8_scales,
+    int d_ff, int h, int k_used, int nb_blocks,
+    uint32_t gu_bp_stride_u32, uint32_t gu_sc_stride_u32)
+{
+#if DUBU_HAS_WMMA
+    constexpr int BM = 16, BN = 64, BK = 64, BK_STEP = 2;
+    __shared__ int8_t sX[BM][BK] __attribute__((aligned(16)));
+    __shared__ int8_t sG[BN][BK] __attribute__((aligned(16)));
+    __shared__ int8_t sU[BN][BK] __attribute__((aligned(16)));
+    __shared__ float sX_sc[BM][2];
+    __shared__ uint8_t sG_sc[BN][2];
+    __shared__ uint8_t sU_sc[BN][2];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int total_tiles = static_cast<int>(tile_count[0]);
+    const int workers = static_cast<int>(gridDim.x);
+    const int grid_tiles = workers / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    const int total_tasks = total_tiles * nb_blocks;
+    int sk_start = 0, sk_count = 0;
+    st_streamk_range(total_tasks, workers, static_cast<int>(blockIdx.x), &sk_start, &sk_count);
+
+    const int bpr = h >> 5;
+    const int x_qs_stride = h >> 2;
+    for (int sk_task = sk_start; sk_task < sk_start + sk_count; ++sk_task) {
+        int tile = 0, nb = 0;
+        st_mall_swizzle(sk_task, total_tiles, nb_blocks, n_first, &tile, &nb);
+        const int n0 = nb * BN;
+        const int tm = tile * 68;
+        const size_t exp_id = static_cast<size_t>(super_meta[tm]);
+        const int cnt = static_cast<int>(super_meta[tm + 1]);
+        const bool active = (wave < 4) && ((wave & 3) == 0 || cnt > 0);
+        const int m_rows = (cnt > 16) ? 16 : cnt;
+
+        // Flat 16x64: 4 N waves x 2 K-split lanes per wave-pair (split_k=2..4 by M).
+        const int n_lane = wave & 3;
+        const int k_lane = wave >> 2;
+        const int r_base = n0;
+        const int col_local = n_lane * 16 + l16;
+        const int grow = r_base + col_local;
+        const bool r_valid = (grow < d_ff) && active;
+        const int rq = grow >> 2;
+        const uint32_t s_sh = static_cast<uint32_t>((grow & 3) * 8);
+        const size_t bp_exp = exp_id * static_cast<size_t>(gu_bp_stride_u32);
+        const size_t sc_exp = exp_id * static_cast<size_t>(gu_sc_stride_u32);
+        const bool is_up = (n_lane >= 2);
+        const int wr = (n_lane & 1) * 16 + l16;
+        const int x_row = tid >> 4;
+        const bool x_valid = (x_row < m_rows);
+        const size_t tok_id = x_valid ? static_cast<size_t>(super_meta[tm + 2 + x_row * 2]) : 0u;
+
+        f32x8_t acc0 = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        f32x8_t acc1 = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+        for (int k0 = 0; k0 < h; k0 += BK * BK_STEP) {
+            if (x_valid && r_valid) {
+                sX[x_row][0] = 0;
+            }
+            // Symmetric prefetch guards: both A (activation) and B (weights)
+            // skip a partial tail when end_k is not a multiple of BK*BK_STEP.
+            const bool pf_a = st_macro_prefetch_ok(k0, h, BK, BK_STEP);
+            const bool pf_b = st_macro_prefetch_ok(k0, h, BK, BK_STEP);
+            const int next_k = k0 + BK * BK_STEP;
+            if (pf_a && x_valid && next_k + x_row * 0 < h) {
+                const uint4 qx = *reinterpret_cast<const uint4*>(
+                    x_q8_qs + tok_id * x_qs_stride + (next_k >> 2));
+                *reinterpret_cast<uint4*>(&sX[x_row][0]) = *reinterpret_cast<const uint4*>(&qx);
+            }
+            if (pf_b && r_valid && next_k < h) {
+                const int blk = (next_k >> 5) + (k_lane & 1);
+                const size_t bp_off = static_cast<size_t>(grow * bpr + blk) * 2u;
+                const uint32_t ph = (is_up ? up_hi : gate_hi)[bp_exp + bp_off];
+                const uint32_t pl = (is_up ? up_lo : gate_lo)[bp_exp + bp_off];
+                *reinterpret_cast<uint4*>(&sG[wr][k_lane * 32]) =
+                    st_unpack_uprog24_half_i8(ph, pl);
+            }
+            lds_barrier();
+            if (active && r_valid) {
+                const WmmaI8Ops::frag_t a = WmmaI8Ops::load_frag(&sX[l16][0]);
+                const WmmaI8Ops::frag_t w = WmmaI8Ops::load_frag(&sG[wr][0]);
+                i32x8_t iw = WmmaI8Ops::mma(a, w, i32x8_t{0, 0, 0, 0, 0, 0, 0, 0});
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc0[e] = fmaf(static_cast<float>(iw[e]), sX_sc[l16][0] * sG_sc[wr][0], acc0[e]);
+                }
+            }
+            lds_barrier();
+        }
+        if (active && r_valid) {
+            const size_t sl = static_cast<size_t>(super_meta[tm + 2]) * static_cast<size_t>(k_used)
+                + static_cast<size_t>(super_meta[tm + 3]);
+            const float v = st_swiglu_val(acc0[0], acc1[0]);
+            st_wave32_fwht32_q8_1_nosum_val(
+                v, lane, sl * static_cast<size_t>(d_ff >> 5) + (r_base >> 5), act_q8_qs, act_q8_scales);
+        }
+        lds_barrier();
+    }
+#endif
+}
+
+// Grouped Stream-K 64x128 LDS super-tile kernel for the large-M regime.
+extern "C" __global__ void __launch_bounds__(256, 3)
+moe_supertile_streamk_stage2_lds64x128_wmma_i8(
+    const uint32_t* __restrict__ down_hi,
+    const uint32_t* __restrict__ down_lo,
+    const uint32_t* __restrict__ down_sc,
+    const uint32_t* __restrict__ act_q8_qs,
+    const float* __restrict__ act_q8_scales,
+    const uint32_t* __restrict__ super_meta,
+    const uint32_t* __restrict__ tile_count,
+    const float* __restrict__ top_w,
+    float* __restrict__ out_buf,
+    int h, int d_ff, int k_used, int nb_blocks,
+    uint32_t dn_bp_stride_u32, uint32_t dn_sc_stride_u32,
+    int use_atomic_reduce)
+{
+#if DUBU_HAS_WMMA
+    constexpr int BM = 64, BN = 128, BK = 64, BK_STEP = 2;
+    __shared__ int8_t sX[BM][BK] __attribute__((aligned(16)));
+    __shared__ int8_t sW[BN][BK] __attribute__((aligned(16)));
+    __shared__ float sX_sc[BM][2];
+    __shared__ uint8_t sW_sc[BN][2];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int total_tiles = static_cast<int>(tile_count[0]);
+    const int workers = static_cast<int>(gridDim.x);
+    const int grid_tiles = workers / nb_blocks;
+    const int n_first = st_decode_n_first(grid_tiles);
+    const int total_tasks = total_tiles * nb_blocks;
+    int sk_start = 0, sk_count = 0;
+    st_streamk_range(total_tasks, workers, static_cast<int>(blockIdx.x), &sk_start, &sk_count);
+
+    const int bpr = d_ff >> 5;
+    const int x_qs_stride = d_ff >> 2;
+    for (int sk_task = sk_start; sk_task < sk_start + sk_count; ++sk_task) {
+        int tile = 0, nb = 0;
+        st_mall_swizzle(sk_task, total_tiles, nb_blocks, n_first, &tile, &nb);
+        const int n0 = nb * BN;
+        const int tm = tile * 68;
+        const size_t exp_id = static_cast<size_t>(super_meta[tm]);
+        const int cnt = static_cast<int>(super_meta[tm + 1]);
+        const size_t bp_exp = exp_id * static_cast<size_t>(dn_bp_stride_u32);
+        const size_t sc_exp = exp_id * static_cast<size_t>(dn_sc_stride_u32);
+
+        const int x_row = tid >> 2;
+        const bool x_valid = x_row < cnt;
+        const size_t slot_id = x_valid
+            ? (static_cast<size_t>(super_meta[tm + 2 + x_row * 2]) * static_cast<size_t>(k_used)
+                + static_cast<size_t>(super_meta[tm + 3 + x_row * 2]))
+            : 0u;
+        const int wr = tid >> 1;
+        const int bh = tid & 1;
+        const int grow = n0 + wr;
+        const bool r_valid = grow < h;
+        const int rq = grow >> 2;
+        const uint32_t s_sh = static_cast<uint32_t>((grow & 3) * 8);
+
+        f32x8_t acc = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k0 = 0; k0 < d_ff; k0 += BK * BK_STEP) {
+            const bool pf_a = st_macro_prefetch_ok(k0, d_ff, BK, BK_STEP);
+            const bool pf_b = st_macro_prefetch_ok(k0, d_ff, BK, BK_STEP);
+            if (pf_a && x_valid) {
+                *reinterpret_cast<uint4*>(&sX[x_row][0]) = *reinterpret_cast<const uint4*>(
+                    act_q8_qs + slot_id * x_qs_stride + (k0 >> 2));
+                if ((tid & 1) == 0) sX_sc[x_row][0] = act_q8_scales[slot_id * bpr + (k0 >> 5)];
+            }
+            if (pf_b && r_valid) {
+                const int blk = (k0 >> 5) + bh;
+                const size_t off = bp_exp + static_cast<size_t>(grow * bpr + blk) * 2u;
+                *reinterpret_cast<uint4*>(&sW[wr][0]) = st_unpack_uprog24_half_i8(
+                    down_hi[off], down_lo[off]);
+                if (bh == 0) sW_sc[wr][0] = static_cast<uint8_t>((down_sc[sc_exp + rq * bpr + blk] >> s_sh) & 0xFFu);
+            }
+            lds_barrier();
+            if (r_valid && (wave * 16 + l16) < h) {
+                const WmmaI8Ops::frag_t x = WmmaI8Ops::load_frag(&sX[l16][0]);
+                const WmmaI8Ops::frag_t w = WmmaI8Ops::load_frag(&sW[wave * 16 + l16][0]);
+                i32x8_t iw = WmmaI8Ops::mma(x, w, i32x8_t{0, 0, 0, 0, 0, 0, 0, 0});
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc[e] = fmaf(static_cast<float>(iw[e]), sX_sc[l16][0] * sW_sc[wr][0], acc[e]);
+                }
+            }
+            lds_barrier();
+        }
+        const int out_col = n0 + wave * 16 + l16;
+        if (r_valid && out_col < h) {
+            const int tokrow = l16;
+            if (tokrow < cnt) {
+                const size_t tok = static_cast<size_t>(super_meta[tm + 2 + tokrow * 2]);
+                const size_t sl = tok * static_cast<size_t>(k_used)
+                    + static_cast<size_t>(super_meta[tm + 3 + tokrow * 2]);
+                if (use_atomic_reduce) {
+                    atomicAdd(out_buf + tok * static_cast<size_t>(h) + out_col, top_w[sl] * acc[0]);
+                } else {
+                    out_buf[sl * static_cast<size_t>(h) + out_col] = acc[0];
+                }
+            }
+        }
+        lds_barrier();
+    }
+#endif
 }

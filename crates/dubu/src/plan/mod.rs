@@ -12,10 +12,15 @@ pub mod solver;
 pub mod template;
 
 pub use bounds::{
-    ExpertComputeDecision, PrefixKvDecision, capacity_compulsory_transfer_bytes,
-    contention_group_cut_bound_sec, decide_prefix_kv, decide_uncached_expert_compute,
-    decode_b1_cpu_vs_gpu_crossover_bw, prefix_kv_load_vs_recompute_crossover_bw,
-    roofline_step_lower_bound_sec, spurious_uma_copy_penalty_ms,
+    ExpertComputeDecision, PREFILL_PP512_TOKENS, PrefillRooflineFloors, PrefillRooflineRegime,
+    PrefixKvDecision, QWEN4_35B_A3B_ACTIVE_PARAMS, QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+    STRIX_HALO_STREAM_BW_BYTES_PER_SEC, STRIX_HALO_WMMA_FLOPS_PER_SEC, TP2_200GIB_WEIGHT_BYTES,
+    active_compute_floor_tok_s, capacity_compulsory_transfer_bytes, contention_group_cut_bound_sec,
+    decide_prefix_kv, decide_uncached_expert_compute, decode_b1_cpu_vs_gpu_crossover_bw,
+    dram_to_compute_crossover_tokens, dram_weight_read_floor_tok_s,
+    prefix_kv_load_vs_recompute_crossover_bw, qwen4_35b_a3b_pp512_floors_1node,
+    qwen4_35b_a3b_pp512_floors_tp2_200gib, roofline_step_lower_bound_sec,
+    separate_prefill_roofline_floors, spurious_uma_copy_penalty_ms,
 };
 pub use cost::{
     ContentionAllocation, ContentionDemand, ObjectiveWeights, RankedTierCandidate, TIER_REMOTE,

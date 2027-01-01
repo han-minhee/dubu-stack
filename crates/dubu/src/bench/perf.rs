@@ -49,6 +49,70 @@ pub struct PerfCellResult {
     pub avg_comm_ms: Option<f64>,
 }
 
+/// Optional separated roofline floors attached to perf reports.
+///
+/// Both fields default to `None` so older JSON reports without roofline tracking
+/// continue to deserialize unchanged. The DRAM weight-read floor and active
+/// compute floor are tracked independently (never collapsed into one ceiling).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerfRooflineFloors {
+    #[serde(default)]
+    pub dram_weight_read_floor_tok_s: Option<f64>,
+    #[serde(default)]
+    pub active_compute_floor_tok_s: Option<f64>,
+    #[serde(default)]
+    pub crossover_tokens: Option<f64>,
+}
+
+impl PerfRooflineFloors {
+    pub fn from_prefill_shape(
+        prompt_tokens: u64,
+        weight_bytes: u64,
+        active_params: f64,
+        aggregate_stream_bw_bytes_per_sec: f64,
+        flops_per_sec: f64,
+    ) -> Self {
+        use crate::plan::bounds::{
+            active_compute_floor_tok_s, dram_to_compute_crossover_tokens,
+            dram_weight_read_floor_tok_s,
+        };
+        Self {
+            dram_weight_read_floor_tok_s: Some(finite_or_zero(dram_weight_read_floor_tok_s(
+                prompt_tokens,
+                weight_bytes,
+                aggregate_stream_bw_bytes_per_sec,
+            ))),
+            active_compute_floor_tok_s: Some(finite_or_zero(active_compute_floor_tok_s(
+                active_params,
+                flops_per_sec,
+            ))),
+            crossover_tokens: Some(finite_or_zero(dram_to_compute_crossover_tokens(
+                weight_bytes,
+                active_params,
+                aggregate_stream_bw_bytes_per_sec,
+                flops_per_sec,
+            ))),
+        }
+    }
+}
+
+/// Convenience helper returning separated pp512 roofline floors for a given shape.
+pub fn prefill_roofline_floors(
+    prompt_tokens: u64,
+    weight_bytes: u64,
+    active_params: f64,
+    aggregate_stream_bw_bytes_per_sec: f64,
+    flops_per_sec: f64,
+) -> PerfRooflineFloors {
+    PerfRooflineFloors::from_prefill_shape(
+        prompt_tokens,
+        weight_bytes,
+        active_params,
+        aggregate_stream_bw_bytes_per_sec,
+        flops_per_sec,
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerfSuiteResult {
     pub slo: SloConfig,
@@ -356,4 +420,39 @@ fn make_synthetic_prompt(approx_tokens: usize, seed: usize) -> String {
         s.push_str(words[(i * (seed + 3) + seed) % words.len()]);
     }
     s
+}
+
+#[cfg(test)]
+mod roofline_tests {
+    use super::*;
+    use crate::plan::bounds::{
+        PREFILL_PP512_TOKENS, QWEN4_35B_A3B_ACTIVE_PARAMS, QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+        STRIX_HALO_STREAM_BW_BYTES_PER_SEC, STRIX_HALO_WMMA_FLOPS_PER_SEC,
+    };
+
+    #[test]
+    fn perf_roofline_floors_separate_and_backward_compatible() {
+        let floors = prefill_roofline_floors(
+            PREFILL_PP512_TOKENS,
+            QWEN4_35B_A3B_WEIGHT_BYTES_20GIB,
+            QWEN4_35B_A3B_ACTIVE_PARAMS,
+            STRIX_HALO_STREAM_BW_BYTES_PER_SEC,
+            STRIX_HALO_WMMA_FLOPS_PER_SEC,
+        );
+        let dram = floors.dram_weight_read_floor_tok_s.unwrap();
+        let compute = floors.active_compute_floor_tok_s.unwrap();
+        assert!((dram - 5677.0).abs() < 2.0, "dram floor {dram}");
+        assert!((compute - 24750.0).abs() < 50.0, "compute floor {compute}");
+        assert_ne!(dram, compute);
+        assert!((floors.crossover_tokens.unwrap() - 2230.0).abs() < 25.0);
+
+        // Old JSON without roofline fields still deserializes with None defaults.
+        let legacy = "{}";
+        let parsed: PerfRooflineFloors = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed, PerfRooflineFloors::default());
+
+        let encoded = serde_json::to_string(&floors).unwrap();
+        let decoded: PerfRooflineFloors = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, floors);
+    }
 }

@@ -20,10 +20,303 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use std::time::Instant;
 
+/// `u32` words per GPU-built super-tile descriptor: `[expert, cnt, (tok, slot)*32, 0, 0]`.
+pub const SUPERTILE_DESCRIPTOR_WORDS: usize = 68;
+/// Header words at the start of each super-tile descriptor.
+pub const SUPERTILE_DESCRIPTOR_HEADER_WORDS: usize = 2;
+/// Maximum routed slots packed into one super-tile descriptor.
+pub const SUPERTILE_DESCRIPTOR_SLOTS: usize = 32;
+/// `u32` words per legacy tile16 metadata record.
+#[allow(dead_code)]
+pub const LEGACY_DESCRIPTOR_WORDS: usize = 34;
+
 #[cfg(all(feature = "hip", target_os = "linux"))]
-const SUPER_META_STRIDE: usize = 68;
+const SUPER_META_STRIDE: usize = SUPERTILE_DESCRIPTOR_WORDS;
 #[cfg(all(feature = "hip", target_os = "linux"))]
-const LEGACY_META_STRIDE: usize = 34;
+const LEGACY_META_STRIDE: usize = LEGACY_DESCRIPTOR_WORDS;
+
+/// Valid `n_first` swizzle choices for MALL-aware tile coordinate ordering.
+#[allow(dead_code)]
+pub const N_FIRST_CHOICES: [usize; 5] = [1, 2, 4, 8, 16];
+/// Environment override selecting the validated `n_first` swizzle choice.
+#[allow(dead_code)]
+pub const N_FIRST_ENV: &str = "DUBU_QWEN4_MOE_N_FIRST";
+/// Default `n_first` when the environment override is unset or invalid.
+#[allow(dead_code)]
+pub const N_FIRST_DEFAULT: usize = 8;
+
+/// One GPU-built indirect super-tile descriptor decoded from `super_meta`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupertileDescriptor {
+    pub expert: u32,
+    pub count: u32,
+    pub rows: Vec<(u32, u32)>,
+}
+
+/// Word offset of super-tile `tile_idx` in the GPU-built descriptor array.
+pub fn supertile_descriptor_offset(tile_idx: usize) -> usize {
+    tile_idx * SUPERTILE_DESCRIPTOR_WORDS
+}
+
+/// Word offset of row `row` `(tok, slot)` pair relative to a descriptor start.
+pub fn supertile_descriptor_row_word(row: usize) -> usize {
+    SUPERTILE_DESCRIPTOR_HEADER_WORDS + row * 2
+}
+
+/// Decode one GPU-built super-tile descriptor, validating header and row bounds.
+#[allow(dead_code)]
+pub fn decode_supertile_descriptor(meta: &[u32], tile_idx: usize) -> Option<SupertileDescriptor> {
+    let base = supertile_descriptor_offset(tile_idx);
+    if base + SUPERTILE_DESCRIPTOR_WORDS > meta.len() {
+        return None;
+    }
+    let expert = meta[base];
+    let count = meta[base + 1];
+    if count == 0 || count as usize > SUPERTILE_DESCRIPTOR_SLOTS {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(count as usize);
+    for r in 0..count as usize {
+        let off = base + supertile_descriptor_row_word(r);
+        rows.push((meta[off], meta[off + 1]));
+    }
+    Some(SupertileDescriptor {
+        expert,
+        count,
+        rows,
+    })
+}
+
+/// Encode one super-tile descriptor into the exact GPU `super_meta` layout.
+#[allow(dead_code)]
+pub fn encode_supertile_descriptor(expert: u32, rows: &[(u32, u32)]) -> Vec<u32> {
+    assert!(!rows.is_empty() && rows.len() <= SUPERTILE_DESCRIPTOR_SLOTS);
+    let mut out = vec![0u32; SUPERTILE_DESCRIPTOR_WORDS];
+    out[0] = expert;
+    out[1] = rows.len() as u32;
+    for (i, &(tok, slot)) in rows.iter().enumerate() {
+        let off = supertile_descriptor_row_word(i);
+        out[off] = tok;
+        out[off + 1] = slot;
+    }
+    out
+}
+
+/// Balanced contiguous Stream-K task range for one worker over `total_tasks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct StreamKRange {
+    pub start: usize,
+    pub count: usize,
+}
+
+#[allow(dead_code)]
+impl StreamKRange {
+    pub fn end(&self) -> usize {
+        self.start + self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Partition `total_tasks` work units across `workers` persistent CTAs.
+///
+/// Ranges are disjoint, cover `0..total_tasks`, and differ in size by at most one.
+#[allow(dead_code)]
+pub fn streamk_partition(total_tasks: usize, workers: usize, worker: usize) -> StreamKRange {
+    if total_tasks == 0 || workers == 0 || worker >= workers {
+        return StreamKRange { start: 0, count: 0 };
+    }
+    let q = total_tasks / workers;
+    let r = total_tasks % workers;
+    let start = worker * q + worker.min(r);
+    let count = q + usize::from(worker < r);
+    StreamKRange { start, count }
+}
+
+/// Parse a raw `DUBU_QWEN4_MOE_N_FIRST` value, accepting only `{1, 2, 4, 8, 16}`.
+#[allow(dead_code)]
+pub fn parse_n_first_selector(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|v| N_FIRST_CHOICES.contains(v))
+}
+
+/// Validated `n_first` selector with environment override.
+#[allow(dead_code)]
+pub fn n_first_selector() -> usize {
+    static N_FIRST: OnceLock<usize> = OnceLock::new();
+    *N_FIRST.get_or_init(|| {
+        std::env::var(N_FIRST_ENV)
+            .ok()
+            .and_then(|s| parse_n_first_selector(&s))
+            .unwrap_or(N_FIRST_DEFAULT)
+    })
+}
+
+/// Index of a validated `n_first` choice within `N_FIRST_CHOICES`.
+#[allow(dead_code)]
+pub fn n_first_choice_index(n_first: usize) -> usize {
+    N_FIRST_CHOICES
+        .iter()
+        .position(|&v| v == n_first)
+        .unwrap_or(3)
+}
+
+/// Decode the low-3-bit `n_first` code carried in `gridDim.x / nb_blocks`.
+#[allow(dead_code)]
+pub fn decode_n_first_code(code: usize) -> usize {
+    N_FIRST_CHOICES[code.min(N_FIRST_CHOICES.len() - 1)]
+}
+
+/// Clamp a requested `n_first` to `{1,2,4,8,16}`, `<= n_blocks`, and a divisor of
+/// `n_blocks` so the MALL swizzle remains a bijection over every tile coordinate.
+#[allow(dead_code)]
+pub fn clamp_n_first(requested: usize, n_blocks: usize) -> usize {
+    if n_blocks == 0 {
+        return 1;
+    }
+    let cap = requested.clamp(1, 16);
+    for &c in N_FIRST_CHOICES.iter().rev() {
+        if c <= cap && c <= n_blocks && n_blocks % c == 0 {
+            return c;
+        }
+    }
+    1
+}
+
+/// MALL-aware tile coordinate swizzle: `n_first` adjacent N-blocks of a tile are
+/// visited before advancing within the tile chunk, improving MALL slice locality.
+///
+/// Returns `None` when `linear` is outside `n_tiles * n_blocks`.
+#[allow(dead_code)]
+pub fn mall_swizzle_tile_coord(
+    linear: usize,
+    n_tiles: usize,
+    n_blocks: usize,
+    n_first: usize,
+) -> Option<(usize, usize)> {
+    if n_tiles == 0 || n_blocks == 0 || linear >= n_tiles * n_blocks {
+        return None;
+    }
+    let nf = clamp_n_first(n_first, n_blocks).max(1);
+    let chunk = n_tiles * nf;
+    let chunk_idx = linear / chunk;
+    let within = linear % chunk;
+    let tile = within / nf;
+    let nb_in_chunk = within % nf;
+    let nb = chunk_idx * nf + nb_in_chunk;
+    debug_assert!(tile < n_tiles && nb < n_blocks);
+    Some((tile, nb))
+}
+
+/// Decode a Stream-K task index into a swizzled `(tile, nb_block)` via the descriptor
+/// array geometry.
+#[allow(dead_code)]
+pub fn streamk_task_coord(
+    task: usize,
+    total_tiles: usize,
+    nb_blocks: usize,
+    n_first: usize,
+) -> Option<(usize, usize)> {
+    mall_swizzle_tile_coord(task, total_tiles, nb_blocks, n_first)
+}
+
+/// Encode a Stream-K worker grid (`gridDim.x / nb_blocks`) carrying the validated
+/// `n_first` choice in its low 3 bits. Base grid tiles are a multiple of 8 so the
+/// device kernel can decode the choice without an extra ABI parameter.
+#[allow(dead_code)]
+pub fn encode_streamk_grid_tiles(target_ctas: usize, nb_blocks: usize, n_first: usize) -> usize {
+    let nb = nb_blocks.max(1);
+    let code = n_first_choice_index(clamp_n_first(n_first, 16)) as usize;
+    let desired = target_ctas.max(1).div_ceil(nb).max(8);
+    let base = desired.div_ceil(8) * 8;
+    base + code
+}
+
+/// Decode the `n_first` choice from an encoded Stream-K grid tiles value.
+#[allow(dead_code)]
+pub fn decode_streamk_n_first(grid_tiles: usize) -> usize {
+    decode_n_first_code(grid_tiles & 7)
+}
+
+/// Kernel regime selected for a super-tile gate/up or down projection.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupertileRegime {
+    /// Small-M flat 16x64 Stream-K kernel with split-K in `2..=4`.
+    Flat16x64StreamK { split_k: u32 },
+    /// Large-M 64x128 double-buffered LDS tile kernel.
+    Lds64x128,
+}
+
+/// Split-K factor for the flat 16x64 Stream-K small-M regime, always in `2..=4`.
+#[allow(dead_code)]
+pub fn flat_streamk_split_k(m: usize) -> u32 {
+    match m {
+        0..=8 => 4,
+        9..=12 => 3,
+        _ => 2,
+    }
+}
+
+/// Dual-regime dispatch: `M <= 16` selects flat 16x64 Stream-K (`split_k` 2..=4),
+/// `M >= 32` (and the 17..=31 transition band) selects 64x128 LDS tiles.
+#[allow(dead_code)]
+pub fn select_supertile_regime(m: usize) -> SupertileRegime {
+    if m <= 16 {
+        SupertileRegime::Flat16x64StreamK {
+            split_k: flat_streamk_split_k(m),
+        }
+    } else {
+        SupertileRegime::Lds64x128
+    }
+}
+
+/// MoE WMMA K-block width.
+#[allow(dead_code)]
+pub const MOE_BK: usize = 64;
+/// K-loop macro step in units of `MOE_BK`.
+#[allow(dead_code)]
+pub const MOE_BK_STEP: usize = 2;
+
+/// Next block prefetch bounds check: the full `[next_k, next_k + bk)` block must
+/// lie within `end_k`, preventing partial-tail out-of-bounds reads.
+#[allow(dead_code)]
+pub fn prefetch_block_in_bounds(next_k: usize, end_k: usize, bk: usize) -> bool {
+    next_k
+        .checked_add(bk)
+        .is_some_and(|block_end| block_end <= end_k)
+}
+
+/// Macro-step prefetch bounds guard for an `end_k` that may not be a multiple of
+/// `BK * BK_STEP`. Both A and B operands use the same guard.
+#[allow(dead_code)]
+pub fn macro_prefetch_in_bounds(k0: usize, end_k: usize, bk: usize, bk_step: usize) -> bool {
+    let Some(step) = bk.checked_mul(bk_step.max(1)) else {
+        return false;
+    };
+    let Some(next) = k0.checked_add(step) else {
+        return false;
+    };
+    prefetch_block_in_bounds(next, end_k, bk)
+}
+
+/// Symmetric A/B prefetch guards; both operands get identical bounds decisions.
+#[allow(dead_code)]
+pub fn symmetric_prefetch_guards(
+    k0: usize,
+    end_k: usize,
+    bk: usize,
+    bk_step: usize,
+) -> (bool, bool) {
+    let ok = macro_prefetch_in_bounds(k0, end_k, bk, bk_step);
+    (ok, ok)
+}
 
 /// Cached `DUBU_QWEN4_MOE_SUPERTILE` level (0..=4). Defaults to `3` (FP16 super-tile) on HIP.
 pub fn qwen4_supertile_level() -> u8 {
@@ -105,6 +398,15 @@ fn max_tiles_super(n_slots: usize, n_experts: usize) -> usize {
 fn max_tiles_legacy(n_slots: usize, n_experts: usize) -> usize {
     let ne = n_experts.min(512);
     (n_slots / 16 + ne).min(n_slots).max(1)
+}
+
+/// Grid tiles for a stage with `nb_blocks` N tiles: keeps the legacy
+/// `max_super` upper bound coverage while encoding the validated `n_first`
+/// selector in the low 3 bits (see `decode_streamk_n_first`).
+#[cfg(all(feature = "hip", target_os = "linux"))]
+fn supertile_stage_grid_tiles(_dev: &Device, nb_blocks: usize, max_super: usize) -> usize {
+    let target_ctas = max_super.max(1).saturating_mul(nb_blocks.max(1));
+    encode_streamk_grid_tiles(target_ctas, nb_blocks, n_first_selector())
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -333,7 +635,7 @@ fn dq4_supertile_impl(
             d_ff / 32,
             gu_bp_stride,
             gu_sc_stride,
-            max_super,
+            supertile_stage_grid_tiles(dev, d_ff / 64, max_super),
         ) {
             return false;
         }
@@ -364,7 +666,7 @@ fn dq4_supertile_impl(
                 h / 128,
                 dn_bp_stride,
                 dn_sc_stride,
-                max_super,
+                supertile_stage_grid_tiles(dev, h / 128, max_super),
                 true,
             ) {
                 return false;
@@ -399,7 +701,7 @@ fn dq4_supertile_impl(
                 h / 128,
                 dn_bp_stride,
                 dn_sc_stride,
-                max_super,
+                supertile_stage_grid_tiles(dev, h / 128, max_super),
                 false,
             ) {
                 return false;
@@ -787,7 +1089,7 @@ fn dq3_supertile_impl(
             d_ff / 32,
             gu_bp_stride,
             gu_sc_stride,
-            max_super,
+            supertile_stage_grid_tiles(dev, d_ff / 64, max_super),
         ) {
             return false;
         }
@@ -821,7 +1123,7 @@ fn dq3_supertile_impl(
                 b2_u32_stride,
                 b1_u32_stride,
                 dn_sc_stride,
-                max_super,
+                supertile_stage_grid_tiles(dev, h / 128, max_super),
                 true,
             ) {
                 return false;
@@ -857,7 +1159,7 @@ fn dq3_supertile_impl(
                 b2_u32_stride,
                 b1_u32_stride,
                 dn_sc_stride,
-                max_super,
+                supertile_stage_grid_tiles(dev, h / 128, max_super),
                 false,
             ) {
                 return false;
@@ -1237,7 +1539,7 @@ fn nemochonk_dq3_dq4_supertile_impl(
         up_b2_stride,
         up_b1_stride,
         up_sc_stride,
-        max_super,
+        supertile_stage_grid_tiles(dev, d_ff / 128, max_super),
         limit,
     ) {
         return false;
@@ -1264,7 +1566,7 @@ fn nemochonk_dq3_dq4_supertile_impl(
                 dn_b2_stride,
                 dn_b1_stride,
                 dn_sc_stride,
-                max_super,
+                supertile_stage_grid_tiles(dev, h / 128, max_super),
                 use_atomic,
             )
         } else {
@@ -1285,7 +1587,7 @@ fn nemochonk_dq3_dq4_supertile_impl(
                 h / 128,
                 dn_bp_stride,
                 dn_sc_stride,
-                max_super,
+                supertile_stage_grid_tiles(dev, h / 128, max_super),
                 use_atomic,
             )
         }
@@ -1309,5 +1611,169 @@ fn nemochonk_dq3_dq4_supertile_impl(
             dev, slot_out, top_w, out, out, batch, h, k_used, false,
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod supertile_streamk_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_layout_matches_gpu_super_meta() {
+        assert_eq!(SUPERTILE_DESCRIPTOR_WORDS, 68);
+        assert_eq!(SUPERTILE_DESCRIPTOR_HEADER_WORDS, 2);
+        assert_eq!(SUPERTILE_DESCRIPTOR_SLOTS, 32);
+        assert_eq!(supertile_descriptor_offset(0), 0);
+        assert_eq!(supertile_descriptor_offset(3), 204);
+        assert_eq!(supertile_descriptor_row_word(0), 2);
+        assert_eq!(supertile_descriptor_row_word(31), 64);
+
+        let rows: Vec<(u32, u32)> = (0..32).map(|r| (r + 100, r % 8)).collect();
+        let encoded = encode_supertile_descriptor(7, &rows);
+        assert_eq!(encoded.len(), SUPERTILE_DESCRIPTOR_WORDS);
+        assert_eq!(encoded[0], 7);
+        assert_eq!(encoded[1], 32);
+        assert_eq!(encoded[2], 100);
+        assert_eq!(encoded[3], 0);
+        assert_eq!(encoded[64], 131);
+        assert_eq!(encoded[65], 7);
+        assert_eq!(encoded[66], 0);
+        assert_eq!(encoded[67], 0);
+
+        let mut meta = vec![0u32; SUPERTILE_DESCRIPTOR_WORDS * 2 + 4];
+        meta[..SUPERTILE_DESCRIPTOR_WORDS].copy_from_slice(&encoded);
+        let decoded = decode_supertile_descriptor(&meta, 0).unwrap();
+        assert_eq!(decoded.expert, 7);
+        assert_eq!(decoded.count, 32);
+        assert_eq!(decoded.rows, rows);
+        assert!(decode_supertile_descriptor(&meta, 1).is_none());
+        assert!(decode_supertile_descriptor(&meta, 2).is_none());
+    }
+
+    #[test]
+    fn streamk_tile_range_partition_is_balanced_and_disjoint() {
+        for &(total, workers) in &[(0usize, 4usize), (1, 4), (7, 3), (100, 8), (4096, 128)] {
+            let mut covered = vec![false; total];
+            let mut counts = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let range = streamk_partition(total, workers, w);
+                counts.push(range.count);
+                for t in range.start..range.end() {
+                    assert!(t < total);
+                    assert!(!covered[t], "task {t} assigned twice");
+                    covered[t] = true;
+                }
+            }
+            assert!(covered.into_iter().all(|v| v));
+            let min = *counts.iter().min().unwrap();
+            let max = *counts.iter().max().unwrap();
+            assert!(max - min <= 1, "imbalanced {min}..{max}");
+        }
+        // Extra workers receive empty ranges.
+        assert!(streamk_partition(5, 8, 7).is_empty());
+        assert!(streamk_partition(5, 0, 0).is_empty());
+        assert!(streamk_partition(5, 8, 8).is_empty());
+
+        // Stream-K task decode is a bijection over the descriptor tile grid.
+        let (tiles, nbs) = (9usize, 8usize);
+        for &nf in &N_FIRST_CHOICES {
+            let mut seen = vec![false; tiles * nbs];
+            for task in 0..tiles * nbs {
+                let (tile, nb) = streamk_task_coord(task, tiles, nbs, nf).unwrap();
+                assert!(tile < tiles && nb < nbs);
+                let idx = tile * nbs + nb;
+                assert!(!seen[idx], "duplicate coord at task {task} nf={nf}");
+                seen[idx] = true;
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
+    }
+
+    #[test]
+    fn n_first_selector_clamps_and_swizzle_is_bijective() {
+        assert_eq!(parse_n_first_selector("1"), Some(1));
+        assert_eq!(parse_n_first_selector(" 16 "), Some(16));
+        assert_eq!(parse_n_first_selector("3"), None);
+        assert_eq!(parse_n_first_selector("32"), None);
+        assert_eq!(parse_n_first_selector("nope"), None);
+
+        assert_eq!(clamp_n_first(0, 8), 1);
+        assert_eq!(clamp_n_first(3, 8), 2);
+        assert_eq!(clamp_n_first(32, 8), 8);
+        assert_eq!(clamp_n_first(16, 12), 4);
+        assert_eq!(clamp_n_first(16, 24), 8);
+        assert_eq!(clamp_n_first(16, 0), 1);
+        for &nf in &N_FIRST_CHOICES {
+            assert_eq!(decode_n_first_code(n_first_choice_index(nf)), nf);
+        }
+        let grid = encode_streamk_grid_tiles(120, 8, 16);
+        assert_eq!(grid % 8, n_first_choice_index(16));
+        assert_eq!(decode_streamk_n_first(grid), 16);
+        assert_eq!(decode_streamk_n_first(384), decode_n_first_code(0));
+
+        for &(tiles, nbs) in &[(1usize, 8usize), (5, 8), (11, 16), (7, 24)] {
+            for &requested in &[0usize, 1, 2, 3, 4, 8, 16, 32, 100] {
+                let mut seen = vec![false; tiles * nbs];
+                for linear in 0..tiles * nbs {
+                    let (tile, nb) =
+                        mall_swizzle_tile_coord(linear, tiles, nbs, requested).unwrap();
+                    assert!(tile < tiles && nb < nbs);
+                    let idx = tile * nbs + nb;
+                    assert!(!seen[idx], "swizzle duplicate linear={linear}");
+                    seen[idx] = true;
+                }
+                assert!(seen.into_iter().all(|v| v));
+            }
+            assert!(mall_swizzle_tile_coord(tiles * nbs, tiles, nbs, 8).is_none());
+        }
+    }
+
+    #[test]
+    fn dual_regime_dispatch_selects_flat_streamk_or_lds() {
+        for m in [0usize, 1, 4, 8, 12, 16] {
+            match select_supertile_regime(m) {
+                SupertileRegime::Flat16x64StreamK { split_k } => {
+                    assert!((2..=4).contains(&split_k), "m={m} split_k={split_k}");
+                }
+                other => panic!("m={m} unexpectedly selected {other:?}"),
+            }
+        }
+        for m in [17usize, 31, 32, 64, 128, 512] {
+            assert_eq!(select_supertile_regime(m), SupertileRegime::Lds64x128);
+        }
+        assert_eq!(flat_streamk_split_k(1), 4);
+        assert_eq!(flat_streamk_split_k(16), 2);
+    }
+
+    #[test]
+    fn non_multiple_end_k_prefetch_guards_are_symmetric() {
+        // end_k=192 is not a multiple of BK*BK_STEP=128: only the first macro
+        // prefetch [128,192) is safe; the next one would read past end_k.
+        assert!(macro_prefetch_in_bounds(0, 192, MOE_BK, MOE_BK_STEP));
+        assert!(!macro_prefetch_in_bounds(64, 192, MOE_BK, MOE_BK_STEP));
+        assert_eq!(
+            symmetric_prefetch_guards(0, 192, MOE_BK, MOE_BK_STEP),
+            (true, true)
+        );
+        assert_eq!(
+            symmetric_prefetch_guards(64, 192, MOE_BK, MOE_BK_STEP),
+            (false, false)
+        );
+
+        // end_k=160 has a 32-token tail: a full 64-wide prefetch from 128 would
+        // exceed end_k, so both A and B operands must skip it.
+        assert!(!macro_prefetch_in_bounds(0, 160, MOE_BK, MOE_BK_STEP));
+        assert!(!prefetch_block_in_bounds(128, 160, MOE_BK));
+        assert!(prefetch_block_in_bounds(96, 160, MOE_BK));
+
+        // Exact multiple stays safe up to the final block.
+        assert!(macro_prefetch_in_bounds(0, 256, MOE_BK, MOE_BK_STEP));
+        assert!(!macro_prefetch_in_bounds(128, 256, MOE_BK, MOE_BK_STEP));
+        assert!(prefetch_block_in_bounds(192, 256, MOE_BK));
+        assert!(!prefetch_block_in_bounds(256, 256, MOE_BK));
+
+        // Guard math must never permit reading past end_k even with saturating near usize::MAX.
+        let huge = usize::MAX;
+        assert!(!macro_prefetch_in_bounds(huge, huge, MOE_BK, MOE_BK_STEP));
     }
 }
