@@ -1,5 +1,5 @@
-use crate::models::diffusion::minimax_h3::RopeCoord3D;
-use crate::models::diffusion::minimax_h3_ops::LinearLayer;
+use super::RopeCoord3D;
+use crate::models::diffusion::ops::LinearLayer;
 use dubu_core::core::media_quant::apply_regular_hadamard_block_inplace;
 use dubu_kernels::kernels::{Device, norm};
 

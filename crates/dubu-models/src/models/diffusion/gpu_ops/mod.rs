@@ -39,7 +39,7 @@ pub use linear::{
     forward_swiglu_pair,
 };
 pub use rope::{
-    apply_3d_rope_gpu, apply_rotary_tables_cpu, apply_rotary_tables_gpu,
+    RopeCoord3D, apply_3d_rope_gpu, apply_rotary_tables_cpu, apply_rotary_tables_gpu,
     build_joint_2d_rope_tables, rms_norm_3d_rope_inplace_gpu, rms_norm_rotary_tables_inplace_gpu,
     sinusoidal_timestep_embedding, upload_rope_coords_3d,
 };

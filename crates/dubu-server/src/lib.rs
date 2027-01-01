@@ -9,11 +9,13 @@ pub mod auth;
 mod compact;
 mod control;
 pub mod error;
+#[cfg(feature = "gateway")]
 pub mod gateway;
 mod handlers;
 mod idle;
 mod metrics;
 mod parsing;
+#[cfg(feature = "realtime")]
 mod realtime;
 mod responses;
 mod serving;
@@ -40,6 +42,7 @@ pub(crate) use parsing::{apply_stop_strings, parse_minimax_output};
 #[cfg(test)]
 pub(crate) use state::validate_sampling_params;
 
+#[cfg(feature = "media")]
 pub mod media;
 
 /// Build an Axum router sharing an already loaded model.

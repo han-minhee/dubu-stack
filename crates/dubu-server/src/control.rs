@@ -94,8 +94,11 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/detokenize", post(detokenize_handler))
         .route("/v1/detokenize", post(detokenize_handler))
         .route("/apply-template", post(apply_template_handler))
-        .route("/infill", post(infill_handler))
-        .route("/v1/realtime", get(crate::realtime::realtime_ws_handler))
+        .route("/infill", post(infill_handler));
+    #[cfg(feature = "realtime")]
+    let v1_routes = v1_routes.route("/v1/realtime", get(crate::realtime::realtime_ws_handler));
+    #[cfg(feature = "media")]
+    let v1_routes = v1_routes
         .route("/v1/images/generations", post(media_proxy_handler))
         .route("/v1/images/edits", post(media_proxy_handler))
         .route("/v1/videos/generations", post(media_proxy_handler))
@@ -113,11 +116,11 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         )
         .route("/v1/media/jobs/{id}/artifact", get(media_proxy_handler))
         .route("/v1/media/health", get(media_proxy_handler))
-        .route("/v1/media/loras", get(media_proxy_handler))
-        .route_layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            api_auth_middleware,
-        ));
+        .route("/v1/media/loras", get(media_proxy_handler));
+    let v1_routes = v1_routes.route_layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        api_auth_middleware,
+    ));
 
     let admin_routes = Router::new()
         .route("/admin/v1/status", get(admin_status_handler))
@@ -518,6 +521,10 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
             unpack_us,
         )
     };
+    #[cfg(feature = "media")]
+    let media_enabled = state.media_service.is_some() || state.media_upstream.is_some();
+    #[cfg(not(feature = "media"))]
+    let media_enabled = false;
     Json(json!({
         "status": if state.device_lost.load(Ordering::Relaxed) { "error" } else { "ok" },
         "router_mode": !state.fixed_model,
@@ -554,7 +561,7 @@ pub(super) async fn admin_status_handler(State(state): State<Arc<ServerState>>) 
         },
         "admission": admission,
         "coordination_file": state.coordination_file,
-        "media_enabled": state.media_service.is_some() || state.media_upstream.is_some(),
+        "media_enabled": media_enabled,
         "metrics": state.metrics_snapshot(),
         "models": state.slot_status_json(),
     }))
@@ -786,6 +793,7 @@ pub(super) async fn admin_unload_lora_handler(
     }
 }
 
+#[cfg(feature = "media")]
 pub(super) async fn media_proxy_handler(
     State(state): State<Arc<ServerState>>,
     mut req: Request<Body>,

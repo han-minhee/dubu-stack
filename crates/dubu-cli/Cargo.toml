@@ -16,23 +16,79 @@ categories = ["command-line-utilities", "science"]
 workspace = true
 
 [features]
-default = ["wgpu"]
-wgpu = ["dubu/wgpu", "dubu-kernels/wgpu", "dubu-dist/wgpu", "dubu-kv/wgpu", "dubu-npu/wgpu", "dubu-models/wgpu", "dubu-engine/wgpu", "dubu-bench/wgpu", "dubu-quant/wgpu", "dubu-server/wgpu"]
-vulkan = ["wgpu", "dubu/vulkan", "dubu-kernels/vulkan", "dubu-dist/vulkan", "dubu-kv/vulkan", "dubu-npu/vulkan", "dubu-models/vulkan", "dubu-engine/vulkan", "dubu-bench/vulkan", "dubu-quant/vulkan", "dubu-server/vulkan"]
-metal = ["wgpu", "dubu/metal", "dubu-kernels/metal", "dubu-dist/metal", "dubu-kv/metal", "dubu-npu/metal", "dubu-models/metal", "dubu-engine/metal", "dubu-bench/metal", "dubu-quant/metal", "dubu-server/metal"]
-metal-native = ["dubu/metal-native", "dubu-kernels/metal-native", "dubu-dist/metal-native", "dubu-kv/metal-native", "dubu-npu/metal-native", "dubu-models/metal-native", "dubu-engine/metal-native", "dubu-bench/metal-native", "dubu-quant/metal-native", "dubu-server/metal-native"]
-hip = ["dubu/hip", "dubu-kernels/hip", "dubu-dist/hip", "dubu-kv/hip", "dubu-npu/hip", "dubu-models/hip", "dubu-engine/hip", "dubu-bench/hip", "dubu-quant/hip", "dubu-server/hip"]
-cuda = ["dubu/cuda", "dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "dubu-npu/cuda", "dubu-models/cuda", "dubu-engine/cuda", "dubu-bench/cuda", "dubu-quant/cuda", "dubu-server/cuda"]
-cpu = ["dubu/cpu", "dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-npu/cpu", "dubu-models/cpu", "dubu-engine/cpu", "dubu-bench/cpu", "dubu-quant/cpu", "dubu-server/cpu"]
-usb4-rdma = ["dubu/usb4-rdma", "dubu-dist/usb4-rdma", "dubu-models/usb4-rdma", "dubu-engine/usb4-rdma", "dubu-bench/usb4-rdma", "dubu-quant/usb4-rdma", "dubu-server/usb4-rdma"]
+default = ["wgpu", "models-all", "tui", "serve", "quantize", "bench", "cluster", "media"]
+wgpu = ["dubu/wgpu", "dubu-kernels/wgpu", "dubu-dist/wgpu", "dubu-kv/wgpu", "dubu-npu/wgpu", "dubu-models/wgpu", "dubu-engine/wgpu", "dubu-bench?/wgpu", "dubu-quant?/wgpu", "dubu-server?/wgpu"]
+vulkan = ["wgpu", "dubu/vulkan", "dubu-kernels/vulkan", "dubu-dist/vulkan", "dubu-kv/vulkan", "dubu-npu/vulkan", "dubu-models/vulkan", "dubu-engine/vulkan", "dubu-bench?/vulkan", "dubu-quant?/vulkan", "dubu-server?/vulkan"]
+metal = ["wgpu", "dubu/metal", "dubu-kernels/metal", "dubu-dist/metal", "dubu-kv/metal", "dubu-npu/metal", "dubu-models/metal", "dubu-engine/metal", "dubu-bench?/metal", "dubu-quant?/metal", "dubu-server?/metal"]
+metal-native = ["dubu/metal-native", "dubu-kernels/metal-native", "dubu-dist/metal-native", "dubu-kv/metal-native", "dubu-npu/metal-native", "dubu-models/metal-native", "dubu-engine/metal-native", "dubu-bench?/metal-native", "dubu-quant?/metal-native", "dubu-server?/metal-native"]
+hip = ["dubu/hip", "dubu-kernels/hip", "dubu-dist/hip", "dubu-kv/hip", "dubu-npu/hip", "dubu-models/hip", "dubu-engine/hip", "dubu-bench?/hip", "dubu-quant?/hip", "dubu-server?/hip"]
+cuda = ["dubu/cuda", "dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "dubu-npu/cuda", "dubu-models/cuda", "dubu-engine/cuda", "dubu-bench?/cuda", "dubu-quant?/cuda", "dubu-server?/cuda"]
+cpu = ["dubu/cpu", "dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-npu/cpu", "dubu-models/cpu", "dubu-engine/cpu", "dubu-bench?/cpu", "dubu-quant?/cpu", "dubu-server?/cpu"]
+usb4-rdma = ["dubu/usb4-rdma", "dubu-dist/usb4-rdma", "dubu-models/usb4-rdma", "dubu-engine/usb4-rdma", "dubu-bench?/usb4-rdma", "dubu-quant?/usb4-rdma", "dubu-server?/usb4-rdma"]
+
+tui = ["dep:ratatui", "dep:crossterm"]
+serve = ["dep:dubu-server"]
+cluster = ["serve", "dubu-server/gateway"]
+quantize = ["dep:dubu-quant"]
+bench = ["dep:dubu-bench"]
+media = ["dubu-server?/media", "diffusion"]
+
+model-qwen4 = ["dubu/model-qwen4", "dubu-models/model-qwen4", "dubu-engine/model-qwen4", "dubu-bench?/model-qwen4", "dubu-quant?/model-qwen4", "dubu-server?/model-qwen4"]
+model-gemma4 = ["dubu/model-gemma4", "dubu-models/model-gemma4", "dubu-engine/model-gemma4", "dubu-bench?/model-gemma4", "dubu-quant?/model-gemma4", "dubu-server?/model-gemma4"]
+model-deepseek41 = ["dubu/model-deepseek41", "dubu-models/model-deepseek41", "dubu-engine/model-deepseek41", "dubu-bench?/model-deepseek41", "dubu-quant?/model-deepseek41", "dubu-server?/model-deepseek41"]
+model-inkling2 = ["dubu/model-inkling2", "dubu-models/model-inkling2", "dubu-engine/model-inkling2", "dubu-bench?/model-inkling2", "dubu-quant?/model-inkling2", "dubu-server?/model-inkling2"]
+model-minimax-m3 = ["dubu/model-minimax-m3", "dubu-models/model-minimax-m3", "dubu-engine/model-minimax-m3", "dubu-bench?/model-minimax-m3", "dubu-quant?/model-minimax-m3", "dubu-server?/model-minimax-m3"]
+model-hy4-flash = ["dubu/model-hy4-flash", "dubu-models/model-hy4-flash", "dubu-engine/model-hy4-flash", "dubu-bench?/model-hy4-flash", "dubu-quant?/model-hy4-flash", "dubu-server?/model-hy4-flash"]
+model-ernie55 = ["dubu/model-ernie55", "dubu-models/model-ernie55", "dubu-engine/model-ernie55", "dubu-bench?/model-ernie55", "dubu-quant?/model-ernie55", "dubu-server?/model-ernie55"]
+model-nemochonk = ["dubu/model-nemochonk", "dubu-models/model-nemochonk", "dubu-engine/model-nemochonk", "dubu-bench?/model-nemochonk", "dubu-quant?/model-nemochonk", "dubu-server?/model-nemochonk"]
+model-muse-glimmer = ["dubu/model-muse-glimmer", "dubu-models/model-muse-glimmer", "dubu-engine/model-muse-glimmer", "dubu-bench?/model-muse-glimmer", "dubu-quant?/model-muse-glimmer", "dubu-server?/model-muse-glimmer"]
+model-ling3 = ["dubu/model-ling3", "dubu-models/model-ling3", "dubu-engine/model-ling3", "dubu-bench?/model-ling3", "dubu-quant?/model-ling3", "dubu-server?/model-ling3"]
+models-frontier = [
+    "model-qwen4",
+    "model-gemma4",
+    "model-deepseek41",
+    "model-inkling2",
+    "model-minimax-m3",
+    "model-hy4-flash",
+    "model-ernie55",
+    "model-nemochonk",
+    "model-muse-glimmer",
+    "model-ling3",
+]
+diffusion-core = ["dubu/diffusion-core", "dubu-models/diffusion-core", "dubu-engine/diffusion-core", "dubu-bench?/diffusion-core", "dubu-quant?/diffusion-core", "dubu-server?/diffusion-core"]
+model-flux3 = ["diffusion-core", "dubu/model-flux3", "dubu-models/model-flux3", "dubu-engine/model-flux3", "dubu-bench?/model-flux3", "dubu-quant?/model-flux3", "dubu-server?/model-flux3"]
+model-krea2 = ["diffusion-core", "dubu/model-krea2", "dubu-models/model-krea2", "dubu-engine/model-krea2", "dubu-bench?/model-krea2", "dubu-quant?/model-krea2", "dubu-server?/model-krea2"]
+model-magi2 = ["diffusion-core", "dubu/model-magi2", "dubu-models/model-magi2", "dubu-engine/model-magi2", "dubu-bench?/model-magi2", "dubu-quant?/model-magi2", "dubu-server?/model-magi2"]
+model-minimax-h3 = ["diffusion-core", "dubu/model-minimax-h3", "dubu-models/model-minimax-h3", "dubu-engine/model-minimax-h3", "dubu-bench?/model-minimax-h3", "dubu-quant?/model-minimax-h3", "dubu-server?/model-minimax-h3"]
+model-dreamlite2 = ["diffusion-core", "dubu/model-dreamlite2", "dubu-models/model-dreamlite2", "dubu-engine/model-dreamlite2", "dubu-bench?/model-dreamlite2", "dubu-quant?/model-dreamlite2", "dubu-server?/model-dreamlite2"]
+diffusion = [
+    "model-flux3",
+    "model-krea2",
+    "model-magi2",
+    "model-minimax-h3",
+    "model-dreamlite2",
+]
+audio-core = ["diffusion-core", "dubu/audio-core", "dubu-models/audio-core", "dubu-engine/audio-core", "dubu-bench?/audio-core", "dubu-quant?/audio-core", "dubu-server?/audio-core"]
+model-tinyasr = ["audio-core", "dubu/model-tinyasr", "dubu-models/model-tinyasr", "dubu-engine/model-tinyasr", "dubu-bench?/model-tinyasr", "dubu-quant?/model-tinyasr", "dubu-server?/model-tinyasr"]
+model-groova-music = ["audio-core", "dubu/model-groova-music", "dubu-models/model-groova-music", "dubu-engine/model-groova-music", "dubu-bench?/model-groova-music", "dubu-quant?/model-groova-music", "dubu-server?/model-groova-music"]
+model-llada3-live = ["audio-core", "dubu/model-llada3-live", "dubu-models/model-llada3-live", "dubu-engine/model-llada3-live", "dubu-bench?/model-llada3-live", "dubu-quant?/model-llada3-live", "dubu-server?/model-llada3-live"]
+model-drama3 = ["audio-core", "dubu/model-drama3", "dubu-models/model-drama3", "dubu-engine/model-drama3", "dubu-bench?/model-drama3", "dubu-quant?/model-drama3", "dubu-server?/model-drama3"]
+audio = [
+    "model-tinyasr",
+    "model-groova-music",
+    "model-llada3-live",
+    "model-drama3",
+]
+models-all = ["models-frontier", "diffusion", "audio"]
+full = ["wgpu", "models-all", "tui", "serve", "quantize", "bench", "cluster", "media"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, optional = true }
 dubu.workspace = true
-dubu-bench.workspace = true
+dubu-bench = { workspace = true, optional = true }
 dubu-catalog.workspace = true
 dubu-core.workspace = true
 dubu-dist.workspace = true
@@ -41,11 +97,11 @@ dubu-kernels.workspace = true
 dubu-kv.workspace = true
 dubu-models.workspace = true
 dubu-npu.workspace = true
-dubu-quant.workspace = true
-dubu-server.workspace = true
+dubu-quant = { workspace = true, optional = true }
+dubu-server = { workspace = true, optional = true }
 dubu-tokenizer.workspace = true
 futures-util.workspace = true
-ratatui.workspace = true
+ratatui = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

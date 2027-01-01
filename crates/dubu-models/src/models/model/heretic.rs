@@ -1,5 +1,7 @@
 use super::TransformerModel;
+#[cfg(feature = "model-nemochonk")]
 use crate::models::arch::nemochonk::{NemoChonkAttnWeights, NemoChonkFfnWeights};
+#[cfg(feature = "model-qwen4")]
 use crate::models::arch::qwen4::Qwen4AttnWeights;
 use crate::models::config::{ModelError, Result};
 use crate::models::lora::HostLoraPair;
@@ -115,6 +117,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;
@@ -133,6 +136,7 @@ impl TransformerModel {
                     );
                 }
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 for layer in &w.layers {
                     let l = layer.global_layer_idx;
@@ -179,6 +183,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;
@@ -201,6 +206,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;
@@ -221,10 +227,12 @@ impl TransformerModel {
 
     /// Whether `forward_decode_batch_logits_gpu_with_lora` applies runtime LoRA for this arch.
     pub fn supports_decode_batch_lora(&self) -> bool {
-        matches!(
-            self.weights.variant,
-            ModelWeightsVariant::Standard | ModelWeightsVariant::Qwen4(_)
-        )
+        match self.weights.variant {
+            ModelWeightsVariant::Standard => true,
+            #[cfg(feature = "model-qwen4")]
+            ModelWeightsVariant::Qwen4(_) => true,
+            _ => false,
+        }
     }
 
     fn find_heretic_weight(&self, tensor_name: &str) -> Option<&WeightMatrix> {
@@ -242,6 +250,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;
@@ -253,6 +262,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 for layer in &w.layers {
                     let l = layer.global_layer_idx;
@@ -284,6 +294,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;
@@ -307,6 +318,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 for (local_l, layer) in w.layers.iter().enumerate() {
                     let l = w.layer_offset + local_l;

@@ -2,16 +2,20 @@
 
 mod admin_cmd;
 mod args;
+#[cfg(all(feature = "bench", feature = "diffusion"))]
 mod bench_media_cmd;
+#[cfg(feature = "bench")]
 mod eval;
 mod fit;
 mod info_cmd;
 mod onboarding;
 mod output;
 mod run_cmd;
+#[cfg(feature = "serve")]
 mod serve_cmd;
 mod server_client;
 mod setup_cmd;
+#[cfg(feature = "tui")]
 mod tui;
 
 use std::io::IsTerminal;
@@ -256,14 +260,18 @@ static ALLOC: macos_alloc::MmapLargeAlloc = macos_alloc::MmapLargeAlloc;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser};
 use dubu_kernels::kernels::{BackendPreference, Device};
+#[cfg(feature = "serve")]
 use dubu_server::ServerDefaults;
 
-use args::{
-    BenchAction, Cli, ClusterAction, Commands, ConfigAction, HardwareSuiteArg, SnapshotKindArg,
-};
+#[cfg(feature = "cluster")]
+use args::ClusterAction;
+#[cfg(feature = "bench")]
+use args::{BenchAction, HardwareSuiteArg, SnapshotKindArg};
+use args::{Cli, Commands, ConfigAction};
 pub(crate) use info_cmd::resolve_stack_config;
 pub(crate) use run_cmd::run_if_worker_rank;
 
+#[cfg(feature = "quantize")]
 pub(crate) fn resolve_quantize_tp(
     tp: Option<usize>,
     parsed_size: Option<(f64, Option<usize>)>,
@@ -277,6 +285,7 @@ pub(crate) fn resolve_quantize_tp(
     }
 }
 
+#[cfg(feature = "quantize")]
 pub(crate) fn default_quantize_output(input: &std::path::Path, size: Option<&str>) -> PathBuf {
     let stem = input
         .file_stem()
@@ -387,6 +396,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     let backend_pref =
         info_cmd::peek_backend_preference(cli.config.as_deref(), &cli.sets, cli.backend.as_deref());
     let Some(command) = cli.command else {
+        #[cfg(feature = "tui")]
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             let cfg_path = cli
                 .config
@@ -501,6 +511,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 cli.quiet,
             )
         }
+        #[cfg(feature = "serve")]
         Commands::Serve {
             model,
             catalog,
@@ -580,6 +591,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        #[cfg(feature = "quantize")]
         Commands::Quantize {
             input,
             size,
@@ -663,6 +675,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        #[cfg(feature = "bench")]
         Commands::Bench { action } => {
             dispatch_bench(
                 *action,
@@ -776,6 +789,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await
         }
+        #[cfg(feature = "cluster")]
         Commands::Cluster { action } => match action {
             ClusterAction::Gateway { nodes } => {
                 serve_cmd::gateway(&nodes, cli.config.as_deref(), &cli.sets).await
@@ -856,6 +870,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
+#[cfg(feature = "bench")]
 async fn dispatch_bench(
     action: BenchAction,
     backend_pref: &str,
@@ -871,6 +886,7 @@ async fn dispatch_bench(
         BenchAction::Layers(args) => {
             eval::cmd_layers(*args, backend_pref, config_path, sets, backend_override)
         }
+        #[cfg(feature = "diffusion")]
         BenchAction::Media(args) => bench_media_cmd::cmd_bench_media(args, backend_pref, json),
         BenchAction::Hardware {
             suite,

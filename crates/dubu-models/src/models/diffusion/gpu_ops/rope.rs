@@ -1,7 +1,14 @@
 use anyhow::{Result, ensure};
 use cubecl::prelude::*;
 
-use crate::models::diffusion::minimax_h3::RopeCoord3D;
+/// 3D multimodal RoPE coordinate `(temporal, vertical, horizontal)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct RopeCoord3D {
+    pub t: u32,
+    pub y: u32,
+    pub x: u32,
+}
+
 use dubu_kernels::kernels::{Device, GpuBuffer};
 
 use super::kernels::{copy_gpu, grid_2d};

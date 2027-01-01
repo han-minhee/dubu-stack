@@ -25,6 +25,60 @@ cuda = ["cubecl/cuda", "dubu-kernels/cuda", "dubu-dist/cuda", "dubu-kv/cuda", "d
 cpu = ["cubecl/cpu", "dubu-kernels/cpu", "dubu-dist/cpu", "dubu-kv/cpu", "dubu-npu/cpu"]
 usb4-rdma = ["dubu-dist/usb4-rdma"]
 
+# Opt-in frontier LLM architectures (standard Llama/Qwen2/Qwen3/Qwen3Moe/Mixtral are always built in).
+model-qwen4 = []
+model-gemma4 = []
+model-deepseek41 = []
+model-inkling2 = []
+model-minimax-m3 = []
+model-hy4-flash = []
+model-ernie55 = []
+model-nemochonk = []
+model-muse-glimmer = []
+model-ling3 = []
+models-frontier = [
+    "model-qwen4",
+    "model-gemma4",
+    "model-deepseek41",
+    "model-inkling2",
+    "model-minimax-m3",
+    "model-hy4-flash",
+    "model-ernie55",
+    "model-nemochonk",
+    "model-muse-glimmer",
+    "model-ling3",
+]
+
+# Opt-in native diffusion engines.
+diffusion-core = []
+model-flux3 = ["diffusion-core"]
+model-krea2 = ["diffusion-core"]
+model-magi2 = ["diffusion-core"]
+model-minimax-h3 = ["diffusion-core"]
+model-dreamlite2 = ["diffusion-core"]
+diffusion = [
+    "model-flux3",
+    "model-krea2",
+    "model-magi2",
+    "model-minimax-h3",
+    "model-dreamlite2",
+]
+
+# Opt-in native audio/speech engines.
+audio-core = ["diffusion-core"]
+model-tinyasr = ["audio-core"]
+model-groova-music = ["audio-core"]
+model-llada3-live = ["audio-core"]
+model-drama3 = ["audio-core"]
+audio = [
+    "model-tinyasr",
+    "model-groova-music",
+    "model-llada3-live",
+    "model-drama3",
+]
+
+models-all = ["models-frontier", "diffusion", "audio"]
+
 [dependencies]
 dubu-core.workspace = true
 dubu-kernels.workspace = true

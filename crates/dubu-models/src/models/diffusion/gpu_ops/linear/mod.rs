@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use std::sync::Mutex;
 
-use crate::models::diffusion::minimax_h3_ops::LinearLayer;
+use crate::models::diffusion::ops::LinearLayer;
 use crate::models::scratch::WeightMatrix;
 use dubu_core::core::media_quant::{
     DEFAULT_CONVROT_GROUP_SIZE, SvdQuantW4A4Result, dequantize_fp8_e4m3_scaled,

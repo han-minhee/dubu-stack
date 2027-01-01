@@ -9,8 +9,10 @@ use dubu_kernels::kernels::{norm, sampling};
 use dubu_kv::kv::{PagedKvCache, SequenceKv};
 
 impl TransformerModel {
-    /// Copy Qwen 4 pre-head HC stream for token `tok_idx` on GPU into `scratch.q4_mtp_prev_hc`.
+    /// Copy Qwen 4 / HY4-Flash pre-head HC stream for token `tok_idx` on GPU into `scratch.q4_mtp_prev_hc`.
+    #[allow(unused_variables)]
     pub fn copy_qwen4_hc_stream_to_mtp(&self, scratch: &ExecutionScratch, tok_idx: usize) {
+        #[cfg(feature = "model-qwen4")]
         if matches!(self.weights.variant, ModelWeightsVariant::Qwen4(_)) {
             crate::models::arch::qwen4::copy_qwen4_hc_stream_to_mtp(
                 &self.dev,
@@ -18,7 +20,10 @@ impl TransformerModel {
                 scratch,
                 tok_idx,
             );
-        } else if matches!(self.weights.variant, ModelWeightsVariant::Hy4Flash(_)) {
+            return;
+        }
+        #[cfg(feature = "model-hy4-flash")]
+        if matches!(self.weights.variant, ModelWeightsVariant::Hy4Flash(_)) {
             crate::models::arch::hy4_flash::copy_hy4_hc_stream_to_mtp(
                 &self.dev,
                 &self.config,
@@ -58,6 +63,7 @@ impl TransformerModel {
         let vocab = self.config.vocab_size;
         let stride = lm_head.rows();
         match &self.weights.variant {
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 crate::models::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -75,6 +81,7 @@ impl TransformerModel {
                     None,
                 )?;
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -92,6 +99,7 @@ impl TransformerModel {
                     k,
                 )?;
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -109,6 +117,7 @@ impl TransformerModel {
                     k,
                 )?;
             }
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => {
                 crate::models::arch::ling3::gpu_forward_ling3_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -126,6 +135,7 @@ impl TransformerModel {
                     k,
                 )?;
             }
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => {
                 crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -213,6 +223,7 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_verify_last_k_with_ckpts_dist(
                     &self.dev,
@@ -229,6 +240,7 @@ impl TransformerModel {
                     self.dist.as_ref(),
                 )
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 crate::models::arch::gemma4::gpu_forward_gemma4_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -252,6 +264,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::models::arch::minimax_m3::gpu_forward_minimax_m3_verify_last_k_into_scratch(
                     &self.dev,
@@ -275,6 +288,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::models::arch::hy4_flash::gpu_forward_hy4_flash_verify_last_k(
                     &self.dev,
@@ -298,6 +312,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-inkling2")]
             ModelWeightsVariant::Inkling2(w) => {
                 crate::models::arch::inkling2::gpu_forward_inkling2_verify_last_k_into_scratch(
                     &self.dev,
@@ -321,6 +336,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -344,6 +360,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 crate::models::arch::nemochonk::gpu_forward_nemochonk_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -367,6 +384,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => {
                 crate::models::arch::ling3::gpu_forward_ling3_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -390,6 +408,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => {
                 crate::models::arch::deepseek41::gpu_forward_deepseek41_verify_last_k_into_scratch_dist(
                     &self.dev,
@@ -449,6 +468,7 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_mtp_token_gpu(
                     &self.dev,
@@ -463,6 +483,7 @@ impl TransformerModel {
                     scratch,
                 )
             }
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::models::arch::hy4_flash::gpu_forward_hy4_flash_mtp_token_gpu(
                     &self.dev,
@@ -487,19 +508,23 @@ impl TransformerModel {
     /// Whether continuous batched decode (`1..=MAX_DECODE_BATCH`) with logits readout is supported.
     pub fn supports_decode_batch(&self) -> bool {
         self.dist.is_none()
-            && matches!(
-                self.weights.variant,
-                ModelWeightsVariant::Qwen4(_)
-                    | ModelWeightsVariant::Gemma4(_)
-                    | ModelWeightsVariant::Standard
-            )
+            && match self.weights.variant {
+                ModelWeightsVariant::Standard => true,
+                #[cfg(feature = "model-qwen4")]
+                ModelWeightsVariant::Qwen4(_) => true,
+                #[cfg(feature = "model-gemma4")]
+                ModelWeightsVariant::Gemma4(_) => true,
+                _ => false,
+            }
     }
 
     /// Whether continuous batched decode is supported for the active KV cache dtype.
     pub fn supports_decode_batch_for_kv(&self, kv_dtype: dubu_kv::kv::KvDType) -> bool {
-        self.supports_decode_batch()
-            && !(matches!(self.weights.variant, ModelWeightsVariant::Gemma4(_))
-                && kv_dtype.uses_fwht())
+        #[cfg(feature = "model-gemma4")]
+        let is_gemma4 = matches!(self.weights.variant, ModelWeightsVariant::Gemma4(_));
+        #[cfg(not(feature = "model-gemma4"))]
+        let is_gemma4 = false;
+        self.supports_decode_batch() && !(is_gemma4 && kv_dtype.uses_fwht())
     }
 
     /// Largest `1 + draft_tokens` verification batch that can replay a captured decode graph.
@@ -540,6 +565,7 @@ impl TransformerModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         match &self.weights.variant {
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 crate::models::arch::gemma4::gpu_forward_gemma4_decode_batch_logits(
                     &self.dev,
@@ -555,6 +581,7 @@ impl TransformerModel {
                     self.dist.as_ref(),
                 )
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_decode_batch_logits_with_lora_dist(
                     &self.dev,
@@ -590,7 +617,7 @@ impl TransformerModel {
                 let g_bt = scratch.batch_block_tables.clone();
                 let g_pos = scratch.batch_positions.clone();
                 let g_lens = scratch.batch_seq_lens.clone();
-                let info = crate::models::arch::gemma4::BatchedDecodeInfo {
+                let info = crate::models::model::BatchedDecodeInfo {
                     block_tables: &g_bt,
                     positions: &g_pos,
                     seq_lens: &g_lens,
@@ -802,33 +829,39 @@ impl TransformerModel {
                 seqs.len()
             )));
         }
-        match &self.weights.variant {
-            ModelWeightsVariant::Gemma4(_)
-            | ModelWeightsVariant::Qwen4(_)
-            | ModelWeightsVariant::Standard => {
-                let default_lora = self
-                    .lora
-                    .active_default
-                    .as_deref()
-                    .and_then(|n| self.lora.get(n))
-                    .map(LoraRuntimeContext::Single);
-                self.forward_decode_batch_logits_gpu_with_lora(
-                    tokens,
-                    kv,
-                    seqs,
-                    scratch,
-                    default_lora,
-                )?;
-                self.argmax_batch_logits(scratch, batch)
-            }
-            _ => Err(crate::models::config::ModelError::Unsupported(format!(
+        let can_batch_decode = match &self.weights.variant {
+            ModelWeightsVariant::Standard => true,
+            #[cfg(feature = "model-gemma4")]
+            ModelWeightsVariant::Gemma4(_) => true,
+            #[cfg(feature = "model-qwen4")]
+            ModelWeightsVariant::Qwen4(_) => true,
+            _ => false,
+        };
+        if can_batch_decode {
+            let default_lora = self
+                .lora
+                .active_default
+                .as_deref()
+                .and_then(|n| self.lora.get(n))
+                .map(LoraRuntimeContext::Single);
+            self.forward_decode_batch_logits_gpu_with_lora(
+                tokens,
+                kv,
+                seqs,
+                scratch,
+                default_lora,
+            )?;
+            self.argmax_batch_logits(scratch, batch)
+        } else {
+            Err(crate::models::config::ModelError::Unsupported(format!(
                 "forward_decode_batch_gpu not yet supported for {:?}",
                 self.config.arch
-            ))),
+            )))
         }
     }
 
     /// Run Qwen 4 forward pass returning `(logits, last_hc_stream_state)` for Multi-Token Prediction.
+    #[cfg(feature = "model-qwen4")]
     pub fn forward_qwen4_with_mtp_state(
         &self,
         tokens: &[u32],
@@ -862,6 +895,7 @@ impl TransformerModel {
     }
 
     /// Run Qwen 4's embedded MTP (Multi-Token Prediction) head on `next_token` + `prev_hc_streams`.
+    #[allow(unused_variables)]
     pub fn forward_mtp_logits_gpu(
         &self,
         next_token: u32,
@@ -871,29 +905,30 @@ impl TransformerModel {
         pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let ModelWeightsVariant::Qwen4(w) = &self.weights.variant else {
-            return Err(crate::models::config::ModelError::Unsupported(
-                "MTP head is currently implemented for Qwen4".into(),
-            ));
-        };
-        let lm_head = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.token_embd);
-        crate::models::arch::qwen4::gpu_forward_qwen4_mtp(
-            &self.dev,
-            &self.config,
-            w,
-            &self.weights.token_embd,
-            lm_head,
-            next_token,
-            prev_hc_streams,
-            kv,
-            seq,
-            pos,
-            scratch,
-        )
+        #[cfg(feature = "model-qwen4")]
+        if let ModelWeightsVariant::Qwen4(w) = &self.weights.variant {
+            let lm_head = self
+                .weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.token_embd);
+            return crate::models::arch::qwen4::gpu_forward_qwen4_mtp(
+                &self.dev,
+                &self.config,
+                w,
+                &self.weights.token_embd,
+                lm_head,
+                next_token,
+                prev_hc_streams,
+                kv,
+                seq,
+                pos,
+                scratch,
+            );
+        }
+        Err(crate::models::config::ModelError::Unsupported(
+            "MTP head is currently implemented for Qwen4".into(),
+        ))
     }
 
     /// Greedy next token ID via GPU argmax (only 4-8 bytes transferred back from UMA!).
@@ -1042,6 +1077,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator GPU batch profile for supported frontier architectures (Gemma 4).
+    #[cfg(feature = "model-gemma4")]
     pub fn profile_gemma4_batch(
         &self,
         tokens: &[u32],
@@ -1076,6 +1112,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator decode profile for supported frontier architectures (Gemma 4).
+    #[cfg(feature = "model-gemma4")]
     pub fn profile_gemma4_decode(
         &self,
         token: u32,
@@ -1088,6 +1125,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator GPU batch profile for Qwen 4 (`qwen4exp`).
+    #[cfg(feature = "model-qwen4")]
     pub fn profile_qwen4_batch(
         &self,
         tokens: &[u32],
@@ -1123,6 +1161,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator decode profile for Qwen 4 (`qwen4exp`).
+    #[cfg(feature = "model-qwen4")]
     pub fn profile_qwen4_decode(
         &self,
         token: u32,
@@ -1135,6 +1174,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator GPU batch profile for MiniMax M3 (`minimax-m3`).
+    #[cfg(feature = "model-minimax-m3")]
     pub fn profile_minimax_m3_batch(
         &self,
         tokens: &[u32],
@@ -1171,6 +1211,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator decode profile for MiniMax M3 (`minimax-m3`).
+    #[cfg(feature = "model-minimax-m3")]
     pub fn profile_minimax_m3_decode(
         &self,
         token: u32,
@@ -1183,6 +1224,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator GPU batch profile for HY4-Flash (`hy_v4_flash`).
+    #[cfg(feature = "model-hy4-flash")]
     pub fn profile_hy4_flash_batch(
         &self,
         tokens: &[u32],
@@ -1219,6 +1261,7 @@ impl TransformerModel {
     }
 
     /// Synchronized per-operator decode profile for HY4-Flash (`hy_v4_flash`).
+    #[cfg(feature = "model-hy4-flash")]
     pub fn profile_hy4_flash_decode(
         &self,
         token: u32,

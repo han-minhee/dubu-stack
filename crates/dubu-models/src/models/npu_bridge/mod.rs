@@ -11,6 +11,7 @@
 //! - [`intel_l0`]: Intel Level Zero direct-graph command/fence contract.
 
 pub mod cache;
+#[cfg(feature = "diffusion-core")]
 pub mod diffusion;
 pub mod dispatch;
 pub mod ffn;
@@ -21,6 +22,7 @@ pub mod xdna_iron;
 pub use cache::{
     dequantize_weight_to_kn_f16, prewarm_layer_weights_bounded, prewarm_layer_weights_bounded_timed,
 };
+#[cfg(feature = "diffusion-core")]
 pub use diffusion::{
     get_cached_diffusion_f32_kn_f16, prewarm_diffusion_f32_weights, try_diffusion_ffn_f32_npu,
     try_diffusion_gpu_ffn_npu, try_diffusion_gpu_linear_npu, try_diffusion_gpu_linear_pair_npu,
@@ -647,6 +649,7 @@ mod tests {
         assert_eq!(session.stats().fallback_count, 1);
     }
 
+    #[cfg(feature = "diffusion-core")]
     #[test]
     fn diffusion_linear_and_ffn_npu_match_gpu_reference() {
         let dev = Device::init(BackendPreference::Auto).unwrap();

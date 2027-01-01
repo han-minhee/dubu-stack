@@ -43,5 +43,13 @@ impl TransformerModel {
     }
 }
 
+/// Per-step batched multi-slot KV metadata (`B <= MAX_SPEC_VERIFY_K`).
+pub struct BatchedDecodeInfo<'a> {
+    pub block_tables: &'a dubu_kernels::kernels::GpuBuffer,
+    pub positions: &'a dubu_kernels::kernels::GpuBuffer,
+    pub seq_lens: &'a dubu_kernels::kernels::GpuBuffer,
+    pub max_blocks: usize,
+}
+
 /// Optional `(comm, parallel_mode, layer_split)` configuration for distributed loading.
 pub type DistLoadSpec = (Arc<dyn CommBackend>, ParallelMode, Option<Vec<usize>>);

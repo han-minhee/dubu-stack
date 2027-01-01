@@ -464,6 +464,7 @@ impl TransformerModel {
         let adapter = LoraAdapter::load(&self.dev, path, name, user_scale, mode, dtype)?;
         let adapter_name = adapter.name.clone();
         if mode.is_merged() {
+            #[cfg(feature = "model-qwen4")]
             if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
                 w.merge_lora(&self.dev, &adapter, mode)?;
             } else {
@@ -472,6 +473,11 @@ impl TransformerModel {
                     self.config.arch
                 )));
             }
+            #[cfg(not(feature = "model-qwen4"))]
+            return Err(crate::models::config::ModelError::Unsupported(format!(
+                "merged LoRA mode is not supported for {:?}",
+                self.config.arch
+            )));
         }
         self.lora.insert(&self.dev, adapter)?;
         self.lora.active_default = Some(adapter_name.clone());
@@ -479,6 +485,7 @@ impl TransformerModel {
     }
 
     pub fn unload_lora(&mut self, name: &str) -> Result<bool> {
+        #[cfg(feature = "model-qwen4")]
         if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant
             && w.merged_lora_name.as_deref() == Some(name)
         {
@@ -507,6 +514,7 @@ impl TransformerModel {
                 })?
                 .exec_mode;
             let m = mode.unwrap_or(ad_mode);
+            #[cfg(feature = "model-qwen4")]
             if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
                 if m.is_merged() {
                     if let Some(ad) = self.lora.get(n) {
@@ -521,11 +529,21 @@ impl TransformerModel {
                     self.config.arch
                 )));
             }
+            #[cfg(not(feature = "model-qwen4"))]
+            if m.is_merged() {
+                return Err(crate::models::config::ModelError::Unsupported(format!(
+                    "merged LoRA mode is not supported for {:?}",
+                    self.config.arch
+                )));
+            }
             if let Some(ad) = self.lora.adapters.get_mut(n) {
                 ad.exec_mode = m;
             }
-        } else if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
-            w.unmerge_lora();
+        } else {
+            #[cfg(feature = "model-qwen4")]
+            if let ModelWeightsVariant::Qwen4(w) = &mut self.weights.variant {
+                w.unmerge_lora();
+            }
         }
         self.lora.active_default = name;
         Ok(())
@@ -570,32 +588,43 @@ impl TransformerModel {
         compute_logits: bool,
         lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<()> {
-        if !compute_logits
-            && matches!(
-                self.weights.variant,
-                ModelWeightsVariant::Standard
-                    | ModelWeightsVariant::Qwen4(_)
-                    | ModelWeightsVariant::Gemma4(_)
-                    | ModelWeightsVariant::Inkling2(_)
-                    | ModelWeightsVariant::MiniMaxM3(_)
-                    | ModelWeightsVariant::Hy4Flash(_)
-                    | ModelWeightsVariant::Ernie55(_)
-                    | ModelWeightsVariant::NemoChonk(_)
-                    | ModelWeightsVariant::MuseGlimmer(_)
-                    | ModelWeightsVariant::Ling3(_)
-                    | ModelWeightsVariant::DeepSeekV41(_)
-            )
-        {
-            if lora.is_some()
-                && matches!(
-                    self.weights.variant,
-                    ModelWeightsVariant::Standard
-                        | ModelWeightsVariant::Qwen4(_)
-                        | ModelWeightsVariant::Gemma4(_)
-                        | ModelWeightsVariant::MuseGlimmer(_)
-                        | ModelWeightsVariant::NemoChonk(_)
-                )
-            {
+        let supports_no_logits = match self.weights.variant {
+            ModelWeightsVariant::Standard => true,
+            #[cfg(feature = "model-qwen4")]
+            ModelWeightsVariant::Qwen4(_) => true,
+            #[cfg(feature = "model-gemma4")]
+            ModelWeightsVariant::Gemma4(_) => true,
+            #[cfg(feature = "model-inkling2")]
+            ModelWeightsVariant::Inkling2(_) => true,
+            #[cfg(feature = "model-minimax-m3")]
+            ModelWeightsVariant::MiniMaxM3(_) => true,
+            #[cfg(feature = "model-hy4-flash")]
+            ModelWeightsVariant::Hy4Flash(_) => true,
+            #[cfg(feature = "model-ernie55")]
+            ModelWeightsVariant::Ernie55(_) => true,
+            #[cfg(feature = "model-nemochonk")]
+            ModelWeightsVariant::NemoChonk(_) => true,
+            #[cfg(feature = "model-muse-glimmer")]
+            ModelWeightsVariant::MuseGlimmer(_) => true,
+            #[cfg(feature = "model-ling3")]
+            ModelWeightsVariant::Ling3(_) => true,
+            #[cfg(feature = "model-deepseek41")]
+            ModelWeightsVariant::DeepSeekV41(_) => true,
+        };
+        if !compute_logits && supports_no_logits {
+            let supports_lora_no_logits = match self.weights.variant {
+                ModelWeightsVariant::Standard => true,
+                #[cfg(feature = "model-qwen4")]
+                ModelWeightsVariant::Qwen4(_) => true,
+                #[cfg(feature = "model-gemma4")]
+                ModelWeightsVariant::Gemma4(_) => true,
+                #[cfg(feature = "model-muse-glimmer")]
+                ModelWeightsVariant::MuseGlimmer(_) => true,
+                #[cfg(feature = "model-nemochonk")]
+                ModelWeightsVariant::NemoChonk(_) => true,
+                _ => false,
+            };
+            if lora.is_some() && supports_lora_no_logits {
                 let opts = ScopedForwardOptions {
                     run_lm_head: false,
                     ..ScopedForwardOptions::default()
@@ -627,6 +656,7 @@ impl TransformerModel {
                     );
                 }
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_into_scratch_with_lora_dist_npu(
                     &self.dev,
@@ -646,6 +676,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 crate::models::arch::gemma4::gpu_forward_gemma4_into_scratch_with_lora_dist_npu(
                     &self.dev,
@@ -665,6 +696,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => {
                 crate::models::arch::deepseek41::gpu_forward_deepseek41_into_scratch_dist_npu(
                     &self.dev,
@@ -683,6 +715,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-inkling2")]
             ModelWeightsVariant::Inkling2(w) => {
                 crate::models::arch::inkling2::gpu_forward_inkling2_into_scratch_dist_npu(
                     &self.dev,
@@ -701,6 +734,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::models::arch::minimax_m3::gpu_forward_minimax_m3_into_scratch_npu(
                     &self.dev,
@@ -720,6 +754,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::models::arch::hy4_flash::gpu_forward_hy4_flash_into_scratch_npu(
                     &self.dev,
@@ -738,6 +773,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-ernie55")]
             ModelWeightsVariant::Ernie55(w) => {
                 crate::models::arch::ernie55::gpu_forward_ernie55_into_scratch_dist_npu(
                     &self.dev,
@@ -756,6 +792,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 crate::models::arch::nemochonk::gpu_forward_nemochonk_into_scratch_with_lora_dist_npu(
                     &self.dev,
@@ -775,6 +812,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => {
                 crate::models::arch::ling3::gpu_forward_ling3_into_scratch_dist_npu(
                     &self.dev,
@@ -793,6 +831,7 @@ impl TransformerModel {
                 )?;
                 return Ok(());
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_into_scratch_with_lora_dist_npu(
                     &self.dev,

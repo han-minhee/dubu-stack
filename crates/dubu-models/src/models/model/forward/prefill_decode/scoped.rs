@@ -46,6 +46,7 @@ impl TransformerModel {
                     tokens, kv, seq, start_pos, scratch, &mut ctrl, false, None, lora,
                 )?;
             }
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => {
                 crate::models::arch::minimax_m3::gpu_forward_minimax_m3_scoped_npu(
                     &self.dev,
@@ -64,6 +65,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => {
                 crate::models::arch::hy4_flash::gpu_forward_hy4_flash_scoped_npu(
                     &self.dev,
@@ -82,6 +84,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => {
                 crate::models::arch::qwen4::gpu_forward_qwen4_scoped_dist_lora_npu(
                     &self.dev,
@@ -100,6 +103,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => {
                 crate::models::arch::gemma4::gpu_forward_gemma4_scoped_dist_lora_npu(
                     &self.dev,
@@ -119,6 +123,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-inkling2")]
             ModelWeightsVariant::Inkling2(w) => {
                 crate::models::arch::inkling2::gpu_forward_inkling2_scoped_npu(
                     &self.dev,
@@ -137,6 +142,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-ernie55")]
             ModelWeightsVariant::Ernie55(w) => {
                 crate::models::arch::ernie55::gpu_forward_ernie55_scoped_npu(
                     &self.dev,
@@ -155,6 +161,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => {
                 crate::models::arch::nemochonk::gpu_forward_nemochonk_scoped_with_lora_npu(
                     &self.dev,
@@ -174,6 +181,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => {
                 crate::models::arch::ling3::gpu_forward_ling3_scoped_npu(
                     &self.dev,
@@ -192,6 +200,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => {
                 crate::models::arch::muse_glimmer::gpu_forward_muse_glimmer_scoped_with_lora_npu(
                     &self.dev,
@@ -211,6 +220,7 @@ impl TransformerModel {
                     self.npu.as_deref(),
                 )?;
             }
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => {
                 let is_full_layers = opts.layer_indices.as_ref().is_none_or(|idx| {
                     idx.len() == self.config.n_layers

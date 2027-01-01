@@ -46,6 +46,15 @@ cargo build --locked --release -p dubu-cli
 ./target/release/dubu
 ```
 
+For small embedded builds (single model family and backend, no TUI/media/bench):
+
+```sh
+cargo build --locked --release --no-default-features --features "cpu,model-qwen4" -p dubu
+cargo build --locked --release --no-default-features --features "cpu,model-qwen4,serve" -p dubu-cli
+```
+
+See [Feature-gated & embedded builds](docs/extending.md#feature-gated--embedded-builds) for the full feature matrix.
+
 Starts on `127.0.0.1:13828` with hardware detection and terminal UI.
 
 ```sh

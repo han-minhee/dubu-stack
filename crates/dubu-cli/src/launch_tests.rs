@@ -45,47 +45,50 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
     ));
 
     // Zero-arg `dubu serve` runs Router Mode; positional model & --catalog/--media work.
-    let router = Cli::try_parse_from(["dubu", "serve"])?;
-    assert!(matches!(
-        router.command,
-        Some(Commands::Serve {
-            model: None,
-            catalog: None,
-            media: false,
-            ..
-        })
-    ));
-    let single = Cli::try_parse_from([
-        "dubu",
-        "serve",
-        "qwen3-0.6b",
-        "--lazy",
-        "--media",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "13828",
-    ])?;
-    assert!(matches!(
-        single.command,
-        Some(Commands::Serve {
-            model: Some(ref m),
-            lazy: true,
-            media: true,
-            port: Some(13828),
-            ..
-        }) if m == "qwen3-0.6b"
-    ));
-    let cat_srv = Cli::try_parse_from(["dubu", "serve", "--catalog", "models.json"])?;
-    assert!(matches!(
-        cat_srv.command,
-        Some(Commands::Serve {
-            catalog: Some(_),
-            model: None,
-            ..
-        })
-    ));
-    assert!(Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "m.gguf"]).is_err());
+    #[cfg(feature = "serve")]
+    {
+        let router = Cli::try_parse_from(["dubu", "serve"])?;
+        assert!(matches!(
+            router.command,
+            Some(Commands::Serve {
+                model: None,
+                catalog: None,
+                media: false,
+                ..
+            })
+        ));
+        let single = Cli::try_parse_from([
+            "dubu",
+            "serve",
+            "qwen3-0.6b",
+            "--lazy",
+            "--media",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "13828",
+        ])?;
+        assert!(matches!(
+            single.command,
+            Some(Commands::Serve {
+                model: Some(ref m),
+                lazy: true,
+                media: true,
+                port: Some(13828),
+                ..
+            }) if m == "qwen3-0.6b"
+        ));
+        let cat_srv = Cli::try_parse_from(["dubu", "serve", "--catalog", "models.json"])?;
+        assert!(matches!(
+            cat_srv.command,
+            Some(Commands::Serve {
+                catalog: Some(_),
+                model: None,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["dubu", "serve", "--catalog", "a.json", "m.gguf"]).is_err());
+    }
 
     // All remaining canonical commands parse cleanly.
     assert!(matches!(
@@ -114,6 +117,7 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
             action: Some(setup_cmd::ModelsAction::Pull(_))
         })
     ));
+    #[cfg(feature = "cluster")]
     assert!(matches!(
         Cli::try_parse_from(["dubu", "cluster", "gateway", "nodes.json"])?.command,
         Some(Commands::Cluster {
@@ -121,6 +125,7 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
         })
     ));
     assert!(Cli::try_parse_from(["dubu", "gateway", "nodes.json"]).is_err());
+    #[cfg(feature = "quantize")]
     assert!(matches!(
         Cli::try_parse_from(["dubu", "quantize", "in.gguf", "--size", "28gb"])?.command,
         Some(Commands::Quantize { .. })
@@ -143,36 +148,39 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
             action: Some(setup_cmd::ModelsAction::Verify { .. })
         })
     ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--preset", "quick"])?.command,
-        Some(Commands::Bench { .. })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "bench", "hardware", "sim", "--seed", "7"])?.command,
-        Some(Commands::Bench { .. })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from([
-            "dubu",
-            "bench",
-            "snapshot",
-            "m.gguf",
-            "--kind",
-            "acts",
-            "-o",
-            "a.dubu-act"
-        ])?
-        .command,
-        Some(Commands::Bench { .. })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "bench", "lora", "m.gguf", "--synth", "l.gguf"])?.command,
-        Some(Commands::Bench { .. })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "bench", "compare", "a.json", "b.json"])?.command,
-        Some(Commands::Bench { .. })
-    ));
+    #[cfg(feature = "bench")]
+    {
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--preset", "quick"])?.command,
+            Some(Commands::Bench { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "bench", "hardware", "sim", "--seed", "7"])?.command,
+            Some(Commands::Bench { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "dubu",
+                "bench",
+                "snapshot",
+                "m.gguf",
+                "--kind",
+                "acts",
+                "-o",
+                "a.dubu-act"
+            ])?
+            .command,
+            Some(Commands::Bench { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "bench", "lora", "m.gguf", "--synth", "l.gguf"])?.command,
+            Some(Commands::Bench { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "bench", "compare", "a.json", "b.json"])?.command,
+            Some(Commands::Bench { .. })
+        ));
+    }
     assert!(matches!(
         Cli::try_parse_from(["dubu", "config", "keys"])?.command,
         Some(Commands::Config {
@@ -219,30 +227,33 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
             ..
         })
     ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "cluster", "init", "--no-tls"])?.command,
-        Some(Commands::Cluster {
-            action: ClusterAction::Init(_)
-        })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "cluster", "worker", "m.gguf"])?.command,
-        Some(Commands::Cluster {
-            action: ClusterAction::Worker { .. }
-        })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "cluster", "appliance"])?.command,
-        Some(Commands::Cluster {
-            action: ClusterAction::Appliance { .. }
-        })
-    ));
-    assert!(matches!(
-        Cli::try_parse_from(["dubu", "cluster", "compose", "config", "--quiet"])?.command,
-        Some(Commands::Cluster {
-            action: ClusterAction::Compose { .. }
-        })
-    ));
+    #[cfg(feature = "cluster")]
+    {
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "cluster", "init", "--no-tls"])?.command,
+            Some(Commands::Cluster {
+                action: ClusterAction::Init(_)
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "cluster", "worker", "m.gguf"])?.command,
+            Some(Commands::Cluster {
+                action: ClusterAction::Worker { .. }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "cluster", "appliance"])?.command,
+            Some(Commands::Cluster {
+                action: ClusterAction::Appliance { .. }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "cluster", "compose", "config", "--quiet"])?.command,
+            Some(Commands::Cluster {
+                action: ClusterAction::Compose { .. }
+            })
+        ));
+    }
 
     // Retired top-level commands must be rejected.
     for retired in [
@@ -267,72 +278,79 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
             "retired top-level command '{retired}' should not parse"
         );
     }
-    assert!(Cli::try_parse_from(["dubu", "bench", "ingest", "run.json"]).is_err());
+    #[cfg(feature = "bench")]
+    {
+        assert!(Cli::try_parse_from(["dubu", "bench", "ingest", "run.json"]).is_err());
 
-    // Flattened bench flags moved to config/-s must be rejected.
-    assert!(
-        Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--ssd-offload", "on"]).is_err()
-    );
-    assert!(
-        Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--transport", "usb4-ip"]).is_err()
-    );
-    assert!(Cli::try_parse_from(["dubu", "quantize", "-i", "in.gguf"]).is_err());
+        // Flattened bench flags moved to config/-s must be rejected.
+        assert!(
+            Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--ssd-offload", "on"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["dubu", "bench", "run", "m.gguf", "--transport", "usb4-ip"])
+                .is_err()
+        );
+    }
+    #[cfg(feature = "quantize")]
+    {
+        assert!(Cli::try_parse_from(["dubu", "quantize", "-i", "in.gguf"]).is_err());
 
-    let quant_adv = Cli::try_parse_from([
-        "dubu",
-        "quantize",
-        "model.gguf",
-        "--size",
-        "28gb",
-        "--gsq",
-        "--empirical",
-        "--hessians",
-        "h.dubu-hes",
-        "--sensitivity",
-        "s.json",
-    ])?;
-    assert!(matches!(
-        quant_adv.command,
-        Some(Commands::Quantize {
-            gsq: true,
-            empirical: true,
-            hessians: Some(ref h),
-            sensitivity: Some(ref s),
-            ..
-        }) if h == &PathBuf::from("h.dubu-hes") && s == &PathBuf::from("s.json")
-    ));
+        let quant_adv = Cli::try_parse_from([
+            "dubu",
+            "quantize",
+            "model.gguf",
+            "--size",
+            "28gb",
+            "--gsq",
+            "--empirical",
+            "--hessians",
+            "h.dubu-hes",
+            "--sensitivity",
+            "s.json",
+        ])?;
+        assert!(matches!(
+            quant_adv.command,
+            Some(Commands::Quantize {
+                gsq: true,
+                empirical: true,
+                hessians: Some(ref h),
+                sensitivity: Some(ref s),
+                ..
+            }) if h == &PathBuf::from("h.dubu-hes") && s == &PathBuf::from("s.json")
+        ));
 
-    let quant_dynamic_hq = Cli::try_parse_from([
-        "dubu",
-        "quantize",
-        "model.gguf",
-        "--size",
-        "20gb",
-        "--recipe",
-        "dynamic-hq",
-        "--auto-calibrate",
-        "--calibrate-out",
-        "cal_out",
-        "--calibrate-chunks",
-        "8",
-        "--calibration-corpus",
-        "code=code.txt",
-        "--calibration-corpus",
-        "reasoning=math.txt",
-    ])?;
-    assert!(matches!(
-        quant_dynamic_hq.command,
-        Some(Commands::Quantize {
-            recipe: Some(ref r),
-            auto_calibrate: true,
-            calibrate_out: Some(ref co),
-            calibrate_chunks: 8,
-            ref calibration_corpus,
-            ..
-        }) if r == "dynamic-hq"
-            && co == &PathBuf::from("cal_out")
-            && calibration_corpus == &vec!["code=code.txt".to_owned(), "reasoning=math.txt".to_owned()]
-    ));
+        let quant_dynamic_hq = Cli::try_parse_from([
+            "dubu",
+            "quantize",
+            "model.gguf",
+            "--size",
+            "20gb",
+            "--recipe",
+            "dynamic-hq",
+            "--auto-calibrate",
+            "--calibrate-out",
+            "cal_out",
+            "--calibrate-chunks",
+            "8",
+            "--calibration-corpus",
+            "code=code.txt",
+            "--calibration-corpus",
+            "reasoning=math.txt",
+        ])?;
+        assert!(matches!(
+            quant_dynamic_hq.command,
+            Some(Commands::Quantize {
+                recipe: Some(ref r),
+                auto_calibrate: true,
+                calibrate_out: Some(ref co),
+                calibrate_chunks: 8,
+                ref calibration_corpus,
+                ..
+            }) if r == "dynamic-hq"
+                && co == &PathBuf::from("cal_out")
+                && calibration_corpus == &vec!["code=code.txt".to_owned(), "reasoning=math.txt".to_owned()]
+        ));
+    }
 
     Ok(())
 }
@@ -360,6 +378,7 @@ fn set_overrides_and_cluster_conversion_work() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "quantize")]
 #[test]
 fn quantize_size_and_output_defaults_work() -> Result<()> {
     let single = dubu_core::core::parse_size_spec_gib("28gb")?;
@@ -385,10 +404,15 @@ fn quantize_size_and_output_defaults_work() -> Result<()> {
 fn cli_has_exact_command_count_and_no_legacy_flags() {
     let cmd = Cli::command();
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
+    let expected = 7
+        + usize::from(cfg!(feature = "serve"))
+        + usize::from(cfg!(feature = "quantize"))
+        + usize::from(cfg!(feature = "bench"))
+        + usize::from(cfg!(feature = "cluster"));
     assert_eq!(
         names.len(),
-        11,
-        "expected exactly 11 top-level commands, got {names:?}"
+        expected,
+        "expected exactly {expected} top-level commands, got {names:?}"
     );
     assert!(names.contains(&"server"));
     assert!(names.contains(&"models"));
@@ -448,5 +472,6 @@ fn parses_server_and_power_user_flags() {
         ])
         .is_ok()
     );
+    #[cfg(feature = "serve")]
     assert!(Cli::try_parse_from(["dubu", "serve", "--ttl", "10m"]).is_ok());
 }

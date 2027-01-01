@@ -384,15 +384,25 @@ pub struct LayerWeights {
 
 pub enum ModelWeightsVariant {
     Standard,
+    #[cfg(feature = "model-qwen4")]
     Qwen4(Box<crate::models::arch::qwen4::Qwen4Weights>),
+    #[cfg(feature = "model-gemma4")]
     Gemma4(Box<crate::models::arch::gemma4::Gemma4Weights>),
+    #[cfg(feature = "model-deepseek41")]
     DeepSeekV41(Box<crate::models::arch::deepseek41::DeepSeekV41Weights>),
+    #[cfg(feature = "model-inkling2")]
     Inkling2(Box<crate::models::arch::inkling2::Inkling2Weights>),
+    #[cfg(feature = "model-minimax-m3")]
     MiniMaxM3(Box<crate::models::arch::minimax_m3::MiniMaxM3Weights>),
+    #[cfg(feature = "model-hy4-flash")]
     Hy4Flash(Box<crate::models::arch::hy4_flash::Hy4FlashWeights>),
+    #[cfg(feature = "model-ernie55")]
     Ernie55(Box<crate::models::arch::ernie55::Ernie55Weights>),
+    #[cfg(feature = "model-nemochonk")]
     NemoChonk(Box<crate::models::arch::nemochonk::NemoChonkWeights>),
+    #[cfg(feature = "model-muse-glimmer")]
     MuseGlimmer(Box<crate::models::arch::muse_glimmer::MuseGlimmerWeights>),
+    #[cfg(feature = "model-ling3")]
     Ling3(Box<crate::models::arch::ling3::Ling3Weights>),
 }
 
@@ -430,16 +440,20 @@ impl TransformerWeights {
     /// Bytes held in host-resident mmap/RAM tables (or bounded DRAM hot cache when SSD-offloaded),
     /// plus weight matrices / MoE banks spilled to Host RAM outside the GPU heap cap.
     pub fn host_resident_bytes(&self) -> u64 {
-        let variant_ram = match &self.variant {
+        let variant_ram: u64 = match &self.variant {
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(g) => g
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.resident_ram_bytes()),
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(q) => q
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.resident_ram_bytes()),
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(d) => d.resident_ram_bytes(),
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(h) => h.host_resident_bytes(),
             _ => 0,
         };
@@ -489,16 +503,20 @@ impl TransformerWeights {
 
     /// Bytes kept offloaded on SSD (excluded from physical RAM admission).
     pub fn ssd_offload_bytes(&self) -> u64 {
-        let table_bytes = match &self.variant {
+        let table_bytes: u64 = match &self.variant {
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(g) => g
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.ssd_offload_bytes()),
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(q) => q
                 .per_layer_tok_embd
                 .as_ref()
                 .map_or(0, |t| t.ssd_offload_bytes()),
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(d) => d.ssd_offload_bytes(),
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(h) => h.ssd_offload_bytes(),
             _ => 0,
         };
@@ -511,10 +529,14 @@ impl TransformerWeights {
     }
 
     pub fn ssd_offload_stats(&self) -> Option<SsdOffloadStats> {
-        let mut base = match &self.variant {
+        let mut base: Option<SsdOffloadStats> = match &self.variant {
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(g) => g.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(q) => q.per_layer_tok_embd.as_ref().and_then(|t| t.stats()),
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(d) => d.ssd_offload_stats(),
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(h) => {
                 h.per_layer_tok_embd.as_ref().and_then(|t| t.stats())
             }

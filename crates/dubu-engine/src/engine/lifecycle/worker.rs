@@ -1,6 +1,12 @@
 use dubu_dist::dist::WorkerCommand;
 use dubu_kv::kv::KvCompactionPolicy;
-use dubu_models::models::{HostLoraPair, ModelArch, ScopedForwardOptions};
+#[cfg(any(
+    feature = "model-minimax-m3",
+    feature = "model-qwen4",
+    feature = "model-hy4-flash"
+))]
+use dubu_models::models::ModelArch;
+use dubu_models::models::{HostLoraPair, ScopedForwardOptions};
 use dubu_npu::npu::NpuSession;
 use std::sync::Arc;
 
@@ -169,7 +175,9 @@ impl Engine {
                         &worker_opts,
                     )?;
                 }
+                #[allow(unused_variables)]
                 WorkerCommand::ProfileDecode { token, start_pos } => match self.model.config.arch {
+                    #[cfg(feature = "model-minimax-m3")]
                     ModelArch::MiniMaxM3 => {
                         let _ = self.model.profile_minimax_m3_decode(
                             token,
@@ -179,6 +187,7 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(feature = "model-qwen4")]
                     ModelArch::Qwen4 => {
                         let _ = self.model.profile_qwen4_decode(
                             token,
@@ -188,6 +197,7 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(feature = "model-hy4-flash")]
                     ModelArch::Hy4Flash => {
                         let _ = self.model.profile_hy4_flash_decode(
                             token,
@@ -197,6 +207,7 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(feature = "model-gemma4")]
                     _ => {
                         let _ = self.model.profile_gemma4_decode(
                             token,
@@ -206,9 +217,13 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(not(feature = "model-gemma4"))]
+                    _ => {}
                 },
+                #[allow(unused_variables)]
                 WorkerCommand::ProfilePrefill { tokens, start_pos } => match self.model.config.arch
                 {
+                    #[cfg(feature = "model-minimax-m3")]
                     ModelArch::MiniMaxM3 => {
                         let _ = self.model.profile_minimax_m3_batch(
                             &tokens,
@@ -218,6 +233,7 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(feature = "model-qwen4")]
                     ModelArch::Qwen4 => {
                         let _ = self.model.profile_qwen4_batch(
                             &tokens,
@@ -227,6 +243,7 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(feature = "model-hy4-flash")]
                     ModelArch::Hy4Flash => {
                         let _ = self.model.profile_hy4_flash_batch(
                             &tokens,
@@ -236,6 +253,7 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(feature = "model-gemma4")]
                     _ => {
                         let _ = self.model.profile_gemma4_batch(
                             &tokens,
@@ -245,6 +263,8 @@ impl Engine {
                             &mut scratch,
                         )?;
                     }
+                    #[cfg(not(feature = "model-gemma4"))]
+                    _ => {}
                 },
                 WorkerCommand::ResetKv => {
                     kv.free_sequence(&mut seq);

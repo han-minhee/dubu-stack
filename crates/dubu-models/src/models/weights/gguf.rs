@@ -82,6 +82,7 @@ impl TransformerWeights {
             dev.zeros_f32(cfg.hidden_size)
         };
 
+        #[cfg(feature = "model-minimax-m3")]
         if cfg.arch == ModelArch::MiniMaxM3 {
             let variant = ModelWeightsVariant::MiniMaxM3(Box::new(
                 crate::models::arch::minimax_m3::load_minimax_m3_weights_shard(
@@ -105,6 +106,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-inkling2")]
         if matches!(cfg.arch, ModelArch::Inkling2 | ModelArch::Inkling2Loop) {
             let variant = ModelWeightsVariant::Inkling2(Box::new(
                 crate::models::arch::inkling2::load_inkling2_weights_shard(
@@ -131,6 +133,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-ernie55")]
         if cfg.arch == ModelArch::Ernie55 {
             let variant = ModelWeightsVariant::Ernie55(Box::new(
                 crate::models::arch::ernie55::load_ernie55_weights_shard(
@@ -157,6 +160,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-muse-glimmer")]
         if cfg.arch == ModelArch::MuseGlimmer {
             let variant = ModelWeightsVariant::MuseGlimmer(Box::new(
                 crate::models::arch::muse_glimmer::load_muse_glimmer_weights_shard(
@@ -183,6 +187,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-ling3")]
         if cfg.arch == ModelArch::Ling3 {
             let variant = ModelWeightsVariant::Ling3(Box::new(
                 crate::models::arch::ling3::load_ling3_weights_shard(
@@ -210,6 +215,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-nemochonk")]
         if cfg.arch == ModelArch::NemoChonk {
             let variant = ModelWeightsVariant::NemoChonk(Box::new(
                 crate::models::arch::nemochonk::load_nemochonk_weights_shard(
@@ -236,6 +242,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-qwen4")]
         if cfg.arch == ModelArch::Qwen4 {
             let variant = ModelWeightsVariant::Qwen4(Box::new(
                 crate::models::arch::qwen4::load_qwen4_weights_shard(
@@ -263,6 +270,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-deepseek41")]
         if cfg.arch == ModelArch::DeepSeekV41 {
             let variant = ModelWeightsVariant::DeepSeekV41(Box::new(
                 crate::models::arch::deepseek41::load_deepseek41_weights_shard(
@@ -287,6 +295,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-gemma4")]
         if cfg.arch == ModelArch::Gemma4 {
             let variant = ModelWeightsVariant::Gemma4(Box::new(
                 crate::models::arch::gemma4::load_gemma4_weights_shard(
@@ -314,6 +323,7 @@ impl TransformerWeights {
             ));
         }
 
+        #[cfg(feature = "model-hy4-flash")]
         if cfg.arch == ModelArch::Hy4Flash {
             let variant = ModelWeightsVariant::Hy4Flash(Box::new(
                 crate::models::arch::hy4_flash::load_hy4_flash_weights_shard(
@@ -946,6 +956,7 @@ impl TransformerWeights {
         };
 
         let variant = match cfg.arch {
+            #[cfg(feature = "model-qwen4")]
             ModelArch::Qwen4 => ModelWeightsVariant::Qwen4(Box::new(
                 crate::models::arch::qwen4::load_qwen4_weights_dist(
                     dev,
@@ -956,6 +967,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
+            #[cfg(feature = "model-gemma4")]
             ModelArch::Gemma4 => ModelWeightsVariant::Gemma4(Box::new(
                 crate::models::arch::gemma4::load_gemma4_weights_dist(
                     dev,
@@ -966,6 +978,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
+            #[cfg(feature = "model-deepseek41")]
             ModelArch::DeepSeekV41 => ModelWeightsVariant::DeepSeekV41(Box::new(
                 crate::models::arch::deepseek41::load_deepseek41_weights(
                     dev,
@@ -975,6 +988,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
+            #[cfg(feature = "model-inkling2")]
             ModelArch::Inkling2 | ModelArch::Inkling2Loop => ModelWeightsVariant::Inkling2(
                 Box::new(crate::models::arch::inkling2::load_inkling2_weights_dist(
                     dev,
@@ -985,6 +999,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?),
             ),
+            #[cfg(feature = "model-minimax-m3")]
             ModelArch::MiniMaxM3 => ModelWeightsVariant::MiniMaxM3(Box::new(
                 crate::models::arch::minimax_m3::load_minimax_m3_weights(
                     dev,
@@ -995,6 +1010,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
+            #[cfg(feature = "model-hy4-flash")]
             ModelArch::Hy4Flash => ModelWeightsVariant::Hy4Flash(Box::new(
                 crate::models::arch::hy4_flash::load_hy4_flash_weights_with_dist(
                     dev,
@@ -1005,6 +1021,7 @@ impl TransformerWeights {
                     dist,
                 )?,
             )),
+            #[cfg(feature = "model-ernie55")]
             ModelArch::Ernie55 => ModelWeightsVariant::Ernie55(Box::new(
                 crate::models::arch::ernie55::load_ernie55_weights_dist(
                     dev,
@@ -1015,6 +1032,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
+            #[cfg(feature = "model-nemochonk")]
             ModelArch::NemoChonk => ModelWeightsVariant::NemoChonk(Box::new(
                 crate::models::arch::nemochonk::load_nemochonk_weights_dist(
                     dev,
@@ -1025,6 +1043,7 @@ impl TransformerWeights {
                     dist,
                 )?,
             )),
+            #[cfg(feature = "model-muse-glimmer")]
             ModelArch::MuseGlimmer => ModelWeightsVariant::MuseGlimmer(Box::new(
                 crate::models::arch::muse_glimmer::load_muse_glimmer_weights_dist(
                     dev,
@@ -1035,6 +1054,7 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
+            #[cfg(feature = "model-ling3")]
             ModelArch::Ling3 => ModelWeightsVariant::Ling3(Box::new(
                 crate::models::arch::ling3::load_ling3_weights_with_dist(
                     dev,
@@ -1045,7 +1065,12 @@ impl TransformerWeights {
                     &mut total_gpu_bytes,
                 )?,
             )),
-            _ => unreachable!(),
+            _ => {
+                return Err(ModelError::Unsupported(format!(
+                    "architecture {:?} is not compiled into this build; rebuild with the matching Cargo `model-*` feature",
+                    cfg.arch
+                )));
+            }
         };
 
         dev.memory_cleanup();

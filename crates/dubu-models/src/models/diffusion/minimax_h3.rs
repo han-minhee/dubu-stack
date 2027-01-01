@@ -246,13 +246,7 @@ impl MiniMaxH3ReferenceSlot {
     }
 }
 
-/// 3D multimodal RoPE coordinate `(temporal, vertical, horizontal)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RopeCoord3D {
-    pub t: u32,
-    pub y: u32,
-    pub x: u32,
-}
+pub use super::gpu_ops::RopeCoord3D;
 
 /// Staged Unified Memory Architecture (UMA) execution memory plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

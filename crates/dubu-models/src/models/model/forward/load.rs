@@ -175,19 +175,29 @@ impl TransformerModel {
     }
 
     pub fn supports_batch_verify(&self) -> bool {
-        matches!(
-            self.weights.variant,
-            ModelWeightsVariant::Standard
-                | ModelWeightsVariant::Qwen4(_)
-                | ModelWeightsVariant::Gemma4(_)
-                | ModelWeightsVariant::MiniMaxM3(_)
-                | ModelWeightsVariant::Hy4Flash(_)
-                | ModelWeightsVariant::Inkling2(_)
-                | ModelWeightsVariant::MuseGlimmer(_)
-                | ModelWeightsVariant::NemoChonk(_)
-                | ModelWeightsVariant::Ling3(_)
-                | ModelWeightsVariant::DeepSeekV41(_)
-        )
+        match self.weights.variant {
+            ModelWeightsVariant::Standard => true,
+            #[cfg(feature = "model-qwen4")]
+            ModelWeightsVariant::Qwen4(_) => true,
+            #[cfg(feature = "model-gemma4")]
+            ModelWeightsVariant::Gemma4(_) => true,
+            #[cfg(feature = "model-minimax-m3")]
+            ModelWeightsVariant::MiniMaxM3(_) => true,
+            #[cfg(feature = "model-hy4-flash")]
+            ModelWeightsVariant::Hy4Flash(_) => true,
+            #[cfg(feature = "model-inkling2")]
+            ModelWeightsVariant::Inkling2(_) => true,
+            #[cfg(feature = "model-muse-glimmer")]
+            ModelWeightsVariant::MuseGlimmer(_) => true,
+            #[cfg(feature = "model-nemochonk")]
+            ModelWeightsVariant::NemoChonk(_) => true,
+            #[cfg(feature = "model-ling3")]
+            ModelWeightsVariant::Ling3(_) => true,
+            #[cfg(feature = "model-deepseek41")]
+            ModelWeightsVariant::DeepSeekV41(_) => true,
+            #[cfg(feature = "model-ernie55")]
+            ModelWeightsVariant::Ernie55(_) => false,
+        }
     }
 
     /// Structural & weight-footprint metadata for every loaded layer.
@@ -234,6 +244,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => w
                 .layers
                 .iter()
@@ -260,6 +271,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => w
                 .layers
                 .iter()
@@ -281,6 +293,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => w
                 .layers
                 .iter()
@@ -303,6 +316,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => w
                 .layers
                 .iter()
@@ -327,6 +341,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => {
                 let n = self.config.n_layers.max(1);
                 let per = w.gpu_bytes(self.config.n_experts_used) / n as u64;
@@ -339,6 +354,7 @@ impl TransformerModel {
                     })
                     .collect()
             }
+            #[cfg(feature = "model-inkling2")]
             ModelWeightsVariant::Inkling2(w) => {
                 let n = self.config.n_layers.max(1);
                 let ink = &self.config.frontier.inkling2;
@@ -357,6 +373,7 @@ impl TransformerModel {
                     })
                     .collect()
             }
+            #[cfg(feature = "model-ernie55")]
             ModelWeightsVariant::Ernie55(w) => w
                 .layers
                 .iter()
@@ -379,6 +396,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => w
                 .layers
                 .iter()
@@ -402,6 +420,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => w
                 .layers
                 .iter()
@@ -420,6 +439,7 @@ impl TransformerModel {
                     }
                 })
                 .collect(),
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => w
                 .layers
                 .iter()
@@ -451,6 +471,7 @@ impl TransformerModel {
         let batch = tokens.len();
         let h = self.config.hidden_size;
         match &self.weights.variant {
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(_) => {
                 let hc = self.config.frontier.qwen4.hc_mult.max(1);
                 self.weights
@@ -465,6 +486,7 @@ impl TransformerModel {
                     h,
                 );
             }
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(_) => {
                 let hc = self.config.frontier.nemochonk.hc_mult.max(1);
                 self.weights
@@ -479,6 +501,7 @@ impl TransformerModel {
                     h,
                 );
             }
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(_) => {
                 self.weights
                     .token_embd
@@ -490,6 +513,7 @@ impl TransformerModel {
                     self.config.frontier.gemma4.embed_scale,
                 );
             }
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(_) => {
                 self.weights
                     .token_embd
@@ -539,9 +563,13 @@ impl TransformerModel {
                 }
                 t
             }
+            #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(w) => w.gpu_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-gemma4")]
             ModelWeightsVariant::Gemma4(w) => w.gpu_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-deepseek41")]
             ModelWeightsVariant::DeepSeekV41(w) => w.gpu_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-inkling2")]
             ModelWeightsVariant::Inkling2(w) => {
                 let ink = &self.config.frontier.inkling2;
                 w.gpu_bytes(
@@ -551,11 +579,17 @@ impl TransformerModel {
                     ink.core_end,
                 )
             }
+            #[cfg(feature = "model-minimax-m3")]
             ModelWeightsVariant::MiniMaxM3(w) => w.gpu_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-hy4-flash")]
             ModelWeightsVariant::Hy4Flash(w) => w.active_gpu_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-ernie55")]
             ModelWeightsVariant::Ernie55(w) => w.gpu_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-nemochonk")]
             ModelWeightsVariant::NemoChonk(w) => w.active_decode_bytes(self.config.n_experts_used),
+            #[cfg(feature = "model-muse-glimmer")]
             ModelWeightsVariant::MuseGlimmer(w) => w.active_decode_bytes(),
+            #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => w.gpu_bytes(),
         };
         total += self
