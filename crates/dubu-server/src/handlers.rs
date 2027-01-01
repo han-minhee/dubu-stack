@@ -269,6 +269,7 @@ pub(super) fn spawn_generation_stream(
     params: GenerateParams,
     tx: mpsc::UnboundedSender<TokenEvent>,
     cancel_worker: Arc<std::sync::atomic::AtomicBool>,
+    failure_recorded: Arc<std::sync::atomic::AtomicBool>,
     permit: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> oneshot::Receiver<Result<GenerationStats, String>> {
     let (stats_tx, stats_rx) = oneshot::channel::<Result<GenerationStats, String>>();
@@ -284,8 +285,7 @@ pub(super) fn spawn_generation_stream(
                 Err(e) => Err(e.to_string()),
             };
             if let Err(ref msg) = res {
-                state.metrics_registry.record_model_failure(&model_id);
-                state.note_error(route_label, msg);
+                state.record_worker_error_once(&model_id, route_label, msg, &failure_recorded);
             }
             // Release concurrency + KV permits before waking the SSE task so clients
             // reusing connections immediately on [DONE] never race stale permit drops.
@@ -300,8 +300,7 @@ pub(super) fn spawn_generation_stream(
                 .map(|(_, s)| s)
                 .map_err(|e| e.to_string());
             if let Err(ref msg) = res {
-                state.metrics_registry.record_model_failure(&model_id);
-                state.note_error(route_label, msg);
+                state.record_worker_error_once(&model_id, route_label, msg, &failure_recorded);
             }
             drop(permit);
             drop(in_flight);

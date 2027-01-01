@@ -44,6 +44,8 @@ impl Default for BatcherConfig {
 pub struct BatcherScheduleOptions {
     pub max_prefill_tokens_per_step: usize,
     pub lpm_queue_threshold: usize,
+    /// Milliseconds waited per +1 priority boost so background requests cannot starve.
+    /// `0` falls back to the default (`2_000` ms).
     pub aging_boost_ms: u64,
     pub enable_suffix_spec: bool,
     pub suffix_max_draft: usize,

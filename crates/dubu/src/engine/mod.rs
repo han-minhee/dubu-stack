@@ -77,6 +77,7 @@ pub struct Engine {
     kv: Mutex<PagedKvCache>,
     context_len: usize,
     kv_block_size: usize,
+    has_recurrent_layers: bool,
     chat_blocks: Arc<tokio::sync::Semaphore>,
     scratch: Mutex<ExecutionScratch>,
     qwen4_prefix_cache: Mutex<VecDeque<Qwen4PrefixSnapshot>>,

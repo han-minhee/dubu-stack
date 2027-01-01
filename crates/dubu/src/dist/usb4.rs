@@ -529,11 +529,13 @@ mod tests {
 
     #[test]
     fn standing_imm_recv_watermarks_leave_headroom() {
-        assert!(STANDING_IMM_RECVS >= 4);
-        assert!(STANDING_IMM_REFILL_AT >= 1);
-        assert!(STANDING_IMM_REFILL_AT < STANDING_IMM_RECVS);
+        const {
+            assert!(STANDING_IMM_RECVS >= 4);
+            assert!(STANDING_IMM_REFILL_AT >= 1);
+            assert!(STANDING_IMM_REFILL_AT < STANDING_IMM_RECVS);
+        }
         let (recvs, refill_at) = resolve_standing_imm_watermarks();
-        assert!(recvs >= 2 && recvs <= 64);
+        assert!((2..=64).contains(&recvs));
         assert!(refill_at >= 1 && refill_at < recvs);
     }
 

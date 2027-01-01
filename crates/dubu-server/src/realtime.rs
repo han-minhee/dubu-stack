@@ -736,6 +736,8 @@ async fn handle_response_create(
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
     let cancel_loop = Arc::clone(&cancel);
+    let failure_recorded = Arc::new(AtomicBool::new(false));
+    let failure_worker = Arc::clone(&failure_recorded);
     let out_tx_task = out_tx.clone();
     let session_ref = Arc::clone(session);
     let state_ref = Arc::clone(state);
@@ -806,8 +808,12 @@ async fn handle_response_create(
                     Err(e) => Err(e.to_string()),
                 };
                 if let Err(msg) = &res {
-                    state_gen.metrics_registry.record_model_failure(&model_err);
-                    state_gen.note_error("GET /v1/realtime", msg);
+                    state_gen.record_worker_error_once(
+                        &model_err,
+                        "GET /v1/realtime",
+                        msg,
+                        &failure_worker,
+                    );
                 }
                 let _ = stats_tx.send(res);
             });
@@ -825,8 +831,12 @@ async fn handle_response_create(
                     .map(|(_, stats)| stats)
                     .map_err(|e| e.to_string());
                 if let Err(msg) = &res {
-                    state_gen.metrics_registry.record_model_failure(&model_err);
-                    state_gen.note_error("GET /v1/realtime", msg);
+                    state_gen.record_worker_error_once(
+                        &model_err,
+                        "GET /v1/realtime",
+                        msg,
+                        &failure_worker,
+                    );
                 }
                 let _ = stats_tx.send(res);
             });
@@ -845,7 +855,7 @@ async fn handle_response_create(
                 _ = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
                     cancel_loop.store(true, Ordering::Relaxed);
-                    state_ref.record_timeout(&model_id);
+                    state_ref.record_timeout_once(&model_id, &failure_recorded);
                     send_error(&out_tx_task, "timeout_error", "request_timeout", "request timed out").await;
                     break;
                 }
