@@ -1,5 +1,3 @@
-use super::*;
-
 #[cfg(feature = "wgpu")]
 pub(super) fn compile_kernel_wgsl(
     kernel: impl cubecl::CubeKernel,

@@ -42,12 +42,23 @@ use k_256t_pad0::{
     cmma_xmx_step_bm_bk64_256t, gemm_q4k_direct_gate_up_swiglu_xmx_64x64_bk32_256t_kernel,
     gemm_q4k_direct_xmx_64x64_bk64_256t_kernel, store_xmx_2x2_tiles, store_xmx_bm_2x2_tiles,
 };
+mod k_small_m_coop;
+pub use k_small_m_coop::{IntelXmxCoopWMode, intel_xmx_coop_w_mode};
+use k_small_m_coop::{
+    gemm_q4k_direct_xmx_64x64_bk64_coop_256t_kernel, gemm_q4k_soa_xmx_64x64_bk64_coop_256t_kernel,
+};
 mod k_soa_256t;
 use k_soa_256t::{
     gemm_q4k_soa_xmx_64x64_bk64_256t_kernel, gemm_q6k_soa_xmx_64x64_bk64_256t_kernel,
     gemm_q8_0_soa_xmx_64x64_bk64_256t_kernel,
 };
+mod dit_quant;
+pub use dit_quant::{
+    DitQuantDispatch, can_use_xmx_i8, fp8_e4m3fn_decode_f32_host, i8_byte_decode_f32_host,
+    select_dit_quant_dispatch, try_gemm_fp8_e4m3_xmx_or_tiled, try_gemm_w8a8_per_row_xmx_or_tiled,
+};
 mod dispatch;
+use dispatch::select_xmx_bm;
 pub(in crate::kernels::gemm) use dispatch::{
     try_gemm_q4k_direct_gate_up_swiglu_xmx, try_gemm_q4k_direct_xmx, try_gemm_q4k_soa_xmx,
     try_gemm_q5k_soa_xmx, try_gemm_q6k_gate_up_swiglu_xmx, try_gemm_q6k_soa_xmx,

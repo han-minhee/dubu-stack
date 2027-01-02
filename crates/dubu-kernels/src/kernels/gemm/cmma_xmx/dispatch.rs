@@ -1,7 +1,7 @@
 use super::*;
 
 #[inline]
-fn select_xmx_bm(batch: usize) -> usize {
+pub(super) fn select_xmx_bm(batch: usize) -> usize {
     if batch <= 16 {
         16
     } else if batch <= 32 {
@@ -31,10 +31,24 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_direct_xmx(
     }
     let bm = select_xmx_bm(batch);
     let two_m = dev.profile.plane_dim == 32;
+    let use_coop_w = intel_xmx_coop_w_mode().enabled_for_bm(bm);
     let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(bm) as u32, 1);
     unsafe {
-        // Route SIMD16 bm=16 to 128t (8 planes = 2x4 grid, 100% active) instead of 256t (half idle).
-        if can_use_xmx_256t_pad0(dev) && !(bm == 16 && !two_m) {
+        if can_use_xmx_256t_pad0(dev) && use_coop_w {
+            gemm_q4k_direct_xmx_64x64_bk64_coop_256t_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                raw_u32.as_vec4_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                bm,
+                two_m,
+            );
+        } else if can_use_xmx_256t_pad0(dev) && !(bm == 16 && !two_m) {
             gemm_q4k_direct_xmx_64x64_bk64_256t_kernel::launch_unchecked(
                 &dev.client,
                 count,
@@ -547,10 +561,26 @@ pub(in crate::kernels::gemm) fn try_gemm_q4k_soa_xmx(
     let compact = q4k_soa_is_compact(scales_mins.len, rows, cols);
     let bm = select_xmx_bm(batch);
     let two_m = dev.profile.plane_dim == 32;
+    let use_coop_w = intel_xmx_coop_w_mode().enabled_for_bm(bm);
     let count = CubeCount::Static(rows.div_ceil(64) as u32, batch.div_ceil(bm) as u32, 1);
     unsafe {
-        // Route SIMD16 bm=16 to 128t (8 planes = 2x4 grid, 100% active) instead of 256t (half idle).
-        if can_use_xmx_256t_pad0(dev) && !(bm == 16 && !two_m) {
+        if can_use_xmx_256t_pad0(dev) && use_coop_w {
+            gemm_q4k_soa_xmx_64x64_bk64_coop_256t_kernel::launch_unchecked(
+                &dev.client,
+                count,
+                CubeDim::new_1d(256),
+                qs.as_arg(),
+                scales_mins.as_arg(),
+                x.as_vec4_arg(),
+                out.as_arg(),
+                batch as u32,
+                rows as u32,
+                cols as u32,
+                bm,
+                two_m,
+                compact,
+            );
+        } else if can_use_xmx_256t_pad0(dev) && !(bm == 16 && !two_m) {
             gemm_q4k_soa_xmx_64x64_bk64_256t_kernel::launch_unchecked(
                 &dev.client,
                 count,
