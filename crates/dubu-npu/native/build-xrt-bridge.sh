@@ -3,6 +3,10 @@ set -euo pipefail
 
 # Build libdubu_xrt_bridge.so against an installed or extracted XRT 2.21+ tree.
 # Searches $XILINX_XRT, /opt/xilinx/xrt, and ~/.local/opt/xrt19/tree/opt/xilinx/xrt.
+#
+# Prerequisites:
+#   - XRT development headers (`xrt-base-dev`, e.g. `xrt_*_amd64-base-dev.deb` extracted under $XILINX_XRT)
+#   - `uuid-dev` (Ubuntu/Debian) or `libuuid-devel` (Fedora) for `<uuid/uuid.h>`
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SCRIPT_DIR}/dubu_xrt_bridge.cpp"
@@ -23,7 +27,12 @@ if [[ -z "${XRT_ROOT}" ]]; then
 fi
 
 if [[ -z "${XRT_ROOT}" || ! -f "${XRT_ROOT}/include/xrt/xrt_device.h" ]]; then
-    echo "error: XRT headers not found (set XILINX_XRT=/path/to/opt/xilinx/xrt)" >&2
+    echo "error: XRT headers not found (install/extract xrt-base-dev and set XILINX_XRT=/path/to/opt/xilinx/xrt)" >&2
+    exit 1
+fi
+
+if [[ ! -f /usr/include/uuid/uuid.h && ! -f /usr/local/include/uuid/uuid.h ]]; then
+    echo "error: <uuid/uuid.h> not found (install uuid-dev on Ubuntu/Debian or libuuid-devel on Fedora)" >&2
     exit 1
 fi
 
