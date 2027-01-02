@@ -156,7 +156,7 @@ struct DynLib {
 #[cfg(target_os = "windows")]
 impl DynLib {
     fn open(path: &Path) -> Result<Self> {
-        let norm_path = super::normalize_win_path(path);
+        let norm_path = super::discovery::normalize_win_path(path);
         // Preload sibling Intel TBB (`tbb12.dll`) and core `openvino.dll` when loading from
         // an extracted OpenVINO toolkit tree without requiring PATH edits.
         let mut dep_dlls = Vec::new();

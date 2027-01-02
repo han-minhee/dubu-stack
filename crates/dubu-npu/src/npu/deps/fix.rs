@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::process::Command;
 
 use crate::npu::error::{NpuError, Result};
 use dubu_core::core::NpuVendor;
@@ -8,9 +10,9 @@ use super::artifacts::{
     artifact_download_url, download_verified_archive, extract_subset, managed_npu_runtime_root,
     managed_vendor_runtime_dir, pinned_npu_artifacts, vendor_slug,
 };
-use super::checks::{
-    check_npu_dependencies, check_stack_dependencies, current_memlock_limit_bytes,
-};
+#[cfg(target_os = "linux")]
+use super::checks::current_memlock_limit_bytes;
+use super::checks::{check_npu_dependencies, check_stack_dependencies};
 use super::{
     AUTO_DEP_FAILURE_COOLDOWN_SECS, AUTO_DEPS_RAN_ONCE, AUTO_DEPS_STATE_FILE, AutoDepAttempt,
     AutoDepsOutcome, AutoDepsState, DepStatus, DependencyReport, MemlockAdjustResult, NpuFixAction,

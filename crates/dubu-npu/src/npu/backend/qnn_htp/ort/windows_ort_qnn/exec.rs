@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::{
@@ -18,6 +19,8 @@ use super::{
     SharedMemPool, SharedTensor, SharedWeightCache, WeightTileCacheKey, accum_f16_tile_into_f32,
     discover_ort_qnn_dll, f16_bits_to_f32_slice, f32_to_f16_bits_slice, weight_content_fingerprint,
 };
+use crate::npu::backend::qnn_htp::detect_htp_arch;
+use crate::npu::cache::ArtifactCache;
 use crate::npu::error::{NpuError, Result};
 use crate::npu::onnx_proto::{
     build_fp16_dual_matmul_model, build_fp16_matmul_model, build_matmul_nbits_model,
@@ -39,7 +42,7 @@ use dubu_core::core::f32_to_f16_bits;
 /// which drop BEFORE `ctx` (`OrtEnv`)!
 pub struct OrtQnnHtpExecutor {
     io_scratch: Mutex<HashMap<SessionKey, Arc<Mutex<SessionIoScratch>>>>,
-    x_f16_scratch: Mutex<Vec<u16>>,
+    pub(super) x_f16_scratch: Mutex<Vec<u16>>,
     weight_cache: Mutex<SharedWeightCache>,
     shared_pool: Mutex<Option<Arc<SharedMemPool>>>,
     sessions: Mutex<HashMap<SessionKey, Arc<OrtSessionHandle>>>,
@@ -50,8 +53,8 @@ pub struct OrtQnnHtpExecutor {
     vtcm_budget: QnnVtcmBudget,
     htp_tier: AtomicU8,
     cache_dir: PathBuf,
-    quant_q4_unsupported: AtomicBool,
-    quant_q8_unsupported: AtomicBool,
+    pub(super) quant_q4_unsupported: AtomicBool,
+    pub(super) quant_q8_unsupported: AtomicBool,
 }
 
 impl Drop for OrtQnnHtpExecutor {
@@ -808,7 +811,7 @@ impl OrtQnnHtpExecutor {
         self.run_single_cpu_fallback(&sess, x_f16, w_kn_f16, bucket_m, m, k, n)
     }
 
-    fn execute_f32_out(
+    pub(super) fn execute_f32_out(
         &self,
         x_f16: &[u16],
         w_kn_f16: &[u16],
@@ -1146,7 +1149,7 @@ impl OrtQnnHtpExecutor {
         Ok(out_f16)
     }
 
-    fn execute_dual_f32_out(
+    pub(super) fn execute_dual_f32_out(
         &self,
         x_f16: &[u16],
         w0_kn_f16: &[u16],
@@ -1370,7 +1373,7 @@ impl OrtQnnHtpExecutor {
         Ok((acc0, acc1))
     }
     #[allow(clippy::too_many_arguments)]
-    fn try_run_q4_nbits(
+    pub(super) fn try_run_q4_nbits(
         &self,
         x_f32: &[f32],
         w_q4_packed: &[u8],
@@ -1482,7 +1485,7 @@ impl OrtQnnHtpExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_run_q8_w8a8(
+    pub(super) fn try_run_q8_w8a8(
         &self,
         x_f32: &[f32],
         w_q8: &[i8],

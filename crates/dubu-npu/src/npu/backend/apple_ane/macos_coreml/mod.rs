@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use half::f16;
-use rayon::prelude::*;
 
 use crate::npu::backend::GemmExecutor;
 use crate::npu::cache::ArtifactCache;

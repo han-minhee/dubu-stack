@@ -5,8 +5,8 @@ use dubu_core::core::rowquad::fwht_blocks32;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 
-#[cfg(target_arch = "aarch64")]
-use super::has_neon_dotprod;
+#[cfg(target_arch = "x86_64")]
+use super::has_avx2_fma_f16c;
 use super::quant_dot::{
     dot_f32_row_mtok, dot_f32_slice_mtok, dot_q4_0_raw_row_mtok_portable,
     dot_q8_0_raw_row_mtok_portable, dot_q8_0_row_mtok,
@@ -30,9 +30,9 @@ use super::uprog::{
     eval_u2_i8_rowquad_mtok_portable, eval_u3_sliced_rowquad_mtok_portable,
     eval_uprog24_rowquad_mtok_portable,
 };
-use super::{ACT_KIND_GEGLU, moe_act_apply, supports_trio};
-#[cfg(target_arch = "x86_64")]
-use super::{has_avx2_fma, has_avx2_fma_f16c, has_avx512f};
+use super::{ACT_KIND_GEGLU, has_avx2_fma, has_avx512f, moe_act_apply, supports_trio};
+#[cfg(target_arch = "aarch64")]
+use super::{has_neon, has_neon_dotprod};
 
 // ---------------------------------------------------------------------------
 // Expert matrix-vector dispatchers (single-token & grouped M-token in 1..=4)

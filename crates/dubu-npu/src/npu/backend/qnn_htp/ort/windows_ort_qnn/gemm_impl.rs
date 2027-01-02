@@ -1,8 +1,14 @@
+use std::sync::atomic::Ordering;
+
+use rayon::prelude::*;
+
 use crate::npu::backend::GemmExecutor;
 use crate::npu::error::{NpuError, Result};
-use dubu_core::core::{DType, f32_to_f16_bits};
+use dubu_core::core::{DType, f16_bits_to_f32, f32_to_f16_bits};
 
+use super::super::{dequant_q4_packed_to_f16_kn, dequant_q8_to_f16_kn, quant_graphs_enabled};
 use super::exec::OrtQnnHtpExecutor;
+use super::f32_to_f16_bits_slice;
 
 impl GemmExecutor for OrtQnnHtpExecutor {
     fn name(&self) -> &'static str {

@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use dubu_core::core::NpuVendor;
+
 use super::artifacts::managed_npu_runtime_root;
 use super::fix::load_auto_deps_state;
 use super::{

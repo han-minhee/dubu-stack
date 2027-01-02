@@ -77,7 +77,7 @@ pub fn discover_openvino_c_lib() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn normalize_win_path(path: &Path) -> PathBuf {
+pub(super) fn normalize_win_path(path: &Path) -> PathBuf {
     // `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)` rejects forward slashes on Windows.
     PathBuf::from(path.to_string_lossy().replace('/', "\\"))
 }
