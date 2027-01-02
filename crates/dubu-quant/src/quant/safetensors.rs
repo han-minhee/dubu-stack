@@ -145,11 +145,8 @@ impl SafeTensorsSource {
             }
             data.extend_from_slice(&chunk[..n]);
         }
-        if data.len() < 8 {
-            bail!("truncated safetensors {}", path.display());
-        }
-        let hlen = u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
-        let header: Value = serde_json::from_slice(&data[8..8 + hlen])?;
+        let header_end = parse_header_len(&data, &path.display().to_string())?;
+        let header: Value = serde_json::from_slice(&data[8..header_end])?;
         let obj = header
             .as_object()
             .context("safetensors header not object")?;
@@ -192,7 +189,7 @@ impl SafeTensorsSource {
             file_name.to_owned(),
             MappedStShard {
                 data,
-                data_base: 8 + hlen,
+                data_base: header_end,
                 tensors,
             },
         );
@@ -207,7 +204,7 @@ impl SafeTensorsSource {
             .with_context(|| format!("missing safetensors tensor {name}"))?
             .clone();
         self.ensure_shard(&shard_name)?;
-        let shard = self.shards.get(&shard_name).unwrap();
+        let shard = self.get_shard(&shard_name, name)?;
         let meta = shard
             .tensors
             .get(name)
@@ -215,6 +212,12 @@ impl SafeTensorsSource {
             .clone();
         let bytes = &shard.data[shard.data_base + meta.start..shard.data_base + meta.end];
         Ok((meta, bytes))
+    }
+
+    fn get_shard(&self, shard_name: &str, tensor_name: &str) -> Result<&MappedStShard> {
+        self.shards.get(shard_name).ok_or_else(|| {
+            anyhow::anyhow!("safetensors shard {shard_name} not loaded for {tensor_name}")
+        })
     }
 
     pub(super) fn raw_tensor(&mut self, name: &str) -> Result<(StTensorMeta, Vec<u8>)> {
@@ -561,4 +564,88 @@ where
         }
     });
     Ok((rows, cols, out))
+}
+
+fn parse_header_len(data: &[u8], label: &str) -> Result<usize> {
+    let bytes: [u8; 8] = data
+        .get(0..8)
+        .and_then(|s| s.try_into().ok())
+        .with_context(|| format!("truncated safetensors {label}"))?;
+    let hlen = usize::try_from(u64::from_le_bytes(bytes))
+        .with_context(|| format!("safetensors header length overflow in {label}"))?;
+    8usize
+        .checked_add(hlen)
+        .filter(|&end| end <= data.len())
+        .with_context(|| format!("truncated safetensors header in {label}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_header_len_rejects_truncated_and_overflowed_headers() {
+        assert!(parse_header_len(&[], "empty").is_err());
+        assert!(parse_header_len(&[1, 2, 3, 4], "short").is_err());
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&16u64.to_le_bytes());
+        buf.extend_from_slice(b"{}");
+        assert!(parse_header_len(&buf, "short-body").is_err());
+
+        let overflow = u64::MAX.to_le_bytes();
+        assert!(parse_header_len(&overflow, "overflow").is_err());
+
+        let mut ok_buf = Vec::new();
+        ok_buf.extend_from_slice(&2u64.to_le_bytes());
+        ok_buf.extend_from_slice(b"{}");
+        assert_eq!(parse_header_len(&ok_buf, "ok").unwrap(), 10);
+    }
+
+    #[test]
+    fn get_shard_returns_error_when_shard_missing() {
+        let src = SafeTensorsSource {
+            dir: PathBuf::from("."),
+            weight_map: HashMap::new(),
+            open_order: VecDeque::new(),
+            shards: HashMap::new(),
+            header_cache: std::cell::RefCell::new(HashMap::new()),
+            use_gemma_norm: false,
+        };
+        let err = match src.get_shard("missing.safetensors", "blk.0.attn_q.weight") {
+            Ok(_) => panic!("expected error for missing shard"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("missing.safetensors"));
+    }
+
+    #[test]
+    fn ensure_shard_rejects_truncated_header_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "dubu_quant_st_trunc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_path = dir.join("model-00001-of-00001.safetensors");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&64u64.to_le_bytes());
+        bytes.extend_from_slice(b"{}");
+        std::fs::write(&shard_path, &bytes).unwrap();
+
+        let mut src = SafeTensorsSource {
+            dir: dir.clone(),
+            weight_map: HashMap::new(),
+            open_order: VecDeque::new(),
+            shards: HashMap::new(),
+            header_cache: std::cell::RefCell::new(HashMap::new()),
+            use_gemma_norm: false,
+        };
+        let res = src.ensure_shard("model-00001-of-00001.safetensors");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+    }
 }

@@ -300,7 +300,10 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
                 (w_len + s_len) as f64 / (1024.0 * 1024.0 * 1024.0)
             );
             let _ = std::io::stdout().flush();
-            engram_writer.as_mut().unwrap().add_tensor_streaming(
+            let writer = engram_writer
+                .as_mut()
+                .context("engram shard writer not initialized")?;
+            writer.add_tensor_streaming(
                 format!("{bp}.engram_embd.weight"),
                 DType::F8_E4M3,
                 vec![w_meta.shape[0], w_meta.shape[1]],

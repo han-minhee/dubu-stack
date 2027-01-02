@@ -762,7 +762,9 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     gu_file.read_exact(&mut p_buf)?;
                     let full_gu =
                         if let Some((_, ref s_dt, s_off, s_cols, s_exp_bytes)) = gu_scale_opt {
-                            let f = gs_file.as_mut().unwrap();
+                            let f = gs_file.as_mut().with_context(|| {
+                                format!("layer {l} missing gate/up INT4 scale file handle")
+                            })?;
                             f.seek(SeekFrom::Start(s_off + (e as u64) * (s_exp_bytes as u64)))?;
                             f.read_exact(&mut s_buf)?;
                             unpack_int4_i32_matrix(
@@ -927,7 +929,9 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     let full_d = if let Some((_, ref s_dt, s_off, s_cols, s_exp_bytes)) =
                         d_scale_opt
                     {
-                        let f = ds_file.as_mut().unwrap();
+                        let f = ds_file.as_mut().with_context(|| {
+                            format!("layer {l} missing down INT4 scale file handle")
+                        })?;
                         f.seek(SeekFrom::Start(s_off + (e as u64) * (s_exp_bytes as u64)))?;
                         f.read_exact(&mut s_buf)?;
                         unpack_int4_i32_matrix(&p_buf, lat, d_meta.shape[2], s_dt, &s_buf, s_cols)?
