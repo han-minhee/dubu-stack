@@ -3,6 +3,8 @@ use super::gpu_kernels::{
     grid_2d, magi2_attention_with_sinks_kernel, magi2_gate_and_permute_kernel,
     magi2_moe_forward_kernel, magi2_rope_kernel,
 };
+#[cfg(all(feature = "hip", target_os = "linux"))]
+use super::hip_speed::magi2_speed_hip;
 use super::*;
 use crate::models::diffusion::gpu_ops::try_test_device;
 
