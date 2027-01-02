@@ -199,35 +199,35 @@ fn store_xmx_bm_2x2_tiles_scaled(
             b_base + (p / 2usize) * 8usize
         };
         let n0 = r_base + (p % 2usize) * 32usize;
-        store_xmx_tile_scaled(
-            sh_out,
-            out,
-            scales,
-            c0,
-            p,
-            lane,
-            plane_dim,
-            m0,
-            n0,
-            batch_u,
-            rows_u,
-            per_row_scale,
-        );
-        store_xmx_tile_scaled(
-            sh_out,
-            out,
-            scales,
-            c1,
-            p,
-            lane,
-            plane_dim,
-            m0,
-            n0 + 16usize,
-            batch_u,
-            rows_u,
-            per_row_scale,
-        );
         if two_m {
+            store_xmx_tile_scaled(
+                sh_out,
+                out,
+                scales,
+                c0,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0,
+                batch_u,
+                rows_u,
+                per_row_scale,
+            );
+            store_xmx_tile_scaled(
+                sh_out,
+                out,
+                scales,
+                c1,
+                p,
+                lane,
+                plane_dim,
+                m0,
+                n0 + 16usize,
+                batch_u,
+                rows_u,
+                per_row_scale,
+            );
             store_xmx_tile_scaled(
                 sh_out,
                 out,
@@ -256,6 +256,70 @@ fn store_xmx_bm_2x2_tiles_scaled(
                 rows_u,
                 per_row_scale,
             );
+        } else {
+            // SIMD16 (16 planes): two-wave epilogue reusing 8 x 128-f32 slots in `sh_out`.
+            if p < 8usize {
+                store_xmx_tile_scaled(
+                    sh_out,
+                    out,
+                    scales,
+                    c0,
+                    p,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    per_row_scale,
+                );
+                store_xmx_tile_scaled(
+                    sh_out,
+                    out,
+                    scales,
+                    c1,
+                    p,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0 + 16usize,
+                    batch_u,
+                    rows_u,
+                    per_row_scale,
+                );
+            }
+            sync_cube();
+            if p >= 8usize {
+                let slot = p - 8usize;
+                store_xmx_tile_scaled(
+                    sh_out,
+                    out,
+                    scales,
+                    c0,
+                    slot,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    per_row_scale,
+                );
+                store_xmx_tile_scaled(
+                    sh_out,
+                    out,
+                    scales,
+                    c1,
+                    slot,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0 + 16usize,
+                    batch_u,
+                    rows_u,
+                    per_row_scale,
+                );
+            }
         }
     } else if bm == 32usize {
         if two_m {
@@ -292,20 +356,39 @@ fn store_xmx_bm_2x2_tiles_scaled(
         } else {
             let m0 = b_base + (p / 4usize) * 8usize;
             let n0 = r_base + (p % 4usize) * 16usize;
-            store_xmx_tile_scaled(
-                sh_out,
-                out,
-                scales,
-                c0,
-                p,
-                lane,
-                plane_dim,
-                m0,
-                n0,
-                batch_u,
-                rows_u,
-                per_row_scale,
-            );
+            if p < 8usize {
+                store_xmx_tile_scaled(
+                    sh_out,
+                    out,
+                    scales,
+                    c0,
+                    p,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    per_row_scale,
+                );
+            }
+            sync_cube();
+            if p >= 8usize {
+                store_xmx_tile_scaled(
+                    sh_out,
+                    out,
+                    scales,
+                    c0,
+                    p - 8usize,
+                    lane,
+                    plane_dim,
+                    m0,
+                    n0,
+                    batch_u,
+                    rows_u,
+                    per_row_scale,
+                );
+            }
         }
     } else if two_m || p < 8usize {
         let m0 = b_base + (p / 4usize) * 8usize;
@@ -450,6 +533,13 @@ fn try_launch_packed_b8_xmx_or_tiled(
     per_row_scale: bool,
     is_fp8: bool,
 ) -> bool {
+    let min_scales = if per_row_scale { rows } else { 1 };
+    let Some(min_out) = batch.checked_mul(rows) else {
+        return false;
+    };
+    if scales.len < min_scales || out.len < min_out {
+        return false;
+    }
     let mode = select_dit_quant_dispatch(
         can_use_xmx(dev),
         can_use_xmx_256t_pad0(dev),
