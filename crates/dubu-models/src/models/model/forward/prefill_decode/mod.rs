@@ -622,6 +622,7 @@ impl TransformerModel {
                 ModelWeightsVariant::MuseGlimmer(_) => true,
                 #[cfg(feature = "model-nemochonk")]
                 ModelWeightsVariant::NemoChonk(_) => true,
+                #[allow(unreachable_patterns)]
                 _ => false,
             };
             if lora.is_some() && supports_lora_no_logits {

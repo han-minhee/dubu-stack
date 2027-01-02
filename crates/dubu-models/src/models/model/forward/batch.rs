@@ -160,6 +160,7 @@ impl TransformerModel {
                     tokens, kv, seq, start_pos, scratch, &mut ctrl, true, None, None,
                 )?;
             }
+            #[allow(unreachable_patterns)]
             _ => {
                 return Err(crate::models::config::ModelError::Unsupported(format!(
                     "forward_verify_logits_last_k is not supported for {:?}",
@@ -208,7 +209,7 @@ impl TransformerModel {
         seq: &mut SequenceKv,
         start_pos: usize,
         scratch: &mut ExecutionScratch,
-        verify_ckpts: Option<&mut [dubu_kv::kv::RecurrentStateSnapshot]>,
+        #[allow(unused_variables)] verify_ckpts: Option<&mut [dubu_kv::kv::RecurrentStateSnapshot]>,
     ) -> Result<Vec<u32>> {
         let k = tokens.len();
         if !(1..=crate::models::scratch::MAX_SPEC_VERIFY_K).contains(&k) {
@@ -217,6 +218,7 @@ impl TransformerModel {
                 crate::models::scratch::MAX_SPEC_VERIFY_K
             )));
         }
+        #[allow(unused_variables)]
         let lm_head = self
             .weights
             .output
@@ -445,6 +447,7 @@ impl TransformerModel {
                 };
                 self.resolve_verify_argmax(logits_buf, k, scratch)
             }
+            #[allow(unreachable_patterns)]
             _ => Err(crate::models::config::ModelError::Unsupported(format!(
                 "forward_verify_last_k is not supported for {:?}",
                 self.config.arch
@@ -454,6 +457,7 @@ impl TransformerModel {
 
     /// Zero-allocation GPU-resident MTP draft step on Qwen 4: reads and updates
     /// `scratch.q4_mtp_prev_hc` in place and returns the greedy draft token ID.
+    #[allow(unused_variables)]
     pub fn forward_mtp_token_gpu(
         &self,
         next_token: u32,
@@ -514,6 +518,7 @@ impl TransformerModel {
                 ModelWeightsVariant::Qwen4(_) => true,
                 #[cfg(feature = "model-gemma4")]
                 ModelWeightsVariant::Gemma4(_) => true,
+                #[allow(unreachable_patterns)]
                 _ => false,
             }
     }
@@ -536,6 +541,7 @@ impl TransformerModel {
     pub fn max_graphed_verify_batch(&self) -> usize {
         match &self.weights.variant {
             ModelWeightsVariant::Standard => 0,
+            #[allow(unreachable_patterns)]
             _ => 1,
         }
     }
@@ -559,6 +565,7 @@ impl TransformerModel {
                 seqs.len()
             )));
         }
+        #[allow(unused_variables)]
         let lm_head = self
             .weights
             .output
@@ -642,6 +649,7 @@ impl TransformerModel {
                 }
                 Ok(())
             }
+            #[allow(unreachable_patterns)]
             _ => Err(crate::models::config::ModelError::Unsupported(format!(
                 "forward_decode_batch_logits_gpu_with_lora not yet supported for {:?}",
                 self.config.arch
@@ -835,6 +843,7 @@ impl TransformerModel {
             ModelWeightsVariant::Gemma4(_) => true,
             #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(_) => true,
+            #[allow(unreachable_patterns)]
             _ => false,
         };
         if can_batch_decode {

@@ -829,10 +829,15 @@ impl TransformerWeights {
         dist: Option<&crate::models::dist::DistContext>,
     ) -> Result<Self> {
         let _alloc_guard = super::linux_alloc::LinuxLoadAllocGuard::enter();
+        #[allow(unused_variables)]
         let budget_guard = begin_device_weight_budget(dev, opts);
+        #[allow(unused_variables)]
         let is_pp = dist.is_some_and(|d| d.is_pp());
+        #[allow(unused_variables)]
         let pp_rank = dist.map_or(0, |d| d.rank());
+        #[allow(unused_variables)]
         let pp_ws = dist.map_or(1, |d| d.world_size());
+        #[allow(unused_variables)]
         let layer_offset = dist
             .filter(|d| d.is_pp())
             .map_or(0, |d| d.layer_range.start);
@@ -840,7 +845,9 @@ impl TransformerWeights {
             !is_pp || pp_rank == 0 || (pp_rank + 1 == pp_ws && cfg.tie_word_embeddings);
         let need_output = !is_pp || pp_rank + 1 == pp_ws;
 
+        #[allow(unused_mut)]
         let mut total_gpu_bytes = 0u64;
+        #[allow(unused_variables)]
         let (token_embd, output) = dev.with_persistent_allocations(|| -> Result<_> {
             let token_embd = if !need_embed {
                 WeightMatrix::F32 {
@@ -949,6 +956,7 @@ impl TransformerWeights {
             };
             Ok((token_embd, output))
         })?;
+        #[allow(unused_variables)]
         let output_norm = if need_output && gguf.tensors.contains_key("output_norm.weight") {
             crate::models::arch::load_vec(dev, gguf, "output_norm.weight", &mut total_gpu_bytes)?
         } else {
@@ -1073,17 +1081,20 @@ impl TransformerWeights {
             }
         };
 
-        dev.memory_cleanup();
-        Ok(Self::finish_load(
-            token_embd,
-            Vec::new(),
-            output_norm,
-            output,
-            total_gpu_bytes,
-            variant,
-            layer_offset,
-            &budget_guard,
-            None,
-        ))
+        #[allow(unreachable_code)]
+        {
+            dev.memory_cleanup();
+            Ok(Self::finish_load(
+                token_embd,
+                Vec::new(),
+                output_norm,
+                output,
+                total_gpu_bytes,
+                variant,
+                layer_offset,
+                &budget_guard,
+                None,
+            ))
+        }
     }
 }

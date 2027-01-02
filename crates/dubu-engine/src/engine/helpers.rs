@@ -298,21 +298,18 @@ pub fn pack_heretic_io_frame(entries: &[(&str, &[f32], &[f32])]) -> Vec<u8> {
 pub type HereticIoEntry = (String, Vec<f32>, Vec<f32>);
 
 pub fn unpack_heretic_io_frame(raw: &[u8]) -> Result<Vec<HereticIoEntry>> {
-    if raw.len() < 4 {
-        return Err(EngineError::Dist(dubu_dist::dist::DistError::Protocol(
-            "truncated heretic IO frame".into(),
-        )));
-    }
-    let n = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let read_u32_le = |off: usize, what: &str| -> Result<usize> {
+        let bytes: [u8; 4] = raw
+            .get(off..off + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| EngineError::Dist(dubu_dist::dist::DistError::Protocol(what.into())))?;
+        Ok(u32::from_le_bytes(bytes) as usize)
+    };
+    let n = read_u32_le(0, "truncated heretic IO frame")?;
     let mut off = 4usize;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        if raw.len() < off + 4 {
-            return Err(EngineError::Dist(dubu_dist::dist::DistError::Protocol(
-                "truncated heretic IO name len".into(),
-            )));
-        }
-        let nlen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        let nlen = read_u32_le(off, "truncated heretic IO name len")?;
         off += 4;
         if raw.len() < off + nlen + 4 {
             return Err(EngineError::Dist(dubu_dist::dist::DistError::Protocol(
@@ -325,7 +322,7 @@ pub fn unpack_heretic_io_frame(raw: &[u8]) -> Result<Vec<HereticIoEntry>> {
             ))
         })?;
         off += nlen;
-        let xlen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        let xlen = read_u32_le(off, "truncated heretic IO x len")?;
         off += 4;
         let xbytes = xlen.checked_mul(4).ok_or_else(|| {
             EngineError::Dist(dubu_dist::dist::DistError::Protocol(
@@ -344,7 +341,7 @@ pub fn unpack_heretic_io_frame(raw: &[u8]) -> Result<Vec<HereticIoEntry>> {
             .map(|c| f32::from_le_bytes(*c))
             .collect();
         off += xbytes;
-        let ylen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        let ylen = read_u32_le(off, "truncated heretic IO y len")?;
         off += 4;
         let ybytes = ylen.checked_mul(4).ok_or_else(|| {
             EngineError::Dist(dubu_dist::dist::DistError::Protocol(

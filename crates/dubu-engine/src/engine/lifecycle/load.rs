@@ -1039,6 +1039,11 @@ impl Engine {
     }
 }
 
+#[cfg(any(
+    feature = "model-deepseek41",
+    feature = "model-inkling2",
+    feature = "model-minimax-m3"
+))]
 fn push_frontier_ffn_prewarm<'a>(
     refs: &mut Vec<&'a dubu_models::models::WeightMatrix>,
     ffn: &'a dubu_models::models::arch::FrontierFfnWeights,

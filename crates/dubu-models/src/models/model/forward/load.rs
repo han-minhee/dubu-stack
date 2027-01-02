@@ -7,6 +7,7 @@ use crate::models::scope::LayerSpec;
 use crate::models::scratch::ExecutionScratch;
 use crate::models::weights::{FfnWeights, LoadOptions, ModelWeightsVariant, TransformerWeights};
 use dubu_dist::dist::ParallelMode;
+#[cfg_attr(not(feature = "model-qwen4"), allow(unused_imports))]
 use dubu_kernels::kernels::{Device, activation, norm};
 
 impl TransformerModel {
@@ -468,7 +469,9 @@ impl TransformerModel {
         tokens: &[u32],
         scratch: &mut ExecutionScratch,
     ) -> Result<()> {
+        #[allow(unused_variables)]
         let batch = tokens.len();
+        #[allow(unused_variables)]
         let h = self.config.hidden_size;
         match &self.weights.variant {
             #[cfg(feature = "model-qwen4")]

@@ -42,6 +42,7 @@ impl TransformerModel {
         start_pos: usize,
         scratch: &mut ExecutionScratch,
     ) -> Result<()> {
+        #[allow(unused_variables)]
         let lm_head = self
             .weights
             .output
@@ -179,6 +180,7 @@ impl TransformerModel {
             ));
         }
 
+        #[allow(unused_variables)]
         let lm_head = self
             .weights
             .output

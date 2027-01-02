@@ -33,6 +33,7 @@ impl TransformerModel {
         opts: &ScopedForwardOptions,
         lora: Option<LoraRuntimeContext<'_>>,
     ) -> Result<ScopedForwardOutput> {
+        #[allow(unused_variables)]
         let lm_head = self
             .weights
             .output

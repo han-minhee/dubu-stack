@@ -349,7 +349,7 @@ pub fn tp_allreduce_f32_inplace(
 /// On HIP TP2 BF16, uses zero-copy `try_dist_exchange_bf16_add_rms_norm_hip` (mode 1) directly
 /// from `recv_mr` with automatic FWHT-INT8 prefill quantization for `rows >= 64`. On single-node
 /// (`tp_dist.is_none()`), fuses `residual += delta` and `rms_norm` into `norm::fused_add_rms_norm`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn tp_allreduce_add_rms_norm_inplace(
     dev: &Device,
     tp_dist: Option<&crate::models::dist::DistContext>,

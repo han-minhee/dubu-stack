@@ -254,6 +254,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[allow(unreachable_patterns)]
             _ => {}
         }
         out
@@ -265,6 +266,7 @@ impl TransformerModel {
             ModelWeightsVariant::Standard => true,
             #[cfg(feature = "model-qwen4")]
             ModelWeightsVariant::Qwen4(_) => true,
+            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -397,6 +399,7 @@ impl TransformerModel {
                     }
                 }
             }
+            #[allow(unreachable_patterns)]
             _ => {}
         }
         None

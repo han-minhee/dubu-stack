@@ -461,6 +461,7 @@ pub fn linear_normed_group_prequant_fwht(
 
 /// Run row-wise FWHT-32 into `scratch.partial_scratch` when it fits, otherwise into a fresh buffer.
 /// Returns `Some` only for the owned fallback so callers keep the scratch path allocation-free.
+#[allow(dead_code)]
 pub fn fwht_rows_partial_or_owned(
     dev: &Device,
     scratch: &ExecutionScratch,
@@ -479,6 +480,7 @@ pub fn fwht_rows_partial_or_owned(
 
 /// Upload batched-decode KV metadata (`block_tables`, `positions`, `seq_lens`) for independent
 /// sequences and return cloned device buffers plus the widest block-table row.
+#[allow(dead_code)]
 pub fn upload_batched_decode_tables(
     dev: &Device,
     kv: &mut PagedKvCache,
@@ -511,6 +513,7 @@ pub fn upload_batched_decode_tables(
 
 /// Argmax the per-token logits buffer (single-token `logits` or batched `verify_logits`) and
 /// copy the leading `batch` token IDs back to host.
+#[allow(dead_code)]
 pub fn batch_argmax_logits(
     dev: &Device,
     cfg: &ModelConfig,
