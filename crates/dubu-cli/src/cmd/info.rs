@@ -526,6 +526,90 @@ pub(crate) fn cmd_config_recipes(
     Ok(())
 }
 
+fn quant_tier_label(tier: dubu_core::core::QuantFormatTier) -> &'static str {
+    match tier {
+        dubu_core::core::QuantFormatTier::Floating => "floating",
+        dubu_core::core::QuantFormatTier::Production => "production",
+        dubu_core::core::QuantFormatTier::Experimental => "experimental",
+        dubu_core::core::QuantFormatTier::LegacyGguf => "legacy-gguf",
+    }
+}
+
+#[derive(serde::Serialize)]
+struct QuantFormatRow<'a> {
+    name: &'a str,
+    tier: &'static str,
+    bits_per_weight: f32,
+    block_size: usize,
+    group_alignment: usize,
+    supports_gpu_gemv: bool,
+    supports_cpu_simd: bool,
+    media_compatible: bool,
+    format_version: u32,
+}
+
+fn render_config_formats(
+    codecs: &[dubu_core::core::ext::QuantCodec],
+    json: bool,
+    max_width: usize,
+) -> Result<String> {
+    let rows: Vec<QuantFormatRow<'_>> = codecs
+        .iter()
+        .map(|c| QuantFormatRow {
+            name: &c.name,
+            tier: quant_tier_label(c.tier),
+            bits_per_weight: c.bits_per_weight,
+            block_size: c.block_size,
+            group_alignment: c.group_alignment,
+            supports_gpu_gemv: c.supports_gpu_gemv,
+            supports_cpu_simd: c.supports_cpu_simd,
+            media_compatible: c.media_compatible,
+            format_version: c.format_version,
+        })
+        .collect();
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "formats": rows,
+        }))?);
+    }
+    let cols = [
+        output::TableColumn::new("NAME", |r: &QuantFormatRow<'_>| r.name.to_owned()),
+        output::TableColumn::new("TIER", |r: &QuantFormatRow<'_>| r.tier.to_owned()),
+        output::TableColumn::new("BPW", |r: &QuantFormatRow<'_>| {
+            format!("{:.2}", r.bits_per_weight)
+        }),
+        output::TableColumn::new("BLOCK", |r: &QuantFormatRow<'_>| r.block_size.to_string()),
+        output::TableColumn::new("ALIGN", |r: &QuantFormatRow<'_>| {
+            r.group_alignment.to_string()
+        }),
+        output::TableColumn::new("GPU GEMV", |r: &QuantFormatRow<'_>| {
+            if r.supports_gpu_gemv { "yes" } else { "no" }.to_owned()
+        }),
+        output::TableColumn::new("CPU SIMD", |r: &QuantFormatRow<'_>| {
+            if r.supports_cpu_simd { "yes" } else { "no" }.to_owned()
+        }),
+        output::TableColumn::new("MEDIA", |r: &QuantFormatRow<'_>| {
+            if r.media_compatible { "media" } else { "—" }.to_owned()
+        }),
+        output::TableColumn::new("VERSION", |r: &QuantFormatRow<'_>| {
+            format!("v{}", r.format_version)
+        }),
+    ];
+    let mut out = format!("Built-in quantization formats ({})\n", rows.len());
+    out.push_str(&output::render_table(&rows, &cols, max_width));
+    Ok(out)
+}
+
+pub(crate) fn cmd_config_formats(json: bool) -> Result<()> {
+    let reg = dubu_core::core::builtin_quant_codecs();
+    let rendered = render_config_formats(reg.all(), json, output::terminal_width())?;
+    print!("{rendered}");
+    if json {
+        println!();
+    }
+    Ok(())
+}
+
 pub(crate) fn cmd_config_set(
     config_path: Option<&Path>,
     pairs: &[String],
@@ -1393,4 +1477,52 @@ fn run_wddm_fix(percent: Option<u32>, reset: bool) -> Result<()> {
         "Applied HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager SystemPartitionCommitLimitPercentage={target}%. Reboot Windows to take effect."
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_formats_table_and_json_include_expected_codecs() -> Result<()> {
+        let reg = dubu_core::core::builtin_quant_codecs();
+        let table = render_config_formats(reg.all(), false, usize::MAX)?;
+        let table_plain = output::strip_ansi(&table);
+        let find_line = |name: &str| {
+            table_plain
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("missing table row for {name}:\n{table_plain}"))
+        };
+        let dq4_line = find_line("dq4");
+        assert!(dq4_line.contains("production"), "dq4 line: {dq4_line}");
+        let w8a8_line = find_line("w8a8-int8-convrot");
+        assert!(
+            w8a8_line.contains("production") && w8a8_line.contains("media"),
+            "w8a8-int8-convrot line: {w8a8_line}"
+        );
+        let mxfp4_line = find_line("mxfp4");
+        assert!(
+            mxfp4_line.contains("experimental"),
+            "mxfp4 line: {mxfp4_line}"
+        );
+
+        let json_str = render_config_formats(reg.all(), true, usize::MAX)?;
+        let parsed: serde_json::Value = serde_json::from_str(&json_str)?;
+        let formats = parsed["formats"]
+            .as_array()
+            .context("formats JSON array missing")?;
+        let find_json = |name: &str| {
+            formats
+                .iter()
+                .find(|entry| entry["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing JSON entry for {name}"))
+        };
+        assert_eq!(find_json("dq4")["tier"], "production");
+        let w8a8 = find_json("w8a8-int8-convrot");
+        assert_eq!(w8a8["tier"], "production");
+        assert_eq!(w8a8["media_compatible"], true);
+        assert_eq!(find_json("mxfp4")["tier"], "experimental");
+        Ok(())
+    }
 }

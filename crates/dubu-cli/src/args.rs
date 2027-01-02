@@ -384,6 +384,8 @@ pub(crate) enum ConfigAction {
     },
     /// List built-in and custom execution recipes
     Recipes,
+    /// List built-in quantization formats and codec tiers
+    Formats,
     /// Update one or more keys in dubu.toml and validate
     Set {
         /// One or more `section.key=value` assignments

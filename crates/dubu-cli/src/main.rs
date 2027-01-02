@@ -852,6 +852,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 let stack = info::profile_config(cli.config.as_deref(), &cli.sets)?;
                 info::cmd_config_recipes(dev.as_ref(), &stack, cli.json)
             }
+            ConfigAction::Formats => info::cmd_config_formats(cli.json),
             ConfigAction::Set { pairs } => {
                 info::cmd_config_set(cli.config.as_deref(), &pairs, cli.json)
             }
