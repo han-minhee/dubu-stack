@@ -21,6 +21,7 @@ pub mod pd_disagg;
 pub mod tcp;
 #[cfg(test)]
 mod tests;
+pub mod transport;
 mod types;
 #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
 pub mod usb4;
@@ -43,6 +44,11 @@ pub use command::reduce_argmax_batch;
 pub use command::reduce_argmax_pair;
 pub use command::validate_argmax_batch;
 pub use hal_transport::{COARSE_OBJ_TAG_BASE, CommTransportAdapter, attach_cluster_peers_to_graph};
+pub use transport::{
+    CommStateTransfer, LinkGeneration, RdmaTransport, RdmaTransportDescriptor,
+    STATE_XFER_CHUNK_BYTES, STATE_XFER_TAG_BASE, StateTransferBackend, StateTransferKind,
+    StateTransferReceipt, StateTransferRequest,
+};
 pub use types::AtomicCommStats;
 pub use types::CommBackend;
 pub use types::CommStats;

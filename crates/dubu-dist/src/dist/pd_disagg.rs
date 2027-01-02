@@ -70,11 +70,14 @@ impl StateDType {
     }
 }
 
-/// Transport kind for measured USB4 link profiles.
+/// Transport kind for measured USB4 / Thunderbolt 5 / verbs RDMA link profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkTransport {
     Usb4Stream,
     Usb4Ip,
+    Usb4v2_80G,
+    Tb5Asymmetric,
+    VerbsRdma,
 }
 
 /// Measured USB4 link profile used to estimate hybrid state transfer time.
@@ -121,6 +124,23 @@ impl LinkProfile {
             bandwidth_gbps * 1e9,
             latency_rtt_us * 1e-6,
         )
+    }
+
+    /// USB4v2 symmetric 80 Gbps link profile (85% protocol efficiency).
+    pub fn usb4_v2_80g(latency_rtt_us: f64) -> Result<Self, PdDisaggError> {
+        Self::new(LinkTransport::Usb4v2_80G, 8.5e9, latency_rtt_us * 1e-6)
+    }
+
+    /// Thunderbolt 5 asymmetric link profile (uses TX direction for prefill -> decode).
+    pub fn tb5_asymmetric(tx_gbps: f64, latency_rtt_us: f64) -> Result<Self, PdDisaggError> {
+        let eff_bps = (tx_gbps * 1e9 / 8.0) * 0.85;
+        Self::new(LinkTransport::Tb5Asymmetric, eff_bps, latency_rtt_us * 1e-6)
+    }
+
+    /// Native RoCEv2 / InfiniBand / Apple TB5 `ibv_*` verbs link profile.
+    pub fn verbs_rdma(tx_gbps: f64, latency_rtt_us: f64) -> Result<Self, PdDisaggError> {
+        let eff_bps = (tx_gbps * 1e9 / 8.0) * 0.85;
+        Self::new(LinkTransport::VerbsRdma, eff_bps, latency_rtt_us * 1e-6)
     }
 
     pub fn validate(&self) -> Result<(), PdDisaggError> {
