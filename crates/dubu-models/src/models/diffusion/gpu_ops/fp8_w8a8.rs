@@ -1010,6 +1010,19 @@ pub fn gemm_fp8_e4m3_gpu(
         dev.record_launch();
         return;
     }
+    if dubu_kernels::kernels::gemm::try_gemm_fp8_e4m3_xmx_or_tiled(
+        dev,
+        w_packed,
+        scales,
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        per_row_scale,
+    ) {
+        return;
+    }
 
     let total = batch * rows;
     let wg = dev.cube_dim_1d(256);
@@ -1094,6 +1107,11 @@ pub fn gemm_w8a8_per_row_f32_gpu(
 ) {
     let total = batch * rows;
     if total == 0 || cols == 0 {
+        return;
+    }
+    if dubu_kernels::kernels::gemm::try_gemm_w8a8_per_row_xmx_or_tiled(
+        dev, w_packed, scales, x, out, batch, rows, cols,
+    ) {
         return;
     }
     let wg = dev.cube_dim_1d(256);

@@ -1295,14 +1295,14 @@ fn gpu_w2_5_dit_benchmark() {
             radial_bidirectional_attention_gpu(
                 dref, &q, &k, &v, &out, seq, seq, 0, n_heads, n_heads, head_dim, scale, &gpu_sched,
             );
-            dref.sync();
+            dref.sync().unwrap();
             let t_dense = Instant::now();
             for _ in 0..3 {
                 bidirectional_attention_gpu(
                     dref, &q, &k, &v, &out, seq, seq, n_heads, n_heads, head_dim, scale,
                 );
             }
-            dref.sync();
+            dref.sync().unwrap();
             let dense_ms = t_dense.elapsed().as_secs_f64() * 1e3 / 3.0;
 
             let t_rad = Instant::now();
@@ -1312,7 +1312,7 @@ fn gpu_w2_5_dit_benchmark() {
                     &gpu_sched,
                 );
             }
-            dref.sync();
+            dref.sync().unwrap();
             let rad_ms = t_rad.elapsed().as_secs_f64() * 1e3 / 3.0;
             emit(json!({
                 "bench": "radial_attention_gpu_latency",
