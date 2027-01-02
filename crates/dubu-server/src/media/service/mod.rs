@@ -510,6 +510,106 @@ impl MediaService {
         })
     }
 
+    /// Validate and forward a raw ComfyUI workflow prompt through the admission gate.
+    pub async fn submit_comfyui_prompt(&self, body: Value) -> Result<Value, MediaError> {
+        let Some(obj) = body.as_object() else {
+            return Err(MediaError::bad_request(
+                "invalid_comfyui_prompt",
+                "request body must be a JSON object",
+            ));
+        };
+        let Some(prompt_val) = obj.get("prompt") else {
+            return Err(MediaError::bad_request(
+                "invalid_comfyui_prompt",
+                "missing required 'prompt' workflow object",
+            ));
+        };
+        let Some(prompt_map) = prompt_val.as_object() else {
+            return Err(MediaError::bad_request(
+                "invalid_comfyui_prompt",
+                "'prompt' must be a JSON object mapping node IDs to node definitions",
+            ));
+        };
+        if prompt_map.is_empty() {
+            return Err(MediaError::bad_request(
+                "invalid_comfyui_prompt",
+                "'prompt' workflow object must not be empty",
+            ));
+        }
+        for (node_id, node_val) in prompt_map {
+            let Some(node_obj) = node_val.as_object() else {
+                return Err(MediaError::bad_request(
+                    "invalid_comfyui_prompt",
+                    format!("workflow node '{node_id}' must be a JSON object"),
+                ));
+            };
+            if node_obj
+                .get("class_type")
+                .and_then(Value::as_str)
+                .is_none_or(|ct| ct.trim().is_empty())
+            {
+                return Err(MediaError::bad_request(
+                    "invalid_comfyui_prompt",
+                    format!("workflow node '{node_id}' requires a non-empty string 'class_type'"),
+                ));
+            }
+        }
+        let client_id = match obj.get("client_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 128 => {
+                Some(s.trim().to_owned())
+            }
+            Some(_) => {
+                return Err(MediaError::bad_request(
+                    "invalid_client_id",
+                    "'client_id' must be a non-empty string up to 128 characters",
+                ));
+            }
+        };
+        let priority = match obj.get("priority") {
+            None | Some(Value::Null) => "P2_comfyui".to_owned(),
+            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 64 => s.trim().to_owned(),
+            Some(_) => {
+                return Err(MediaError::bad_request(
+                    "invalid_priority",
+                    "'priority' must be a non-empty string up to 64 characters",
+                ));
+            }
+        };
+
+        if let Some(ref hook) = self.admission_hook
+            && let Err((reason, _retry_after_s)) = hook(&priority)
+        {
+            return Err(MediaError::unavailable("admission_denied", reason));
+        }
+        let _permit = self.sync_slots.try_acquire().map_err(|_| {
+            MediaError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "media_queue_full",
+                "Too many concurrent media requests",
+            )
+        })?;
+        let comfy = self.require_comfy()?;
+        let prompt_id = uuid::Uuid::new_v4().to_string();
+        let reply = comfy
+            .submit_prompt(&prompt_id, prompt_val, client_id.as_deref())
+            .await?;
+        let effective_id = reply
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&prompt_id)
+            .to_owned();
+        Ok(json!({
+            "prompt_id": effective_id,
+            "status": "queued",
+            "priority": priority,
+            "client_id": client_id,
+            "number": reply.get("number").cloned().unwrap_or(Value::Null),
+            "node_errors": reply.get("node_errors").cloned().unwrap_or_else(|| json!({})),
+        }))
+    }
+
     pub fn voices_status(&self) -> Value {
         let mut catalog = voices_catalog();
         let tts_ready: BTreeMap<String, bool> = self

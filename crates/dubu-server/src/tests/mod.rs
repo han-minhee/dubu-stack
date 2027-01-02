@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+mod compat_endpoints;
 mod endpoints;
 mod parsing;
 mod policy;

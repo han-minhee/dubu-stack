@@ -310,6 +310,11 @@ pub(crate) fn build_openapi_spec() -> Value {
     );
     insert_route(
         &mut paths,
+        "/api/ps",
+        json!({ "get": op("ollama", "Ollama/OpenWebUI-compatible read-only loaded models list", true, "200", "Loaded models") }),
+    );
+    insert_route(
+        &mut paths,
         "/api/show",
         json!({ "post": op("ollama", "Ollama/OpenWebUI-compatible read-only model details", true, "200", "Model details") }),
     );
@@ -401,6 +406,11 @@ pub(crate) fn build_openapi_spec() -> Value {
         &mut paths,
         "/v1/media/workflows",
         json!({ "get": op("media", "List ComfyUI workflow templates and comfy_quant schema v1 support", true, "200", "Media workflows") }),
+    );
+    insert_route(
+        &mut paths,
+        "/v1/media/comfyui/prompt",
+        json!({ "post": op("media", "Submit raw ComfyUI workflow prompt through admission gate", true, "202", "Prompt queued") }),
     );
     insert_route(
         &mut paths,

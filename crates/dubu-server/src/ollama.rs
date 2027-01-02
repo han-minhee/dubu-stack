@@ -79,6 +79,42 @@ pub(super) async fn ollama_tags(State(state): State<Arc<ServerState>>) -> Json<V
     Json(json!({ "models": models }))
 }
 
+/// `GET /api/ps` — Ollama / OpenWebUI read-only listing of currently loaded models.
+pub(super) async fn ollama_ps(State(state): State<Arc<ServerState>>) -> Json<Value> {
+    let models: Vec<Value> = state
+        .slot_status_json()
+        .into_iter()
+        .filter(|entry| entry["status"]["value"].as_str() == Some("loaded"))
+        .map(|entry| {
+            let id = entry["id"].as_str().unwrap_or_default().to_owned();
+            let created = entry["created"].as_u64().unwrap_or(0);
+            let arch = entry["arch"].as_str().unwrap_or("dubu").to_owned();
+            let quant = entry["quant"].as_str().unwrap_or("auto").to_owned();
+            let kv_dtype = entry["kv_dtype"].as_str().unwrap_or("q8").to_owned();
+            let ctx = entry["context_length"].as_u64().unwrap_or(0);
+            json!({
+                "name": id,
+                "model": id,
+                "size": 0,
+                "digest": "",
+                "details": {
+                    "parent_model": "",
+                    "format": "dubu",
+                    "family": arch,
+                    "families": [arch],
+                    "parameter_size": "",
+                    "quantization_level": quant,
+                    "kv_dtype": kv_dtype,
+                    "context_length": ctx,
+                },
+                "expires_at": rfc3339_from_unix(created.saturating_add(86_400)),
+                "size_vram": 0,
+            })
+        })
+        .collect();
+    Json(json!({ "models": models }))
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct OllamaShowReq {
     #[serde(default)]

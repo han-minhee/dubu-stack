@@ -33,6 +33,20 @@ use super::utility::{
 };
 
 async fn root_info_handler() -> impl IntoResponse {
+    let quant_codecs: Vec<Value> = dubu_core::core::builtin_quant_codecs()
+        .all()
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "bits_per_weight": c.bits_per_weight,
+                "block_size": c.block_size,
+                "tier": c.tier,
+                "format_version": c.format_version,
+                "media_compatible": c.media_compatible,
+            })
+        })
+        .collect();
     (
         StatusCode::OK,
         [
@@ -63,14 +77,17 @@ async fn root_info_handler() -> impl IntoResponse {
                 "/v1/realtime",
                 "/api/version",
                 "/api/tags",
+                "/api/ps",
                 "/api/show",
                 "/v1/media/models",
                 "/v1/media/workflows",
+                "/v1/media/comfyui/prompt",
                 "/v1/media/jobs",
                 "/healthz",
                 "/readyz",
                 "/metrics"
             ],
+            "quant_codecs": quant_codecs,
             "webui": "Use `dubu-kimchi serve` for the unified WebUI (Agent, Media, Voice, 3D, Stack)."
         })),
     )
@@ -107,6 +124,7 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         )
         .route("/api/version", get(crate::ollama::ollama_version))
         .route("/api/tags", get(crate::ollama::ollama_tags))
+        .route("/api/ps", get(crate::ollama::ollama_ps))
         .route("/api/show", post(crate::ollama::ollama_show))
         .route("/tokenize", post(tokenize_handler))
         .route("/v1/tokenize", post(tokenize_handler))
@@ -129,6 +147,7 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/v1/audio/voices", get(media_proxy_handler))
         .route("/v1/media/models", get(media_proxy_handler))
         .route("/v1/media/workflows", get(media_proxy_handler))
+        .route("/v1/media/comfyui/prompt", post(media_proxy_handler))
         .route(
             "/v1/media/jobs",
             get(media_proxy_handler).post(media_proxy_handler),

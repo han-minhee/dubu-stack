@@ -340,6 +340,16 @@ pub async fn handle_with_state(
         (Method::GET, "/v1/media/workflows") => {
             (StatusCode::OK, Json(service.workflows_status())).into_response()
         }
+        (Method::POST, "/v1/media/comfyui/prompt") => {
+            let payload = match read_json_payload(body).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            match service.submit_comfyui_prompt(payload).await {
+                Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
+                Err(err) => err.into_response(),
+            }
+        }
         (Method::GET, "/v1/media/loras") => {
             (StatusCode::OK, Json(service.loras_status())).into_response()
         }
