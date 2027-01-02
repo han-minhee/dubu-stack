@@ -7,6 +7,8 @@ use cubecl::hip::compute::HipServer;
 use cubecl::server::{Handle, ServerError};
 
 use dubu_kernels::kernels::backend::{Device, GpuBuffer};
+#[cfg(feature = "usb4-rdma")]
+use dubu_kernels::kernels::hiprtc::HiprtcRuntime;
 use dubu_kernels::kernels::hiprtc::ffi::{
     HIP_ERROR_NOT_READY, HIP_HOST_REGISTER_MAPPED, HIP_MEMCPY_DEVICE_TO_HOST,
     HIP_MEMCPY_HOST_TO_DEVICE, HIP_SUCCESS, HipDevicePtr, HipStream,
