@@ -146,7 +146,8 @@ fn get_module() -> Option<&'static TurboVaeHipModule> {
         if !arch.starts_with("gfx11") && !arch.starts_with("gfx120") {
             return None;
         }
-        let prelude = include_str!("../../../kernels/hiprtc/src/01_prelude.hip");
+        let prelude =
+            include_str!("../../../../../dubu-kernels/src/kernels/hiprtc/src/01_prelude.hip");
         let full_src = format!("{prelude}\n{KERNEL_BODY}");
         let hsaco = match api.compile_hsaco(&full_src, "magi2_turbovae_wmma.hip", &arch) {
             Ok(c) => c,
