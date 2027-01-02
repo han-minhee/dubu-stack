@@ -8,6 +8,7 @@ mod mla;
 #[cfg(test)]
 pub use prefill::wmma_flash_attn_required_lds;
 mod prefill;
+mod sol_attn2;
 mod sparse;
 
 pub use bidirectional::bidirectional_flash_attention;
@@ -22,6 +23,9 @@ pub use decode::flash_attention_with_split_indirect;
 pub use mla::flash_attention_mla_absorbed;
 pub use mla::sparse_flash_attention_mla_absorbed;
 pub use mla::vha_head_mix;
+pub use sol_attn2::{
+    SOL_ATTN2_DEFAULT_BLOCK_K, sol_attn2_bidirectional_attention, sol_attn2_shape_supported,
+};
 pub use sparse::csa2_flash_attention;
 pub use sparse::csa2_flash_attention_with_split;
 pub use sparse::relpos_flash_attention;

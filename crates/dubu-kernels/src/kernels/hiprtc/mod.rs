@@ -12,6 +12,7 @@ mod kernel_names;
 pub mod kernels;
 mod moe;
 mod runtime;
+mod sol_attn2;
 #[cfg(test)]
 mod tests;
 mod xdna;
@@ -74,6 +75,7 @@ pub use moe::{
     try_moe_supertile_stage2_uprog24_i8, try_quantize_f32_to_q8_1_w32,
 };
 pub use runtime::*;
+pub use sol_attn2::try_sol_attn2_bidirectional_attention;
 pub use xdna::*;
 
 // Re-export shared types/constants imported via `use super::*;` across hiprtc submodules.

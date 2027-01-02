@@ -173,4 +173,8 @@ pub(super) const RDNA_KERNEL_NAMES: &[&str] = &[
     "add_f32_with_peer_quant_hdr_w32",
     "gemm_w4a4_arcquant_64x128_bk64",
     "gemm_w4a4_arcquant_32x64_bk64",
+    "sol_attn2_pool_kv_wmma_f16_d64",
+    "sol_attn2_pool_kv_wmma_f16_d128",
+    "sol_attn2_wmma_d64",
+    "sol_attn2_wmma_d128",
 ];

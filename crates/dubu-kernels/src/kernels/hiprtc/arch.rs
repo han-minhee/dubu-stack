@@ -144,5 +144,6 @@ pub(super) fn is_rdna_wmma_kernel_name(name: &str) -> bool {
     name.starts_with("gemm_")
         || name.starts_with("bidirectional_flash_attn_")
         || name.starts_with("causal_flash_attn_")
+        || name.starts_with("sol_attn2_wmma_")
         || name.starts_with("moe_supertile_stage")
 }
