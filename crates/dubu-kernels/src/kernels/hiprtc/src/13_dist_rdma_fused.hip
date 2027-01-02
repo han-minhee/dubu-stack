@@ -633,8 +633,14 @@ pack_fwht32_quant_prefill_doorbell_gs(
                             + sh_err[4] + sh_err[5] + sh_err[6] + sh_err[7];
         const float tot_x = sh_x[0] + sh_x[1] + sh_x[2] + sh_x[3]
                           + sh_x[4] + sh_x[5] + sh_x[6] + sh_x[7];
-        __atomic_store_n(&wg_err[blockIdx.x], tot_err, __ATOMIC_RELEASE);
-        __atomic_store_n(&wg_x[blockIdx.x], tot_x, __ATOMIC_RELEASE);
+        __atomic_store_n(
+            reinterpret_cast<uint32_t*>(&wg_err[blockIdx.x]),
+            __float_as_uint(tot_err),
+            __ATOMIC_RELEASE);
+        __atomic_store_n(
+            reinterpret_cast<uint32_t*>(&wg_x[blockIdx.x]),
+            __float_as_uint(tot_x),
+            __ATOMIC_RELEASE);
         __threadfence_system();
         if (atomicAdd_system(done_counter, 1u) + 1u == target_done) {
             __threadfence_system();
@@ -642,8 +648,10 @@ pack_fwht32_quant_prefill_doorbell_gs(
             float sum_x = 0.0f;
             const int g = static_cast<int>(gridDim.x);
             for (int i = 0; i < g; ++i) {
-                sum_err += __atomic_load_n(&wg_err[i], __ATOMIC_ACQUIRE);
-                sum_x += __atomic_load_n(&wg_x[i], __ATOMIC_ACQUIRE);
+                sum_err += __uint_as_float(
+                    __atomic_load_n(reinterpret_cast<const uint32_t*>(&wg_err[i]), __ATOMIC_ACQUIRE));
+                sum_x += __uint_as_float(
+                    __atomic_load_n(reinterpret_cast<const uint32_t*>(&wg_x[i]), __ATOMIC_ACQUIRE));
             }
             const bool ok = (sum_x == 0.0f) || (sum_err <= max_rel_err_sq * sum_x);
             if (ok) {
