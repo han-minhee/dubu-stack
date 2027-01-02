@@ -658,14 +658,17 @@ pub(super) fn run_gemma4_ffn_dense(
             let ffn_fp16_ready = cur_batch >= 128
                 && h.is_multiple_of(64)
                 && scratch.partial_scratch.len >= cur_batch * (h / 2)
-                && (super::super::helpers::can_linear_pre_fwht_fp16_128(dev, dg, cur_batch)
-                    || super::super::helpers::can_linear_pre_fwht_fp16_128(dev, du, cur_batch))
+                && (super::super::super::helpers::can_linear_pre_fwht_fp16_128(dev, dg, cur_batch)
+                    || super::super::super::helpers::can_linear_pre_fwht_fp16_128(
+                        dev, du, cur_batch,
+                    ))
                 && {
-                    let needs_rot =
-                        !super::super::helpers::can_linear_pre_fwht_fp16_128(dev, dg, cur_batch)
-                            || !super::super::helpers::can_linear_pre_fwht_fp16_128(
-                                dev, du, cur_batch,
-                            );
+                    let needs_rot = !super::super::super::helpers::can_linear_pre_fwht_fp16_128(
+                        dev, dg, cur_batch,
+                    )
+                        || !super::super::super::helpers::can_linear_pre_fwht_fp16_128(
+                            dev, du, cur_batch,
+                        );
                     if needs_rot {
                         scratch.ensure_mm_normed_fwht(dev, cur_batch * h);
                     }
@@ -765,7 +768,7 @@ pub(super) fn run_gemma4_ffn_dense(
                 };
                 #[cfg(all(feature = "hip", target_os = "linux"))]
                 let did_dg = (ffn_fp16_ready
-                    && super::super::helpers::try_linear_pre_fwht_fp16_128(
+                    && super::super::super::helpers::try_linear_pre_fwht_fp16_128(
                         dev,
                         dg,
                         Some(rot),
@@ -774,7 +777,7 @@ pub(super) fn run_gemma4_ffn_dense(
                         cur_batch,
                     ))
                     || (ffn_preq_ready
-                        && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                        && super::super::super::helpers::try_linear_pre_fwht_preq_i8(
                             dev,
                             dg,
                             rot,
@@ -796,7 +799,7 @@ pub(super) fn run_gemma4_ffn_dense(
                 }
                 #[cfg(all(feature = "hip", target_os = "linux"))]
                 let did_du = (ffn_fp16_ready
-                    && super::super::helpers::try_linear_pre_fwht_fp16_128(
+                    && super::super::super::helpers::try_linear_pre_fwht_fp16_128(
                         dev,
                         du,
                         Some(rot),
@@ -805,7 +808,7 @@ pub(super) fn run_gemma4_ffn_dense(
                         cur_batch,
                     ))
                     || (ffn_preq_ready
-                        && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                        && super::super::super::helpers::try_linear_pre_fwht_preq_i8(
                             dev,
                             du,
                             rot,
@@ -829,7 +832,9 @@ pub(super) fn run_gemma4_ffn_dense(
                 && inter.is_multiple_of(64)
             {
                 if scratch.partial_scratch.len >= cur_batch * (inter / 2)
-                    && super::super::helpers::can_linear_pre_fwht_fp16_128(dev, dd, cur_batch)
+                    && super::super::super::helpers::can_linear_pre_fwht_fp16_128(
+                        dev, dd, cur_batch,
+                    )
                 {
                     if dubu_kernels::kernels::hiprtc::try_geglu_fwht32_f32_to_f16(
                         dev,
@@ -840,7 +845,7 @@ pub(super) fn run_gemma4_ffn_dense(
                         inter,
                         false,
                     ) {
-                        dd_done_fused = super::super::helpers::try_linear_pre_fwht_fp16_128(
+                        dd_done_fused = super::super::super::helpers::try_linear_pre_fwht_fp16_128(
                             dev,
                             dd,
                             None,
@@ -849,7 +854,9 @@ pub(super) fn run_gemma4_ffn_dense(
                             cur_batch,
                         );
                     }
-                } else if super::super::helpers::can_linear_pre_fwht_preq_i8(dev, dd, cur_batch) {
+                } else if super::super::super::helpers::can_linear_pre_fwht_preq_i8(
+                    dev, dd, cur_batch,
+                ) {
                     scratch.ensure_x_q8_1(dev, cur_batch, inter);
                     let needs_rot = matches!(dd, WeightMatrix::USpq3Ldlq { .. });
                     if dubu_kernels::kernels::hiprtc::try_geglu_fwht32_q8_1(
@@ -861,7 +868,7 @@ pub(super) fn run_gemma4_ffn_dense(
                         cur_batch * (inter / 32),
                         needs_rot,
                     ) {
-                        dd_done_fused = super::super::helpers::try_linear_pre_fwht_preq_i8(
+                        dd_done_fused = super::super::super::helpers::try_linear_pre_fwht_preq_i8(
                             dev,
                             dd,
                             &scratch.gate,
@@ -1093,7 +1100,7 @@ pub(super) fn run_gemma4_ffn_dense(
                 let dd_did_fp16 = !verify_exact && cur_batch >= 128 && dd.expects_fwht_input() && {
                     let gate_buf = scratch.gate.clone();
                     let x_buf = scratch.x.clone();
-                    super::super::helpers::try_linear_fwht_fp16_128(
+                    super::super::super::helpers::try_linear_fwht_fp16_128(
                         dev, dd, &gate_buf, &x_buf, scratch, cur_batch,
                     )
                 };

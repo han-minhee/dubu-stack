@@ -1229,6 +1229,7 @@ pub fn gpu_forward_gemma4_core(
                 cur_batch,
                 h,
                 eps,
+                verify_exact,
                 use_dp4a,
                 capture_io,
                 down_key.as_deref(),

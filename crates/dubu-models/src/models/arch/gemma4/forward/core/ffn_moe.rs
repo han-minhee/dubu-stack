@@ -27,6 +27,11 @@ pub(super) fn run_gemma4_ffn_moe(
     cur_batch: usize,
     h: usize,
     eps: f32,
+    #[cfg_attr(
+        not(all(feature = "hip", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    verify_exact: bool,
     _use_dp4a: bool,
     capture_io: bool,
     down_key: Option<&str>,
@@ -134,16 +139,16 @@ pub(super) fn run_gemma4_ffn_moe(
                         && !verify_exact
                         && h.is_multiple_of(64)
                         && scratch.partial_scratch.len >= cur_batch * (h / 2)
-                        && (super::super::helpers::can_linear_pre_fwht_fp16_128(
+                        && (super::super::super::helpers::can_linear_pre_fwht_fp16_128(
                             dev, dg, cur_batch,
-                        ) || super::super::helpers::can_linear_pre_fwht_fp16_128(
+                        ) || super::super::super::helpers::can_linear_pre_fwht_fp16_128(
                             dev, du, cur_batch,
                         ))
                         && {
-                            let needs_rot = !super::super::helpers::can_linear_pre_fwht_fp16_128(
-                                dev, dg, cur_batch,
-                            )
-                                || !super::super::helpers::can_linear_pre_fwht_fp16_128(
+                            let needs_rot =
+                                !super::super::super::helpers::can_linear_pre_fwht_fp16_128(
+                                    dev, dg, cur_batch,
+                                ) || !super::super::super::helpers::can_linear_pre_fwht_fp16_128(
                                     dev, du, cur_batch,
                                 );
                             if needs_rot {
@@ -246,7 +251,7 @@ pub(super) fn run_gemma4_ffn_moe(
                         };
                         #[cfg(all(feature = "hip", target_os = "linux"))]
                         let did_dg = (ffn_fp16_ready
-                            && super::super::helpers::try_linear_pre_fwht_fp16_128(
+                            && super::super::super::helpers::try_linear_pre_fwht_fp16_128(
                                 dev,
                                 dg,
                                 Some(rot),
@@ -255,7 +260,7 @@ pub(super) fn run_gemma4_ffn_moe(
                                 cur_batch,
                             ))
                             || (ffn_preq_ready
-                                && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                && super::super::super::helpers::try_linear_pre_fwht_preq_i8(
                                     dev,
                                     dg,
                                     rot,
@@ -277,7 +282,7 @@ pub(super) fn run_gemma4_ffn_moe(
                         }
                         #[cfg(all(feature = "hip", target_os = "linux"))]
                         let did_du = (ffn_fp16_ready
-                            && super::super::helpers::try_linear_pre_fwht_fp16_128(
+                            && super::super::super::helpers::try_linear_pre_fwht_fp16_128(
                                 dev,
                                 du,
                                 Some(rot),
@@ -286,7 +291,7 @@ pub(super) fn run_gemma4_ffn_moe(
                                 cur_batch,
                             ))
                             || (ffn_preq_ready
-                                && super::super::helpers::try_linear_pre_fwht_preq_i8(
+                                && super::super::super::helpers::try_linear_pre_fwht_preq_i8(
                                     dev,
                                     du,
                                     rot,
@@ -335,8 +340,9 @@ pub(super) fn run_gemma4_ffn_moe(
                     && !verify_exact
                     && inter.is_multiple_of(64)
                     && scratch.partial_scratch.len >= cur_batch * (inter / 2)
-                    && super::super::helpers::can_linear_pre_fwht_fp16_128(dev, dd, cur_batch)
-                {
+                    && super::super::super::helpers::can_linear_pre_fwht_fp16_128(
+                        dev, dd, cur_batch,
+                    ) {
                     dubu_kernels::kernels::hiprtc::try_geglu_fwht32_f32_to_f16(
                         dev,
                         &scratch.gate,
@@ -345,7 +351,7 @@ pub(super) fn run_gemma4_ffn_moe(
                         cur_batch,
                         inter,
                         false,
-                    ) && super::super::helpers::try_linear_pre_fwht_fp16_128(
+                    ) && super::super::super::helpers::try_linear_pre_fwht_fp16_128(
                         dev,
                         dd,
                         None,
