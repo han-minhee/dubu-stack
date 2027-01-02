@@ -976,7 +976,7 @@ impl GpuFlux3KleinDitModel {
                 concat_rows_gpu(dev, &tk, &ik, &jk, txt_len, img_len, d);
                 concat_rows_gpu(dev, &tv, &iv, &jv, txt_len, img_len, d);
 
-                bidirectional_attention_gpu(
+                dispatch_bidirectional_attention_gpu(
                     dev,
                     &jq,
                     &jk,
@@ -984,10 +984,13 @@ impl GpuFlux3KleinDitModel {
                     &j_attn,
                     total_len,
                     total_len,
+                    0,
                     cfg.num_heads,
                     cfg.num_heads,
                     cfg.head_dim,
                     scale,
+                    DiffusionAttentionMode::from_env(),
+                    None,
                 );
 
                 split_rows_gpu(dev, &j_attn, &tq, &iq, txt_len, img_len, d);
@@ -1132,7 +1135,7 @@ impl GpuFlux3KleinDitModel {
                     cfg.head_dim,
                     eps,
                 );
-                bidirectional_attention_gpu(
+                dispatch_bidirectional_attention_gpu(
                     dev,
                     &jq,
                     &jk,
@@ -1140,10 +1143,13 @@ impl GpuFlux3KleinDitModel {
                     &j_attn,
                     total_len,
                     total_len,
+                    0,
                     cfg.num_heads,
                     cfg.num_heads,
                     cfg.head_dim,
                     scale,
+                    DiffusionAttentionMode::from_env(),
+                    None,
                 );
                 sblk.attn_out
                     .forward(dev, &j_attn, &j_proj, &gemm, total_len);

@@ -785,7 +785,7 @@ impl GpuKrea2TurboDitModel {
                 cfg.head_dim,
                 eps,
             );
-            bidirectional_attention_gpu(
+            dispatch_bidirectional_attention_gpu(
                 dev,
                 &tq_n,
                 &tk_n,
@@ -793,10 +793,13 @@ impl GpuKrea2TurboDitModel {
                 &t_attn,
                 txt_len,
                 txt_len,
+                0,
                 cfg.txt_num_heads,
                 cfg.txt_num_heads,
                 cfg.head_dim,
                 scale,
+                DiffusionAttentionMode::from_env(),
+                None,
             );
             sigmoid_mul_chunked(dev, &t_attn, &tg, &t_gated, txt_len * td);
             if !crate::models::npu_bridge::try_diffusion_gpu_linear_npu(
@@ -979,7 +982,7 @@ impl GpuKrea2TurboDitModel {
                     eps,
                 );
 
-                bidirectional_attention_gpu(
+                dispatch_bidirectional_attention_gpu(
                     dev,
                     &q,
                     &k,
@@ -987,10 +990,13 @@ impl GpuKrea2TurboDitModel {
                     &attn,
                     total_len,
                     total_len,
+                    0,
                     cfg.num_q_heads,
                     cfg.num_kv_heads,
                     cfg.head_dim,
                     scale,
+                    DiffusionAttentionMode::from_env(),
+                    None,
                 );
                 sigmoid_mul_chunked(dev, &attn, &ag, &attn_gated, total_len * d);
                 blk.wo

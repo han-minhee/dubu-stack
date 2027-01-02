@@ -28,11 +28,16 @@ pub mod minimax_h3_ops;
 pub mod minimax_h3_vae;
 pub mod ops;
 pub mod radial_attn;
+pub mod sol_attn2;
 pub mod teacache;
 
 pub use radial_attn::{
     RadialAttnConfig, RadialAttnMask, RadialAttnSparseMask, RadialBlockSchedule, RadialBlockSpan,
     plan_radial_block_schedule, radial_bidirectional_attention_cpu,
+};
+pub use sol_attn2::{
+    DiffusionAttentionMode, SolAttn2Config, SolAttn2QuantMode, SolAttn2Stats,
+    dispatch_bidirectional_attention_gpu, sol_attn2_attention_cpu,
 };
 
 use anyhow::{Result, ensure};

@@ -15,9 +15,9 @@ use anyhow::{Result, ensure};
 
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuRadialSchedule, GpuWeightFormat, add_inplace_gpu,
-    bidirectional_attention_gpu, concat_rows_gpu, copy_gpu, radial_bidirectional_attention_gpu,
-    read_gguf_f32_vec, read_safetensors_header, read_st_f32, rms_norm_3d_rope_inplace_gpu,
-    rms_norm_modulate_gpu, split_gate_up_swiglu_gpu, split_qkv_gpu, upload_rope_coords_3d,
+    bidirectional_attention_gpu, concat_rows_gpu, copy_gpu, read_gguf_f32_vec,
+    read_safetensors_header, read_st_f32, rms_norm_3d_rope_inplace_gpu, rms_norm_modulate_gpu,
+    split_gate_up_swiglu_gpu, split_qkv_gpu, upload_rope_coords_3d,
 };
 use crate::models::diffusion::minimax_h3::{MiniMaxH3ConditioningPlan, MiniMaxH3DitConfig};
 use crate::models::diffusion::minimax_h3_ops::{
@@ -26,6 +26,9 @@ use crate::models::diffusion::minimax_h3_ops::{
 };
 use crate::models::diffusion::minimax_h3_vae::{
     MiniMaxH3ImageVaeWeights, MiniMaxH3VaeBlockWeights, MiniMaxH3VaeConfig,
+};
+use crate::models::diffusion::sol_attn2::{
+    DiffusionAttentionMode, dispatch_bidirectional_attention_gpu,
 };
 use crate::models::diffusion::teacache::{
     TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,

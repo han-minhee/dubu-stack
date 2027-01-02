@@ -22,13 +22,15 @@ use serde::{Deserialize, Serialize};
 use crate::models::diffusion::RectifiedFlowSchedule;
 use crate::models::diffusion::gpu_ops::{
     GpuGemmScratch, GpuLinear, GpuWeightFormat, StTensorMeta, apply_rotary_tables_cpu,
-    bidirectional_attention_gpu, build_joint_2d_rope_tables, concat_rows_gpu,
-    dequant_gguf_matrix_f32, forward_shared_input, layer_norm_dual_stream_modulate_gpu,
-    read_gguf_f32_vec, read_safetensors_header, read_st_f32, residual_dual_stream_gated_add_gpu,
-    rms_norm_rotary_tables_inplace_gpu, sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu,
-    split_rows_gpu,
+    build_joint_2d_rope_tables, concat_rows_gpu, dequant_gguf_matrix_f32, forward_shared_input,
+    layer_norm_dual_stream_modulate_gpu, read_gguf_f32_vec, read_safetensors_header, read_st_f32,
+    residual_dual_stream_gated_add_gpu, rms_norm_rotary_tables_inplace_gpu,
+    sinusoidal_timestep_embedding, split_gate_up_swiglu_gpu, split_rows_gpu,
 };
 use crate::models::diffusion::ops::{LinearLayer, rms_norm, single_stream_attention, swiglu_mlp};
+use crate::models::diffusion::sol_attn2::{
+    DiffusionAttentionMode, dispatch_bidirectional_attention_gpu,
+};
 use crate::models::diffusion::teacache::{
     TaylorSeerConfig, TaylorSeerStats, TeaCacheConfig, TeaCacheDecision, TeaCacheGpuState,
     TeaCacheHostState, TeaCacheStats, resolve_taylorseer_cache,

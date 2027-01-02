@@ -147,37 +147,22 @@ impl GpuMiniMaxH3DitModel {
                 self.rope_inv_freq_len,
                 1e-6,
             );
-            if let Some(sched) = radial {
-                radial_bidirectional_attention_gpu(
-                    dev,
-                    &scratch.q,
-                    &scratch.k,
-                    &scratch.v,
-                    &scratch.attn,
-                    seq_len,
-                    seq_len,
-                    prefix_tokens,
-                    cfg.num_heads,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                    scale,
-                    sched,
-                );
-            } else {
-                bidirectional_attention_gpu(
-                    dev,
-                    &scratch.q,
-                    &scratch.k,
-                    &scratch.v,
-                    &scratch.attn,
-                    seq_len,
-                    seq_len,
-                    cfg.num_heads,
-                    cfg.num_heads,
-                    cfg.head_dim,
-                    scale,
-                );
-            }
+            dispatch_bidirectional_attention_gpu(
+                dev,
+                &scratch.q,
+                &scratch.k,
+                &scratch.v,
+                &scratch.attn,
+                seq_len,
+                seq_len,
+                prefix_tokens,
+                cfg.num_heads,
+                cfg.num_heads,
+                cfg.head_dim,
+                scale,
+                DiffusionAttentionMode::from_env(),
+                radial,
+            );
         } else {
             norm::rms_norm(
                 dev,
@@ -197,7 +182,7 @@ impl GpuMiniMaxH3DitModel {
                 cfg.head_dim,
                 1e-6,
             );
-            bidirectional_attention_gpu(
+            dispatch_bidirectional_attention_gpu(
                 dev,
                 &scratch.q_normed,
                 &scratch.k_normed,
@@ -205,10 +190,13 @@ impl GpuMiniMaxH3DitModel {
                 &scratch.attn,
                 seq_len,
                 seq_len,
+                0,
                 cfg.num_heads,
                 cfg.num_heads,
                 cfg.head_dim,
                 scale,
+                DiffusionAttentionMode::from_env(),
+                None,
             );
         }
 
