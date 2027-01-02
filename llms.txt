@@ -53,7 +53,7 @@ Use `dubu::{Model, ModelBuilder}` for inference and `dubu_server::router` for em
 | 1 | `dubu-tokenizer` | Host-only byte-level BPE and SentencePiece tokenizer with chat templates |
 | 1 | `dubu-catalog` | Host-only model/profile catalog verification, Hub pulls, hardware fit, and lock handling |
 | 1 | `dubu-kernels` | CubeCL GPU/CPU kernels (GEMM/GEMV, attention, RoPE, MoE, norms, quant) |
-| 2 | `dubu-dist` | Distributed TP/PP transport (`auto`, `usb4-ip`, `usb4-rdma`) and HIPRTC RDMA exchange |
+| 2 | `dubu-dist` | Distributed TP/PP transport (`auto`, `usb4-ip`, `usb4-rdma`, `windows-nd2`) and HIPRTC RDMA exchange |
 | 2 | `dubu-kv` | Paged KV cache (`f16`, `q8`, `q4`, `k4v3`, `k4v2`) and compaction |
 | 2 | `dubu-npu` | NPU probe, calibration, and hybrid prefill/draft backends |
 | 3 | `dubu-models` | Transformer & diffusion architectures, loaders, LoRA/Heretic hooks, `models::registry` |

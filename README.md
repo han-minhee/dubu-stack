@@ -89,7 +89,7 @@ curl http://127.0.0.1:13828/v1/models
 | Snapdragon X Series | Windows Arm64 | WGPU · Hexagon V81 |
 | Snapdragon 8 Elite | Android (`aarch64`) | WGPU, Vulkan ([cross-build](docs/engine/android.md)) |
 | Intel GPU | Windows / Linux | WGPU, Vulkan · Intel NPU 5000 |
-| Multi-node Cluster | Linux / macOS / Windows | `usb4-rdma`, `usb4-ip`, TCP |
+| Multi-node Cluster | Linux / macOS / Windows | `usb4-rdma`, `windows-nd2`, `usb4-ip`, TCP |
 
 Run `dubu doctor` to inspect devices, `dubu bench hardware autotune --save-calibration` to persist v3 calibration, or load custom accelerators via `DUBU_ACCEL_ABI_V1`. See [Tested systems](docs/systems.md) and [Device matrix](docs/engine/device-matrix.md).
 
@@ -102,7 +102,7 @@ Profiles (`20gb`–`480gb`) cover Qwen4, Gemma 4, Muse Glimmer, NemoChonk, Ling-
 | Area | Guides |
 | --- | --- |
 | Getting started | [Install & setup](docs/setup.md) · [Why dubu-stack](docs/why-dubu.md) · [Serve models](docs/serving.md) · [Quantization](docs/quantization.md) · [Formats](docs/formats.md) |
-| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
+| Deployment & scaling | [Deploy appliance](docs/deployment.md) · [Multi-node USB4](docs/usb4.md) · [Windows USB4 RDMA](docs/windows-usb4-rdma.md) · [usb4-rdma docs](https://han-minhee.github.io/usb4-rdma/) · [Media & audio](docs/media/pipeline.md) |
 | Architecture & hardware | [Tested systems](docs/systems.md) · [Architecture](docs/architecture.md) · [Extending](docs/extending.md) · [Stack configuration](docs/engine/configuration.md) · [Device matrix](docs/engine/device-matrix.md) · [NPU offloading](docs/engine/npu.md) · [Android (Snapdragon 8)](docs/engine/android.md) |
 | Project & crates | [Crates](crates/README.md) · [Benchmarks](benchmarks/README.md) · [dubu-kimchi](https://github.com/han-minhee/dubu-kimchi) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md) · [Citation](#citation) · [License](#license) |
 

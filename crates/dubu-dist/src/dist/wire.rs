@@ -4,7 +4,7 @@ use crate::dist::types::{
 };
 #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
 use crate::dist::usb4;
-use crate::dist::{hybrid, tcp};
+use crate::dist::{hybrid, nd2, tcp};
 use std::sync::Arc;
 
 /// Compute `(half_cap, slot_cap)` non-overlapping ping-pong RDMA receive layout for `world_size` ranks.
@@ -276,12 +276,36 @@ pub fn init_comm_with_capability(
     }
     match cfg.transport {
         TransportKind::Auto => {
+            #[cfg(target_os = "windows")]
+            if nd2::probe_nd2().available
+                && let Ok(comm) = nd2::Nd2Comm::connect_with_capability(
+                    cfg.rank,
+                    cfg.world_size,
+                    &cfg.bootstrap_addr,
+                    cfg.usb4_addr.as_deref(),
+                    cfg.wire_dtype,
+                    local_cap.clone(),
+                )
+            {
+                return Ok(Some(Arc::new(comm)));
+            }
             let comm = hybrid::HybridComm::connect_with_usb4_addr(
                 cfg.rank,
                 cfg.world_size,
                 cfg.usb4_socket.as_deref(),
                 cfg.usb4_addr.as_deref(),
                 &cfg.bootstrap_addr,
+                cfg.wire_dtype,
+                local_cap,
+            )?;
+            Ok(Some(Arc::new(comm)))
+        }
+        TransportKind::WindowsNd2 => {
+            let comm = nd2::Nd2Comm::connect_with_capability(
+                cfg.rank,
+                cfg.world_size,
+                &cfg.bootstrap_addr,
+                cfg.usb4_addr.as_deref(),
                 cfg.wire_dtype,
                 local_cap,
             )?;
@@ -318,6 +342,18 @@ pub fn init_comm_with_capability(
             Ok(Some(Arc::new(comm)))
         }
         TransportKind::Usb4 => {
+            #[cfg(target_os = "windows")]
+            if nd2::probe_nd2().available {
+                let comm = nd2::Nd2Comm::connect_with_capability(
+                    cfg.rank,
+                    cfg.world_size,
+                    &cfg.bootstrap_addr,
+                    cfg.usb4_addr.as_deref(),
+                    cfg.wire_dtype,
+                    local_cap,
+                )?;
+                return Ok(Some(Arc::new(comm)));
+            }
             #[cfg(all(target_os = "linux", feature = "usb4-rdma"))]
             {
                 let sock = cfg

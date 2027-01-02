@@ -18,6 +18,7 @@ pub(crate) async fn cmd_cluster_status(
 ) -> Result<()> {
     let cfg = info::profile_config(config, sets)?;
     let usb4_ifaces = dubu_dist::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
+    let windows_nd2 = dubu_dist::dist::nd2::probe_nd2();
     let (url, server) = match configured_client(url_override, config, sets) {
         Ok((u, client)) => (u, client.fetch_status().await),
         Err(err) => (
@@ -42,6 +43,7 @@ pub(crate) async fn cmd_cluster_status(
                 "usb4_socket": cfg.cluster.usb4_socket,
             },
             "usb4_links": usb4_ifaces,
+            "windows_nd2": windows_nd2,
             "server": {
                 "url": url,
                 "reachable": server.reachable,
@@ -86,7 +88,7 @@ pub(crate) async fn cmd_cluster_status(
     }
     print!("{}", output::render_section("Cluster", &cluster_fields));
 
-    let link_fields: Vec<(String, String)> = if usb4_ifaces.is_empty() {
+    let mut link_fields: Vec<(String, String)> = if usb4_ifaces.is_empty() {
         vec![(
             "USB4/TB".to_owned(),
             "no link-local links detected".to_owned(),
@@ -106,6 +108,26 @@ pub(crate) async fn cmd_cluster_status(
             })
             .collect()
     };
+    if cfg!(target_os = "windows") || windows_nd2.available {
+        link_fields.push((
+            "Windows NDv2".to_owned(),
+            if windows_nd2.available {
+                format!(
+                    "ready ({} addr(s): {:?})",
+                    windows_nd2.adapter_addresses.len(),
+                    windows_nd2.adapter_addresses
+                )
+            } else {
+                format!(
+                    "unavailable ({})",
+                    windows_nd2
+                        .reason
+                        .as_deref()
+                        .unwrap_or("ndprov.dll not loaded")
+                )
+            },
+        ));
+    }
     let link_refs: Vec<(&str, String)> = link_fields
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))

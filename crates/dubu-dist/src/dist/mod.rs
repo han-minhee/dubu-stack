@@ -16,6 +16,7 @@ pub mod hetero;
 pub mod hiprtc;
 pub mod hybrid;
 pub mod inproc;
+pub mod nd2;
 pub mod net;
 pub mod pd_disagg;
 pub mod tcp;

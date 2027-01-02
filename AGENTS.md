@@ -2,7 +2,7 @@
 
 Pure-Rust monorepo for `dubu-stack` — topology-aware, multi-tier AI inference built for Strix Halo, Mac, and iGPUs with a unified backend for all hardware and ComfyUI media serving.
 
-- Start with [llms.txt](llms.txt) and read the owning crate or guide (`docs/architecture.md`, `docs/extending.md`, `docs/engine/`, `docs/media/`).
+- Start with [llms.txt](llms.txt) and read the owning crate or guide (`docs/architecture.md`, `docs/extending.md`, `docs/engine/`, `docs/media/`, `docs/windows-usb4-rdma.md`).
 - Keep `dubu-stack` pure Rust (`Cargo.toml` 7-layer workspace); do not add Python packages or re-introduce a `llama.cpp` runtime fork (`llama.cpp` is benchmark-only under `benchmarks/external/llama-cpp/`, `usb4-rdma` stays in its separate repo, Heretic abliteration lives in `dubu-jjigae`, macro LLM evals/ingest live in `dubu-elastic`, and the unified WebUI lives in `dubu-kimchi`).
 - Preserve the strict DAG across workspace crates (Layer 0 `dubu-core` has zero CubeCL dependency; `dubu-tokenizer` and `dubu-catalog` are host-only; `dubu` is a thin SDK facade without `_tooling` or `_server` internal re-exports). See [docs/extending.md](docs/extending.md) for extension registries (`OptimizationRegistry`, `ModelFamilyRegistry`).
 - Use size-only model/profile names (`20gb`, `28gb`, `42gb`, `56gb`, `84gb`, `100gb`, `180gb`, `200gb-2node`, `400gb-4node`, `480gb`; `dubu quantize --size <SIZE>`) and let `ComputePlan` and `ExecutionRecipe` (`engine.recipe` / `--recipe <name>` / `[recipes.<name>]`; `auto` selects the best built-in recipe or falls back to `universal`) adapt graphs, kernel paths, sync cadence, microbatch caps, tensor chunking, and KV step-down per host.

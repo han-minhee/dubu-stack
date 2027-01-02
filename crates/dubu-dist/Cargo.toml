@@ -47,6 +47,7 @@ tracing = { workspace = true, optional = true }
 uuid.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+libloading = "0.8"
 windows-sys.workspace = true
 
 [target.'cfg(unix)'.dependencies]

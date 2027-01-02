@@ -1,6 +1,6 @@
 # Multi-node USB4
 
-Split one model across machines linked by USB4 or Thunderbolt using **`usb4-ip`** (Windows/macOS/Linux) or **`usb4-rdma`** (Linux, lower latency).
+Split one model across machines linked by USB4 or Thunderbolt using **`usb4-ip`** (Windows/macOS/Linux), **`windows-nd2`** (Windows 11 [`windows-usb4-rdma`](windows-usb4-rdma.md)), or **`usb4-rdma`** (Linux, lower latency).
 
 ## Mixed OS (`usb4-ip`)
 

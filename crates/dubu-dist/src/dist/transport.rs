@@ -137,6 +137,11 @@ impl RdmaTransportDescriptor {
         )
     }
 
+    /// Windows 11 `microsoft/windows-usb4-rdma` NDv2 (`ndprov.dll`) descriptor.
+    pub fn windows_nd2_40g(multi_rail_count: u8) -> Self {
+        Self::classify(40.0, 40.0, false, true, true, multi_rail_count, 0, 18.0)
+    }
+
     pub fn usb4_v2_80g(zero_copy_dmabuf: bool, verbs_rdma: bool, multi_rail_count: u8) -> Self {
         Self::classify(
             80.0,

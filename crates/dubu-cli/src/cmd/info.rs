@@ -967,6 +967,7 @@ pub(crate) fn build_hardware_sections(
     sections.push(("NPU".to_owned(), npu_fields));
 
     let usb4_ifaces = dubu_dist::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
+    let windows_nd2 = dubu_dist::dist::nd2::probe_nd2();
     let mut net_fields = vec![(
         "Host".to_owned(),
         format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -986,6 +987,34 @@ pub(crate) fn build_hardware_sections(
                     iface.link_speed_gbps
                 ),
             ));
+        }
+    }
+    if cfg!(target_os = "windows") || windows_nd2.available {
+        net_fields.push((
+            "Windows NDv2".to_owned(),
+            if windows_nd2.available {
+                format!(
+                    "ready ({} addr(s): {:?})",
+                    windows_nd2.adapter_addresses.len(),
+                    windows_nd2.adapter_addresses
+                )
+            } else {
+                format!(
+                    "unavailable ({})",
+                    windows_nd2
+                        .reason
+                        .as_deref()
+                        .unwrap_or("ndprov.dll not loaded")
+                )
+            },
+        ));
+        for w in &windows_nd2.analysis.warnings {
+            net_fields.push(("NDv2 warning".to_owned(), w.clone()));
+        }
+        if !windows_nd2.available {
+            for h in &windows_nd2.hints {
+                net_fields.push(("NDv2 tip".to_owned(), h.clone()));
+            }
         }
     }
     sections.push(("Cluster & USB4".to_owned(), net_fields));
@@ -1166,6 +1195,7 @@ pub(crate) async fn cmd_doctor(
         }
     };
     let usb4_ifaces = dubu_dist::dist::net::discover_usb4_interfaces_with_override(usb4_addr);
+    let windows_nd2 = dubu_dist::dist::nd2::probe_nd2();
     let mut host_graph = dev
         .map(Device::resource_graph)
         .unwrap_or_else(dubu_core::topo::discover_host_graph);
@@ -1246,6 +1276,7 @@ pub(crate) async fn cmd_doctor(
             "npu_deps": npu_deps,
             "stack_deps": stack_deps,
             "usb4_links": usb4_ifaces,
+            "windows_nd2": windows_nd2,
             "workspace": {
                 "home_dir": paths.home_dir,
                 "config_path": resolved_cfg_path,

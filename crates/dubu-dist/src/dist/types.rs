@@ -51,14 +51,16 @@ impl ParallelMode {
 pub enum TransportKind {
     #[default]
     Usb4Rdma,
-    /// Cross-OS USB4 transport: prefers `usb4-rdma` on Linux when configured, else `usb4-ip`
-    /// (Windows USB4NET / macOS Thunderbolt Bridge / Linux thunderbolt-net).
+    /// Windows 11 `microsoft/windows-usb4-rdma` NDv2 (`ndprov.dll`) two-sided RDMA.
+    WindowsNd2,
+    /// Cross-OS USB4 transport: prefers `usb4-rdma` on Linux (or `windows-nd2` on Windows)
+    /// when configured/detected, else `usb4-ip` (Windows USB4NET / macOS Thunderbolt Bridge / Linux thunderbolt-net).
     Usb4,
     /// Direct USB4 / Thunderbolt IP transport (Windows USB4NET, macOS Thunderbolt Bridge, Linux).
     Usb4Ip,
     Tcp,
     InProcess,
-    /// Automatically bridge Linux `usb4-rdma` links with USB4-IP / TCP across heterogeneous OS/HW nodes.
+    /// Automatically bridge Linux `usb4-rdma` / Windows NDv2 links with USB4-IP / TCP across heterogeneous nodes.
     Auto,
 }
 
@@ -67,12 +69,13 @@ impl TransportKind {
         match s.to_ascii_lowercase().as_str() {
             "auto" | "hybrid" => Ok(Self::Auto),
             "usb4" => Ok(Self::Usb4),
+            "nd2" | "windows-nd2" | "usb4-nd2" | "networkdirect" => Ok(Self::WindowsNd2),
             "usb4-ip" | "usb4net" | "thunderbolt" | "tb-ip" => Ok(Self::Usb4Ip),
             "usb4-rdma" | "rdma" => Ok(Self::Usb4Rdma),
             "tcp" | "eth" | "ethernet" => Ok(Self::Tcp),
             "inproc" | "in-process" => Ok(Self::InProcess),
             other => Err(DistError::InvalidArg(format!(
-                "unknown transport '{other}' (expected auto, usb4, usb4-ip, usb4-rdma, tcp, or inproc)"
+                "unknown transport '{other}' (expected auto, usb4, nd2, usb4-ip, usb4-rdma, tcp, or inproc)"
             ))),
         }
     }
@@ -80,6 +83,7 @@ impl TransportKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::WindowsNd2 => "windows-nd2",
             Self::Usb4 => "usb4",
             Self::Usb4Ip => "usb4-ip",
             Self::Usb4Rdma => "usb4-rdma",

@@ -23,7 +23,7 @@ pub const COARSE_OBJ_TAG_BASE: u64 = 0xD0B0_0000_0000_0000;
 
 fn transport_mechanism_for_name(name: &str) -> TransferMechanism {
     match name {
-        "usb4-rdma" | "rdma" => TransferMechanism::Usb4Rdma,
+        "usb4-rdma" | "rdma" | "windows-nd2" | "nd2" => TransferMechanism::Usb4Rdma,
         "usb4-ip" | "usb4" => TransferMechanism::Usb4Ip,
         "roce" => TransferMechanism::Roce,
         _ => TransferMechanism::Tcp,
