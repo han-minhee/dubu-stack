@@ -17,10 +17,10 @@ pub(super) struct DoorbellHost {
     pub(super) seq: AtomicU64,
     pub(super) out_fmt: AtomicU32,
     pub(super) out_bytes: AtomicU32,
-    _pad2: u64,
+    pub(super) _pad2: u64,
     pub(super) wg_err: [f32; 64],
     pub(super) wg_x: [f32; 64],
-    _rest: [u64; 444],
+    pub(super) _rest: [u64; 444],
 }
 
 const _: () = assert!(std::mem::size_of::<DoorbellHost>() == 4096);

@@ -368,7 +368,7 @@ fn dq4_supertile_impl(
                 let _ = dev.sync();
             }
             let t_r = Instant::now();
-            super::router::launch_moe_reduce_slots_with_shared(
+            super::super::router::launch_moe_reduce_slots_with_shared(
                 dev, slot_out, top_w, out, out, batch, h, k_used, false,
             );
             if subprof {
@@ -421,7 +421,7 @@ fn dq4_supertile_impl(
             return false;
         }
     } else {
-        super::moe_stage1_uprog24_with_tiles(
+        super::super::moe_stage1_uprog24_with_tiles(
             dev,
             gate_hi,
             gate_lo,
@@ -486,7 +486,7 @@ fn dq4_supertile_impl(
         }
         stage2_ms = t_s2.elapsed().as_secs_f64() * 1e3;
         let t_r = Instant::now();
-        super::router::launch_moe_reduce_slots_with_shared(
+        super::super::router::launch_moe_reduce_slots_with_shared(
             dev, slot_out, top_w, out, out, batch, h, k_used, false,
         );
         if subprof {
@@ -495,7 +495,7 @@ fn dq4_supertile_impl(
         reduce_ms = t_r.elapsed().as_secs_f64() * 1e3;
     } else {
         let t_s2 = Instant::now();
-        super::moe_stage2_uprog24_with_tiles(
+        super::super::moe_stage2_uprog24_with_tiles(
             dev,
             down_hi,
             down_lo,

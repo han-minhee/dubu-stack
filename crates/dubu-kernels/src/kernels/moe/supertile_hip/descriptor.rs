@@ -13,9 +13,9 @@ pub const SUPERTILE_DESCRIPTOR_SLOTS: usize = 32;
 pub const LEGACY_DESCRIPTOR_WORDS: usize = 34;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-const SUPER_META_STRIDE: usize = SUPERTILE_DESCRIPTOR_WORDS;
+pub(super) const SUPER_META_STRIDE: usize = SUPERTILE_DESCRIPTOR_WORDS;
 #[cfg(all(feature = "hip", target_os = "linux"))]
-const LEGACY_META_STRIDE: usize = LEGACY_DESCRIPTOR_WORDS;
+pub(super) const LEGACY_META_STRIDE: usize = LEGACY_DESCRIPTOR_WORDS;
 
 /// Valid `n_first` swizzle choices for MALL-aware tile coordinate ordering.
 #[allow(dead_code)]

@@ -296,7 +296,7 @@ fn nemochonk_dq3_dq4_supertile_impl(
         if !launch_stage2(slot_out, false) {
             return false;
         }
-        super::router::launch_moe_reduce_slots_with_shared(
+        super::super::router::launch_moe_reduce_slots_with_shared(
             dev, slot_out, top_w, out, out, batch, h, k_used, false,
         );
         true

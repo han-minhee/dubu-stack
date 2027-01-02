@@ -4,9 +4,9 @@ use super::arch::{HipArchCapabilities, is_rdna_wmma_kernel_name};
 use super::cache::load_or_compile_hsaco;
 use super::doorbell::{DoorbellHost, UmaDoorbell};
 use super::ffi::{
-    HIP_EVENT_DISABLE_TIMING, HIP_HOST_REGISTER_MAPPED, HIP_MEMCPY_DEVICE_TO_HOST,
-    HIP_MEMCPY_HOST_TO_DEVICE, HIP_SUCCESS, HipApi, HipDevicePtr, HipEvent, HipFunction, HipModule,
-    HipStream,
+    HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_REGISTER_MAPPED,
+    HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE, HIP_SUCCESS, HipApi, HipDevicePtr,
+    HipEvent, HipFunction, HipModule, HipStream,
 };
 use super::{ffi, kernels};
 use crate::kernels::backend::{Device, GpuBuffer};
@@ -132,17 +132,17 @@ impl HiprtcRuntime {
     }
 
     #[inline]
-    fn has_wmma(&self) -> bool {
+    pub(super) fn has_wmma(&self) -> bool {
         self.is_gfx11 || self.is_gfx12
     }
 
     #[inline]
-    fn has_wmma_i8(&self) -> bool {
+    pub(super) fn has_wmma_i8(&self) -> bool {
         self.is_gfx11 || self.is_gfx12
     }
 
     #[inline]
-    fn has_mfma(&self) -> bool {
+    pub(super) fn has_mfma(&self) -> bool {
         self.is_cdna
     }
 

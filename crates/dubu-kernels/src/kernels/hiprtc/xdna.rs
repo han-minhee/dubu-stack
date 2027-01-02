@@ -7,7 +7,7 @@ use super::ffi::{
 };
 use super::runtime::{enqueue_noscratch, hiprtc_err, runtime};
 use crate::kernels::backend::{Device, GpuBuffer};
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 
 struct XdnaAuxStream {

@@ -75,3 +75,34 @@ pub use moe::{
 };
 pub use runtime::*;
 pub use xdna::*;
+
+// Re-export shared types/constants imported via `use super::*;` across hiprtc submodules.
+#[allow(unused_imports)]
+use crate::kernels::backend::{Device, GpuBuffer};
+#[allow(unused_imports)]
+use cache::load_or_compile_hsaco;
+#[cfg(test)]
+#[allow(unused_imports)]
+use cache::{
+    evict_hsaco_cache_lru, hsaco_cache_key, hsaco_cache_path, read_hsaco_cache, write_hsaco_cache,
+};
+#[allow(unused_imports)]
+use cubecl::hip::compute::HipServer;
+#[allow(unused_imports)]
+use cubecl::server::{Handle, ServerError};
+#[allow(unused_imports)]
+use ffi::{
+    HIP_ERROR_NOT_READY, HIP_EVENT_DISABLE_TIMING, HIP_HOST_REGISTER_MAPPED,
+    HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE, HIP_STREAM_NON_BLOCKING, HIP_SUCCESS,
+    HipApi, HipDevicePtr, HipEvent, HipFunction, HipModule, HipStream,
+};
+#[allow(unused_imports)]
+use std::collections::HashMap;
+#[allow(unused_imports)]
+use std::ffi::{CString, c_int, c_uint, c_void};
+#[allow(unused_imports)]
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[allow(unused_imports)]
+use std::sync::{Arc, Mutex, OnceLock};
+#[allow(unused_imports)]
+use std::time::{Duration, Instant};
