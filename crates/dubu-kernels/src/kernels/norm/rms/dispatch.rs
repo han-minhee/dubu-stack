@@ -9,18 +9,23 @@ pub fn rms_norm(
     cols: usize,
     eps: f32,
 ) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
     if crate::kernels::metal::metal_rms_norm_vec4(dev, x, weight, out, rows, cols, eps) {
         return;
     }
     let cube_dim = dev.cube_dim_1d(256);
+    let (cx, cy) = grid_2d_rows(rows);
     unsafe {
         rms_norm_kernel::launch_unchecked(
             &dev.client,
-            CubeCount::Static(rows as u32, 1, 1),
+            CubeCount::Static(cx, cy, 1),
             CubeDim::new_1d(cube_dim),
             x.as_arg(),
             weight.as_arg(),
             out.as_arg(),
+            rows as u32,
             cols as u32,
             eps,
         );

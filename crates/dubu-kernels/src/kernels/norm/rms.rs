@@ -30,9 +30,31 @@ pub use fwht_q8_1::fused_add_comm_bf16_rms_norm_fwht_q8_1;
 pub use fwht_q8_1::fused_add_rms_norm_fwht_q8_1;
 pub use fwht_q8_1::rms_norm_fwht_q8_1;
 
+/// Fold a 1D row count into a `(cx, cy)` workgroup grid respecting the `65535` per-dimension limit.
+pub(super) fn grid_2d_rows(rows: usize) -> (u32, u32) {
+    let r = rows.max(1) as u64;
+    let cx = r.min(65535);
+    let cy = r.div_ceil(cx);
+    assert!(
+        cy <= 65535,
+        "row grid overflow: rows={rows} yields ({cx}, {cy}) > 65535x65535"
+    );
+    (cx as u32, cy as u32)
+}
+
 #[cube(launch_unchecked)]
-pub(super) fn rms_norm_kernel(x: &[f32], weight: &[f32], out: &mut [f32], cols: u32, eps: f32) {
-    let row = CUBE_POS_X as usize;
+pub(super) fn rms_norm_kernel(
+    x: &[f32],
+    weight: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    cols: u32,
+    eps: f32,
+) {
+    let row = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if row >= (rows as usize) {
+        return;
+    }
     let tid = UNIT_POS_X as usize;
     let cube_dim = CUBE_DIM_X as usize;
     let cols_usize = cols as usize;
@@ -714,5 +736,32 @@ pub(super) fn fused_post_add_scale_pre_rms_norm_q8_1_kernel(
             x_q8_qs[(row * blocks_per_row + b) * 8usize + blk_lane] = packed;
         }
         sync_cube();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_2d_rows;
+
+    #[test]
+    fn grid_2d_rows_folds_over_65535_limit() {
+        for rows in [1usize, 1280, 65_535, 65_536, 71_680, 243_712] {
+            let (cx, cy) = grid_2d_rows(rows);
+            assert!(
+                (1..=65_535).contains(&cx),
+                "cx out of range for rows={rows}"
+            );
+            assert!(
+                (1..=65_535).contains(&cy),
+                "cy out of range for rows={rows}"
+            );
+            assert!(
+                (cx as usize) * (cy as usize) >= rows,
+                "grid ({cx}, {cy}) too small for rows={rows}"
+            );
+        }
+        assert_eq!(grid_2d_rows(65_535), (65_535, 1));
+        assert_eq!(grid_2d_rows(71_680), (65_535, 2));
+        assert_eq!(grid_2d_rows(243_712), (65_535, 4));
     }
 }
