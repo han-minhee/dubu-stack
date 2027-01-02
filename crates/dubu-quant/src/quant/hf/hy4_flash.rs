@@ -14,6 +14,7 @@ use super::super::*;
 use super::append_planes_to_rank;
 
 pub(in crate::quant) fn quantize_hf_hy4_flash(
+    qctx: &QuantContext,
     st: &mut SafeTensorsSource,
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
@@ -55,6 +56,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
             bail!("token_embd rows {r} not divisible by tp={tp}");
         }
         write_sharded_2d(
+            qctx,
             writers,
             "token_embd.weight",
             r,
@@ -75,6 +77,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
             bail!("lm_head rows {r} not divisible by tp={tp}");
         }
         write_sharded_2d(
+            qctx,
             writers,
             "output.weight",
             r,
@@ -103,6 +106,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
         bail!("expected 2D shape for {hc_head_fn_key}, got {hfn_shape:?}");
     }
     write_sharded_2d(
+        qctx,
         writers,
         "output_hc_fn.weight",
         hfn_shape[0],
@@ -153,6 +157,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 bail!("expected 2D hc_fn for layer {l} {hf_sub}, got {fn_shp:?}");
             }
             write_sharded_2d(
+                qctx,
                 writers,
                 &format!("{bp}.{dubu_sub}_fn.weight"),
                 fn_shp[0],
@@ -242,6 +247,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
 
             let kv_name = format!("{bp}.engram_kv.weight");
             write_sharded_2d(
+                qctx,
                 writers,
                 &kv_name,
                 (hc + 1) * h,
@@ -399,6 +405,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
             let gname = format!("{bp}.{gg_s}.weight");
             maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
             write_sharded_2d(
+                qctx,
                 writers,
                 &gname,
                 rows,
@@ -467,6 +474,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     .and_then(|ha| ha.get_rotated(&kb_name, qk_nope).transpose())
                     .transpose()?;
                 let (kb_pad, kb_planes) = encode_plane_matrix(
+                    qctx,
+                    &kb_name,
                     &k_b_mat,
                     local_nh * kv_lora,
                     qk_nope,
@@ -491,6 +500,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     .and_then(|ha| ha.get_rotated(&vb_name, kv_lora).transpose())
                     .transpose()?;
                 let (vb_pad, vb_planes) = encode_plane_matrix(
+                    qctx,
+                    &vb_name,
                     &v_b_mat,
                     local_nh * v_mla,
                     kv_lora,
@@ -537,7 +548,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead)
                 };
                 write_sharded_2d(
-                    writers, &gname, rows, cols, &mat, dt, None, imatrix, hessians,
+                    qctx, writers, &gname, rows, cols, &mat, dt, None, imatrix, hessians,
                 )?;
             }
             let (_, kn) = st.load_norm_f32_direct(&format!("{ip}.token_key_norm.weight"))?;
@@ -583,6 +594,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 let gname = format!("{bp}.{gg_s}.weight");
                 maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -599,6 +611,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
         } else {
             let (rr, rc, gate_w) = st.load_linear_f32_direct(&format!("{lp}.mlp.gate"))?;
             write_sharded_2d(
+                qctx,
                 writers,
                 &format!("{bp}.ffn_gate_inp.weight"),
                 rr,
@@ -637,6 +650,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 let gname = format!("{bp}.{gg_s}.weight");
                 maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -764,8 +778,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                         };
                     let g_slice = &full_gu[..d_ff * lat];
                     let u_slice = &full_gu[d_ff * lat..];
-                    let b32_g = active_block32_hessian_for(&gate_name, lat);
-                    let b32_u = active_block32_hessian_for(&up_name, lat);
+                    let b32_g = qctx.block32_hessian_for(&gate_name, lat);
+                    let b32_u = qctx.block32_hessian_for(&up_name, lat);
                     for rank in 0..tp {
                         let r0 = rank * shard_rows;
                         let imp_g =
@@ -778,6 +792,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                             .and_then(|ha| ha.get_rotated(&up_name, lat).transpose())
                             .transpose()?;
                         let (gp, g_planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &gate_name,
                             &g_slice[r0 * lat..(r0 + shard_rows) * lat],
                             shard_rows,
                             lat,
@@ -787,6 +803,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                             b32_g.as_ref(),
                         )?;
                         let (up, u_planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &up_name,
                             &u_slice[r0 * lat..(r0 + shard_rows) * lat],
                             shard_rows,
                             lat,
@@ -916,7 +934,7 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     } else {
                         decode_float_bytes(&d_meta.dtype, &p_buf, &d_key)?
                     };
-                    let b32_d = active_block32_hessian_for(&down_name, d_ff);
+                    let b32_d = qctx.block32_hessian_for(&down_name, d_ff);
                     for rank in 0..tp {
                         let c0 = rank * shard_cols;
                         let sub = slice_cols(&full_d, lat, d_ff, c0, shard_cols);
@@ -938,6 +956,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                                 .and_then(|hb| hb.slice_col_blocks(c0, shard_cols))
                         };
                         let (dp, d_planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &down_name,
                             &sub,
                             lat,
                             shard_cols,

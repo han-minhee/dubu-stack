@@ -9,12 +9,11 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+mod budget;
+mod budget_report;
 mod recipe;
 #[cfg(test)]
 mod tests;
-use recipe::*;
-mod budget;
-mod budget_report;
 use budget_report::*;
 pub mod calibrate;
 mod empirical;
@@ -55,6 +54,7 @@ pub use media::{
     MediaQuantReport, MediaTensorStat, analyze_media_safetensors, quantize_media_safetensors,
     resolve_media_output_path,
 };
+pub use recipe::QuantContext;
 pub use recipe::QuantRecipe;
 pub use recipe::ResolvedRecipe;
 
@@ -164,10 +164,6 @@ pub fn run_quantize_with_calibration(
 ) -> Result<()> {
     let recipe = QuantRecipe::parse(&args.recipe)?;
     let is_dynamic_hq = recipe == QuantRecipe::DynamicHq;
-    let _dynamic_hq_guard = DynamicHqGuard::enter(is_dynamic_hq);
-    let _ldlq_guard = BlockLdlqGuard::enter(args.block_ldlq || is_dynamic_hq);
-    let _e2e_qp_guard = E2eQpGuard::enter(args.e2e_qp || args.block_ldlq || is_dynamic_hq);
-    let _gsq_guard = GsqGuard::enter(args.gsq);
     if args.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(args.threads)
@@ -309,7 +305,13 @@ pub fn run_quantize_with_calibration(
     } else {
         None
     };
-    let _block32_hessian_guard = Block32HessianGuard::enter(block32_hessians);
+    let qctx = QuantContext::from_flags(
+        args.block_ldlq,
+        args.e2e_qp,
+        args.gsq,
+        is_dynamic_hq,
+        block32_hessians,
+    );
 
     let mut sensitivity = if let Some(s_path) = &args.sensitivity {
         tracing::info!("loading sensitivity profile from {}", s_path.display());
@@ -427,6 +429,7 @@ pub fn run_quantize_with_calibration(
                 bail!("--lora fold-in is not yet supported for DeepSeekV41 HF checkpoints");
             }
             quantize_hf_deepseek41(
+                &qctx,
                 &mut st,
                 &config,
                 &resolved,
@@ -438,6 +441,7 @@ pub fn run_quantize_with_calibration(
             )?;
         } else if config.arch == ModelArch::Ling3 {
             quantize_hf_ling3(
+                &qctx,
                 &mut st,
                 &config,
                 &resolved,
@@ -449,6 +453,7 @@ pub fn run_quantize_with_calibration(
             )?;
         } else if config.arch == ModelArch::Hy4Flash {
             quantize_hf_hy4_flash(
+                &qctx,
                 &mut st,
                 &config,
                 &resolved,
@@ -462,6 +467,7 @@ pub fn run_quantize_with_calibration(
             )?;
         } else {
             quantize_hf_model(
+                &qctx,
                 &mut st,
                 &config,
                 &resolved,
@@ -475,6 +481,7 @@ pub fn run_quantize_with_calibration(
     } else {
         let gguf = GgufFile::open(&args.input)?;
         quantize_gguf_model(
+            &qctx,
             &gguf,
             &config,
             &resolved,

@@ -9,6 +9,7 @@ use super::super::recipe::*;
 use super::super::*;
 
 pub(in crate::quant) fn quantize_hf_deepseek41(
+    qctx: &QuantContext,
     st: &mut SafeTensorsSource,
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
@@ -34,6 +35,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
             .context("missing DeepSeekV41 embed")?;
         let (r, c, w) = st.load_linear_f32(&emb_base)?;
         write_sharded_2d(
+            qctx,
             writers,
             "token_embd.weight",
             r,
@@ -52,6 +54,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
             .context("missing DeepSeekV41 head")?;
         let (r, c, w) = st.load_linear_f32(&head_base)?;
         write_sharded_2d(
+            qctx,
             writers,
             "output.weight",
             r,
@@ -138,6 +141,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
             let (rows, cols, mat) = st.load_linear_f32(&format!("{lp}.{st_s}"))?;
             let gname = format!("{bp}.{gg_s}.weight");
             write_sharded_2d(
+                qctx,
                 writers,
                 &gname,
                 rows,
@@ -175,8 +179,16 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
                         o_group_rank,
                         woa_c,
                     );
-                    let (padded, planes) =
-                        encode_plane_matrix(sub, o_group_rank, woa_c, dt, None, None)?;
+                    let (padded, planes) = encode_plane_matrix(
+                        qctx,
+                        &gname,
+                        sub,
+                        o_group_rank,
+                        woa_c,
+                        dt,
+                        None,
+                        None,
+                    )?;
                     let refs: Vec<(&str, &[u8])> =
                         planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
                     w.add_tensor(
@@ -204,6 +216,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
                 let (rows, cols, mat) = st.load_linear_f32(&base)?;
                 let gname = format!("{bp}.{gg_s}.weight");
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -236,6 +249,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
             }
             let gname = format!("{bp}.{pfx}_fn.weight");
             write_sharded_2d(
+                qctx,
                 writers,
                 &gname,
                 fn_shape[0],
@@ -313,6 +327,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
             let (r, c, w) = st.load_linear_f32_direct(&eg_wkv)?;
             let gname = format!("{bp}.engram_kv.weight");
             write_sharded_2d(
+                qctx,
                 writers,
                 &gname,
                 r,
@@ -339,6 +354,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
         // MoE router + bias + shared experts + 384 MXFP4 routed experts
         let (rr, rc, gate_w) = st.load_linear_f32(&format!("{lp}.ffn.gate"))?;
         write_sharded_2d(
+            qctx,
             writers,
             &format!("{bp}.ffn_gate_inp.weight"),
             rr,
@@ -364,6 +380,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
                 let (rows, cols, mat) = st.load_linear_f32(&base)?;
                 let gname = format!("{bp}.{gg_s}.weight");
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -393,7 +410,7 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
             for e in 0..config.n_experts {
                 let base = format!("{lp}.ffn.experts.{e}.{st_w}");
                 let (erows, ecols, mat) = st.load_linear_f32(&base)?;
-                let b32_full = active_block32_hessian_for(&gname, ecols);
+                let b32_full = qctx.block32_hessian_for(&gname, ecols);
                 for rank in 0..tp {
                     let (sr, sc, sub, imp, b32_sub) = if axis == 0 {
                         let s = erows / tp;
@@ -419,6 +436,8 @@ pub(in crate::quant) fn quantize_hf_deepseek41(
                         (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp, b32_s)
                     };
                     let (padded, planes) = encode_plane_matrix_with_block32(
+                        qctx,
+                        &gname,
                         &sub,
                         sr,
                         sc,

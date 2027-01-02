@@ -853,7 +853,7 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
     use crate::quant::encode::{
         active_block32_gsq_cfg, block32_cd_polish_cfg, encode_plane_matrix_with_block32,
     };
-    use crate::quant::recipe::{BlockLdlqGuard, DynamicHqGuard, E2eQpGuard, GsqGuard};
+    use crate::quant::recipe::QuantContext;
     use dubu_core::core::block_ldlq::{
         quantize_u2_i8_block32_hessian_ldlq, quantize_u3_sliced_block32_hessian_ldlq,
         quantize_uprog24_block32_hessian_ldlq, quantize_uprog45_block32_hessian_ldlq,
@@ -1051,12 +1051,9 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
     //    polish for DynamicHq DQ4/DQ5/DQ6, full 36-step GSQ for explicit --gsq) and
     //    core::block_ldlq::quantize_*_block32_hessian_ldlq (for non-E2E-QP / non-GSQ BlockLDLQ).
     {
-        let _dyn_guard = DynamicHqGuard::enter(true);
-        let _ldlq_guard = BlockLdlqGuard::enter(true);
-        let _e2e_guard = E2eQpGuard::enter(true);
-        let _gsq_off = GsqGuard::enter(false);
+        let qctx_dyn = QuantContext::from_flags(true, true, false, true, None);
 
-        let sub4_cfg = active_block32_gsq_cfg();
+        let sub4_cfg = active_block32_gsq_cfg(&qctx_dyn);
         assert_eq!(sub4_cfg.steps, 4);
         let q3x_sub4 =
             quantize_uspq3_ldlq_gsq_block32_hessian(&weights, rows, cols, upper, &sub4_cfg)
@@ -1065,6 +1062,8 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
             quantize_u2_i8_64_gsq_block32_hessian(&weights, rows, cols, upper, &sub4_cfg).unwrap();
 
         let (_, p_q3x) = encode_plane_matrix_with_block32(
+            &qctx_dyn,
+            "test.dq3x",
             &weights,
             rows,
             cols,
@@ -1084,6 +1083,8 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
         );
 
         let (_, p_q2_64) = encode_plane_matrix_with_block32(
+            &qctx_dyn,
+            "test.dq2_64",
             &weights,
             rows,
             cols,
@@ -1099,6 +1100,8 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
         );
 
         let (_, p_q4) = encode_plane_matrix_with_block32(
+            &qctx_dyn,
+            "test.dq4",
             &weights,
             rows,
             cols,
@@ -1117,9 +1120,11 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
             bytemuck::cast_slice::<u32, u8>(&q4_cd0.plane_lo)
         );
 
-        let _gsq_on = GsqGuard::enter(true);
-        assert_eq!(active_block32_gsq_cfg().steps, gsq_cfg.steps);
+        let qctx_gsq = QuantContext::from_flags(true, true, true, true, None);
+        assert_eq!(active_block32_gsq_cfg(&qctx_gsq).steps, gsq_cfg.steps);
         let (_, p_q4_gsq) = encode_plane_matrix_with_block32(
+            &qctx_gsq,
+            "test.dq4_gsq",
             &weights,
             rows,
             cols,
@@ -1139,9 +1144,10 @@ fn block32_rotated_hessian_quant_beats_diagonal_on_correlated_activations() {
         );
 
         // Non-DynamicHq, non-GSQ BlockLDLQ dispatches DQ3X to outlier-masked block32_hessian_ldlq.
-        let _dyn_off = DynamicHqGuard::enter(false);
-        let _gsq_off2 = GsqGuard::enter(false);
+        let qctx_ldlq = QuantContext::from_flags(true, true, false, false, None);
         let (_, p_q3x_ldlq) = encode_plane_matrix_with_block32(
+            &qctx_ldlq,
+            "test.dq3x_ldlq",
             &weights,
             rows,
             cols,
@@ -1560,4 +1566,370 @@ fn deepseek_v41_budget_plan_uses_mla_hc_and_indexer_specs() {
     assert!(!keys.contains_key("blk.0.attn_v.weight"));
     assert!(!keys.contains_key("blk.0.attn_output.weight"));
     assert!(!keys.contains_key("blk.1.attn_comp_wkv.weight"));
+}
+
+#[test]
+fn quant_context_concurrent_isolation_is_deterministic() {
+    use crate::quant::encode::encode_plane_matrix_with_block32;
+    use crate::quant::recipe::QuantContext;
+    use std::sync::{Arc, Barrier};
+
+    let (rows, cols) = (8usize, 64usize);
+    let weights: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 17 + 3) as f32) * 0.21).sin() * 0.5)
+        .collect();
+    let imp: Vec<f32> = (0..cols).map(|c| 1.0 + (c as f32) * 0.03).collect();
+
+    let ctx_gsq = QuantContext::from_flags(true, true, true, true, None);
+    let ctx_rtn = QuantContext::from_flags(false, false, false, false, None);
+
+    let ref_gsq = encode_plane_matrix_with_block32(
+        &ctx_gsq,
+        "blk.0.attn_q.weight",
+        &weights,
+        rows,
+        cols,
+        DType::DQ4,
+        Some(&imp),
+        None,
+        None,
+    )
+    .unwrap();
+    let ref_rtn = encode_plane_matrix_with_block32(
+        &ctx_rtn,
+        "blk.0.attn_q.weight",
+        &weights,
+        rows,
+        cols,
+        DType::DQ4,
+        Some(&imp),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_ne!(
+        ref_gsq.1, ref_rtn.1,
+        "opposing QuantContext flags must produce distinct quantized planes"
+    );
+
+    let barrier = Arc::new(Barrier::new(2));
+    let w_a = weights.clone();
+    let i_a = imp.clone();
+    let b_a = Arc::clone(&barrier);
+    let c_a = ctx_gsq.clone();
+    let t_gsq = std::thread::spawn(move || {
+        b_a.wait();
+        (0..3)
+            .map(|_| {
+                encode_plane_matrix_with_block32(
+                    &c_a,
+                    "blk.0.attn_q.weight",
+                    &w_a,
+                    rows,
+                    cols,
+                    DType::DQ4,
+                    Some(&i_a),
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let w_b = weights.clone();
+    let i_b = imp.clone();
+    let b_b = Arc::clone(&barrier);
+    let c_b = ctx_rtn.clone();
+    let t_rtn = std::thread::spawn(move || {
+        b_b.wait();
+        (0..3)
+            .map(|_| {
+                encode_plane_matrix_with_block32(
+                    &c_b,
+                    "blk.0.attn_q.weight",
+                    &w_b,
+                    rows,
+                    cols,
+                    DType::DQ4,
+                    Some(&i_b),
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    });
+
+    for out in t_gsq.join().unwrap() {
+        assert_eq!(out, ref_gsq, "GSQ thread output drifted under concurrency");
+    }
+    for out in t_rtn.join().unwrap() {
+        assert_eq!(out, ref_rtn, "RTN thread output drifted under concurrency");
+    }
+}
+
+#[test]
+fn unified_inventory_matches_budget_and_report_byte_totals_across_arches() {
+    use crate::quant::budget::collect_model_tensor_inventory;
+    use crate::quant::budget_report::summarize_inventory_bytes;
+    use dubu_models::models::config::{
+        DeepSeekV41Config, Ernie55Config, Gemma4Config, Hy4FlashConfig, Inkling2Config,
+        Ling3Config, NemoChonkConfig, Qwen4Config,
+    };
+
+    let base_cfg = |arch: ModelArch, n_experts: usize| ModelConfig {
+        arch,
+        n_layers: 2,
+        hidden_size: 64,
+        intermediate_size: 128,
+        expert_intermediate_size: 64,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 16,
+        vocab_size: 128,
+        max_context_len: 128,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_neox: false,
+        tie_word_embeddings: false,
+        has_qkv_bias: false,
+        has_qk_norm: false,
+        n_experts,
+        n_experts_used: usize::from(n_experts > 0),
+        frontier: FrontierConfig {
+            n_layer_dense_lead: 1,
+            has_shared_expert: true,
+            shared_intermediate_size: 32,
+            ..FrontierConfig::default()
+        },
+    };
+
+    let mut qwen4 = base_cfg(ModelArch::Qwen4, 4);
+    qwen4.frontier.qwen4 = Qwen4Config {
+        hc_mult: 2,
+        hc_low_rank: 64,
+        ssm_k_heads: 2,
+        ssm_v_heads: 4,
+        ssm_d_k: 16,
+        ssm_d_v: 16,
+        ple_layers: vec![1],
+        ple_n_heads: 2,
+        qsa_indexer_heads: 2,
+        qsa_indexer_dim: 16,
+        ..Qwen4Config::default()
+    };
+
+    let mut nemochonk = base_cfg(ModelArch::NemoChonk, 4);
+    nemochonk.frontier.nemochonk = NemoChonkConfig {
+        hc_mult: 2,
+        ssm_n_heads: 4,
+        ssm_d_k: 16,
+        ssm_d_v: 16,
+        ssm_r_steps: 2,
+        ssm_conv_kernel: 4,
+        is_gdp: vec![true, false],
+        indexer_n_heads: 2,
+        indexer_head_dim: 16,
+        layer_ffn_len: vec![64, 0],
+        layer_expert_ffn_len: vec![0, 64],
+        moe_latent_size: 32,
+        ..NemoChonkConfig::default()
+    };
+
+    let muse = base_cfg(ModelArch::MuseGlimmer, 0);
+
+    let mut ds41 = base_cfg(ModelArch::DeepSeekV41, 4);
+    ds41.head_dim = 32;
+    ds41.frontier.deepseek41 = DeepSeekV41Config {
+        hc_mult: 2,
+        q_lora_rank: 32,
+        kv_lora_rank: 32,
+        o_groups: 2,
+        o_group_rank: 16,
+        csa2_compress_ratios: vec![1, 0],
+        csa2_comp_src: vec![-1, -1],
+        csa2_indexer_heads: 2,
+        csa2_indexer_dim: 16,
+        engram_layers: vec![1],
+        ..DeepSeekV41Config::default()
+    };
+
+    let mut hy4 = base_cfg(ModelArch::Hy4Flash, 4);
+    hy4.frontier.rope_dim = 16;
+    hy4.frontier.hy4 = Hy4FlashConfig {
+        hc_mult: 2,
+        q_lora_rank: 32,
+        kv_lora_rank: 32,
+        key_length_mla: 32,
+        value_length_mla: 16,
+        indexer_heads: 2,
+        indexer_dim: 16,
+        indexer_types: vec![true, false],
+        head_counts: vec![4, 4],
+        engram_layers: vec![1],
+        engram_ple_dim: 32,
+        engram_ngram_size: 3,
+        engram_heads_per_ngram: 2,
+        expert_latent_length: 32,
+        ..Hy4FlashConfig::default()
+    };
+
+    let mut ling3 = base_cfg(ModelArch::Ling3, 4);
+    ling3.frontier.ling3 = Ling3Config {
+        kda_num_heads: 4,
+        kda_head_dim: 16,
+        kda_conv_kernel: 4,
+        q_lora_rank: 32,
+        kv_lora_rank: 32,
+        qk_nope_head_dim: 16,
+        qk_rope_head_dim: 16,
+        v_head_dim: 16,
+        index_n_heads: 2,
+        index_head_dim: 16,
+        ..Ling3Config::default()
+    };
+
+    let mut ernie55 = base_cfg(ModelArch::Ernie55, 4);
+    ernie55.frontier.rope_dim = 16;
+    ernie55.frontier.ernie55 = Ernie55Config {
+        hc_mult: 2,
+        q_lora_rank: 32,
+        kv_lora_rank: 32,
+        mla_qk_head_dim: 32,
+        mla_v_head_dim: 16,
+        hca_head_dim: 32,
+        o_groups: 2,
+        o_lora_rank: 16,
+        compress_ratios: vec![16, 0],
+        indexer_n_heads: 2,
+        indexer_head_dim: 16,
+        expert_latent_size: 32,
+        ..Ernie55Config::default()
+    };
+
+    let mut inkling2 = base_cfg(ModelArch::Inkling2, 4);
+    inkling2.frontier.sliding_window_pattern = vec![true, false];
+    inkling2.frontier.inkling2 = Inkling2Config {
+        shortconv_kernel: 4,
+        n_rel: 2,
+        rel_extent: 8,
+        ..Inkling2Config::default()
+    };
+
+    let mut gemma4 = base_cfg(ModelArch::Gemma4, 0);
+    gemma4.frontier.sliding_window_pattern = vec![true, false];
+    gemma4.frontier.gemma4 = Gemma4Config {
+        head_dim_swa: 16,
+        head_dim_global: 32,
+        n_kv_heads_swa: 2,
+        n_kv_heads_global: 2,
+        n_kv_shared_layers: 1,
+        ..Gemma4Config::default()
+    };
+
+    let llama = base_cfg(ModelArch::Llama, 0);
+    let qwen3 = base_cfg(ModelArch::Qwen3, 0);
+
+    for (label, cfg) in [
+        ("Qwen4", qwen4),
+        ("NemoChonk", nemochonk),
+        ("MuseGlimmer", muse),
+        ("DeepSeekV41", ds41),
+        ("Hy4Flash", hy4),
+        ("Ling3", ling3),
+        ("Ernie55", ernie55),
+        ("Inkling2", inkling2),
+        ("Gemma4", gemma4),
+        ("Llama", llama),
+        ("Qwen3", qwen3),
+    ] {
+        let tp = 2usize;
+        let inv = collect_model_tensor_inventory(&cfg, tp);
+        assert!(
+            !inv.tensors.is_empty(),
+            "{label}: inventory must not be empty"
+        );
+        let plan =
+            build_model_budget_plan(&cfg, tp, 1024.0, WorkloadClass::General, 64, 1, None, None)
+                .unwrap();
+        let report = summarize_inventory_bytes(&inv, |e| {
+            *plan
+                .tensor_dtypes
+                .get(&e.name)
+                .unwrap_or_else(|| panic!("{label}: missing dtype for {}", e.name))
+        });
+        assert_eq!(
+            report.total_weight_bytes as u64, plan.weights_bytes,
+            "{label}: budget.rs and budget_report.rs byte totals must match exactly"
+        );
+        if cfg.arch == ModelArch::Gemma4 {
+            assert!(
+                inv.tensors.iter().any(|e| e.name == "blk.0.attn_k.weight"),
+                "Gemma4 layer 0 must retain attn_k"
+            );
+            assert!(
+                inv.tensors.iter().all(|e| e.name != "blk.1.attn_k.weight"),
+                "Gemma4 shared-KV layer 1 must omit attn_k"
+            );
+        }
+        if cfg.arch == ModelArch::DeepSeekV41 {
+            let emb = inv
+                .tensors
+                .iter()
+                .find(|e| e.name == "token_embd.weight")
+                .unwrap();
+            assert_eq!(
+                emb.rows, cfg.vocab_size,
+                "DeepSeekV41 token_embd must be replicated across TP ranks"
+            );
+        }
+    }
+}
+
+#[test]
+fn rowquad_ue5m3_scale_audit_flags_extreme_inputs_without_changing_dtype() {
+    use crate::quant::encode::{audit_and_warn_ue5m3_scales, encode_plane_matrix};
+    use crate::quant::recipe::QuantContext;
+
+    let (rows, cols) = (4usize, 64usize);
+    let mut weights = vec![0.25f32; rows * cols];
+    // Block 0 (cols 0..32 of row 0): huge scale > UE5M3_MAX_VAL
+    weights[0] = 1.0e8;
+    // Block 1 (cols 32..64 of row 0): subnormal tiny non-zero scale < UE5M3_MIN_NORMAL
+    for v in &mut weights[32..64] {
+        *v = 1.0e-10;
+    }
+    // Block 2 (cols 0..32 of row 1): non-finite value
+    weights[64] = f32::NAN;
+
+    let stats =
+        audit_and_warn_ue5m3_scales("blk.0.attn_q.weight", &weights, rows, cols, DType::DQ4)
+            .expect("Row-Quad dtype must return UE5M3 audit stats");
+    assert_eq!(stats.total_blocks, rows * (cols / 32));
+    assert_eq!(stats.clamped_max_count, 1);
+    assert_eq!(stats.underflow_zero_count, 1);
+    assert_eq!(stats.non_finite_count, 1);
+
+    // Non-Row-Quad dtype skips audit.
+    assert!(
+        audit_and_warn_ue5m3_scales("blk.0.norm.weight", &weights, rows, cols, DType::F32)
+            .is_none()
+    );
+
+    // Encoding still succeeds and preserves the caller-requested row layout.
+    let ctx = QuantContext::default();
+    let (padded, planes) = encode_plane_matrix(
+        &ctx,
+        "blk.0.attn_q.weight",
+        &weights,
+        rows,
+        cols,
+        DType::DQ4,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(padded, rows);
+    assert_eq!(planes.len(), 3);
 }

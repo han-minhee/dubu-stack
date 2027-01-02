@@ -20,7 +20,9 @@ All canonical formats live in [`crate::core::rowquad`](../../crates/dubu/src/cor
 
 ### Shared Primitives
 
-- **`UE5M3` scale** (1 byte per 32 weights, bias 17, `0 -> 0.0`): branchless decode `select(b == 0, 0.0, bitcast(((b >> 3) + 110) << 23 | ((b & 7) << 20)))`.
+- **`UE5M3` scale** (1 byte per 32 weights, bias 17, `0 -> 0.0`): branchless decode `select(b == 0, 0.0, bitcast(((b >> 3) + 110) << 23 | ((b & 7) << 20)))`. Use `f32_to_ue5m3_checked` and `audit_rowquad_ue5m3_scales` to audit block scales against `[UE5M3_MIN_NORMAL, UE5M3_MAX_VAL]` (`2^-16..30720.0`) for underflow, saturation, or non-finite values without changing the zero-overhead `f32_to_ue5m3` encoder.
+- **Format tiers (`QuantFormatTier`)**: `DType::quant_tier()` and `MediaQuantFormat::tier()` classify formats into `Floating`, `Production` (`DQ2`, `DQ4`, `DQ6`, `DQ8`, `Q8_0`, `W8A8Int8ConvRot`, `Fp8E4M3Scaled`), `Experimental` (`DQ2_64`, `DQ3`, `DQ3X`, `DQ4R`, `DQ5`, `MXFP4`, `NVFP4`, `SvdQuantW4A4`), and `LegacyGguf`.
+- **Media `comfy_quant` & W8A8 LoRA fold-in**: `parse_and_validate_comfy_quant` strictly validates `format` (`int8_tensorwise`, `float8_e4m3fn`, `svdquant_w4a4`), `schema_version` (`1`), `convrot_groupsize` (`16 | 64 | 256` when `convrot: true`), and SVDQuant `rank` (`16 | 32 | 64`). Offline `apply_lora_delta_f32` and `quantize_w8a8_int8_convrot_with_lora` fold `scale * (B @ A)` before regular Hadamard `convrot` rotation (`(W + ΔW) H_G = W H_G + ΔW H_G`).
 - **Row-Quad scale packing**: 4 output rows share one `u32` scale word per block (`scales[rq * blocks_per_row + b]`).
 - **Block-32 FWHT**: register-only `plane_shuffle_xor` butterfly (`fwht_block32_shuffle_kernel`), zero shared memory and zero barriers.
 - **Branchless nibble/BF16 unpack**: magic-constant `u4 -> f32` and shift-only `bf16 -> f32` across all GPU backends.

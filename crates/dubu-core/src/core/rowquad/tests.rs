@@ -390,3 +390,50 @@ fn canonical_ladder_roundtrips_and_prefix_consistency() {
         .sum();
     assert!(err2 / ref_e < 0.16, "kv_q2_h rel err {}", err2 / ref_e);
 }
+
+#[test]
+fn ue5m3_checked_and_range_audit_detect_boundaries() {
+    assert_eq!(UE5M3_MIN_NORMAL, 2.0f32.powi(-16));
+    assert_eq!(UE5M3_MAX_VAL, 30720.0);
+
+    // Zero and normal values.
+    assert_eq!(f32_to_ue5m3_checked(0.0), (0, Ue5m3Clamp::InRange));
+    assert_eq!(
+        f32_to_ue5m3_checked(1.0),
+        (f32_to_ue5m3(1.0), Ue5m3Clamp::InRange)
+    );
+    assert_eq!(
+        f32_to_ue5m3_checked(UE5M3_MAX_VAL),
+        (0xFF, Ue5m3Clamp::InRange)
+    );
+
+    // Underflow, max clamp, and non-finite inputs.
+    assert_eq!(f32_to_ue5m3_checked(1e-7), (0, Ue5m3Clamp::UnderflowZero));
+    assert_eq!(
+        f32_to_ue5m3_checked(50_000.0),
+        (0xFF, Ue5m3Clamp::ClampedMax)
+    );
+    assert_eq!(f32_to_ue5m3_checked(f32::NAN), (0, Ue5m3Clamp::NonFinite));
+    assert_eq!(
+        f32_to_ue5m3_checked(f32::INFINITY),
+        (0, Ue5m3Clamp::NonFinite)
+    );
+    assert_eq!(
+        f32_to_ue5m3_checked(f32::NEG_INFINITY),
+        (0, Ue5m3Clamp::NonFinite)
+    );
+
+    // Matrix audit across 4 blocks of 32: normal, underflow, clamped max, non-finite.
+    let mut w = vec![0.0f32; 4 * 32];
+    w[0] = 2.5;
+    w[32] = 1e-7;
+    w[64] = 50_000.0;
+    w[96] = f32::NAN;
+    let stats = audit_rowquad_ue5m3_scales(&w, 1, 128, 32);
+    assert_eq!(stats.total_blocks, 4);
+    assert_eq!(stats.underflow_zero_count, 1);
+    assert_eq!(stats.clamped_max_count, 1);
+    assert_eq!(stats.non_finite_count, 1);
+    assert!((stats.min_nonzero_scale - 1e-7).abs() < 1e-12);
+    assert_eq!(stats.max_scale, 50_000.0);
+}

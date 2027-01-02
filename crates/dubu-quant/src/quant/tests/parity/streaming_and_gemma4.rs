@@ -56,7 +56,9 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
         })
         .collect();
 
+    let qctx = QuantContext::default();
     write_streaming_host_2d(
+        &qctx,
         &mut writers,
         &gguf,
         "blk.0.attn_output.weight",
@@ -69,6 +71,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
     )
     .unwrap();
     write_streaming_host_2d(
+        &qctx,
         &mut writers,
         &gguf,
         "blk.0.ffn_down.weight",
@@ -81,6 +84,7 @@ fn write_streaming_host_2d_shards_axis1_for_bf16_and_q8_0() {
     )
     .unwrap();
     write_streaming_host_2d(
+        &qctx,
         &mut writers,
         &gguf,
         ple,

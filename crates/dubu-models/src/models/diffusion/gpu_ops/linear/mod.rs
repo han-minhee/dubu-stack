@@ -2,9 +2,11 @@ mod forward;
 mod upload;
 
 pub use forward::{forward_shared_input, forward_swiglu_pair};
-use upload::{
-    read_comfy_quant_meta, upload_fp8_e4m3_packed, upload_q8_0_raw, upload_w8a8_per_row_packed,
-};
+#[cfg(not(test))]
+use upload::read_comfy_quant_meta;
+#[cfg(test)]
+pub(super) use upload::read_comfy_quant_meta;
+use upload::{upload_fp8_e4m3_packed, upload_q8_0_raw, upload_w8a8_per_row_packed};
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -12,7 +14,6 @@ use std::fs::File;
 use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
 use rayon::prelude::*;
-use serde::Deserialize;
 use std::sync::Mutex;
 
 use crate::models::diffusion::ops::LinearLayer;
@@ -61,7 +62,10 @@ pub struct GpuGemmScratch {
     pub partial: GpuBuffer,
     pub x_q8_qs: GpuBuffer,
     pub x_q8_scales: GpuBuffer,
-    /// Reusable buffer holding Hadamard-rotated activations for `W8A8Int8ConvRot` projections.
+    /// Reusable buffer holding Hadamard-rotated activations for `W8A8Int8ConvRot` projections
+    /// (requires at least `batch * in_dim` `f32` elements to avoid per-call fallback allocations)
+    /// and reused as packed FP16 activation storage for `Fp8E4M3Scaled` HIP fast paths (requires
+    /// at least `(batch * in_dim).div_ceil(2)` `f32` words).
     pub rot_x: GpuBuffer,
     /// Lazily allocated SVDQuant low-rank hidden scratch (`[batch, rank]`).
     pub svd_hidden: Mutex<Option<GpuBuffer>>,
@@ -72,6 +76,10 @@ pub struct GpuGemmScratch {
 impl GpuGemmScratch {
     /// Allocate reusable GEMM scratch for batches up to `max_batch` tokens and
     /// input/output widths up to `max_cols` / `max_rows`.
+    ///
+    /// Allocates `rot_x` with `(max_batch.max(1) * max_cols.max(32)).max(256)` `f32` elements so
+    /// `W8A8Int8ConvRot` projections never fall back to temporary per-call allocations when
+    /// `batch * in_dim <= rot_x.len`.
     pub fn new(dev: &Device, max_batch: usize, max_cols: usize, max_rows: usize) -> Self {
         let b = max_batch.max(1);
         let c = max_cols.max(32);
@@ -176,16 +184,6 @@ pub struct GpuLinear {
     pub format: GpuWeightFormat,
     /// When `Some(g)`, activations are transformed by regular Hadamard `H_g` prior to GEMM.
     pub convrot_group_size: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ComfyQuantMeta {
-    #[serde(default)]
-    format: String,
-    #[serde(default)]
-    convrot: bool,
-    #[serde(default)]
-    convrot_groupsize: Option<usize>,
 }
 
 impl GpuLinear {

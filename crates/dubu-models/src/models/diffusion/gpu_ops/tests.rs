@@ -548,3 +548,148 @@ fn svdquant_w4a4_with_lora_and_radial_gpu_parity() {
         "sparse radial GPU vs CPU parity max_abs={rad_diff}"
     );
 }
+
+#[test]
+fn comfy_quant_schema_validation_roundtrip_and_rejections() {
+    use dubu_core::core::media_quant::{ComfyQuantMeta, parse_and_validate_comfy_quant};
+    use std::collections::BTreeMap;
+    use std::io::{Seek, SeekFrom, Write};
+
+    // Valid roundtrips across all supported formats.
+    let valid_cases = [
+        ComfyQuantMeta {
+            format: "int8_tensorwise".to_string(),
+            convrot: true,
+            convrot_groupsize: Some(64),
+            schema_version: Some(1),
+            rank: None,
+        },
+        ComfyQuantMeta {
+            format: "float8_e4m3fn".to_string(),
+            convrot: false,
+            convrot_groupsize: None,
+            schema_version: Some(1),
+            rank: None,
+        },
+        ComfyQuantMeta {
+            format: "svdquant_w4a4".to_string(),
+            convrot: false,
+            convrot_groupsize: None,
+            schema_version: Some(1),
+            rank: Some(32),
+        },
+    ];
+    for expected in &valid_cases {
+        let json = serde_json::to_vec(expected).expect("serialize ComfyQuantMeta");
+        let parsed = parse_and_validate_comfy_quant(&json, "block.proj.comfy_quant")
+            .expect("valid comfy_quant JSON must pass");
+        assert_eq!(&parsed, expected);
+    }
+
+    // Strict rejections for unknown format, invalid convrot_groupsize, unsupported schema_version,
+    // and invalid SVDQuant rank.
+    let err_fmt = parse_and_validate_comfy_quant(
+        br#"{"format":"unknown_format","schema_version":1}"#,
+        "layer.comfy_quant",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_fmt.contains("unknown_format"),
+        "unexpected format error: {err_fmt}"
+    );
+
+    let err_grp = parse_and_validate_comfy_quant(
+        br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":128}"#,
+        "layer.comfy_quant",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_grp.contains("128"),
+        "unexpected convrot_groupsize error: {err_grp}"
+    );
+
+    let err_ver = parse_and_validate_comfy_quant(
+        br#"{"format":"float8_e4m3fn","schema_version":99}"#,
+        "layer.comfy_quant",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_ver.contains("99"),
+        "unexpected schema_version error: {err_ver}"
+    );
+
+    let err_rank = parse_and_validate_comfy_quant(
+        br#"{"format":"svdquant_w4a4","rank":8}"#,
+        "layer.comfy_quant",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_rank.contains("rank") || err_rank.contains('8'),
+        "unexpected rank error: {err_rank}"
+    );
+
+    // Verify linear::read_comfy_quant_meta delegates to strict validation on safetensors bytes.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "dubu_comfy_quant_test_{}_{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let ok_json = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}"#;
+    let bad_json = br#"{"format":"unknown_format"}"#;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
+        .expect("create temp file");
+    file.write_all(ok_json).unwrap();
+    file.write_all(bad_json).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+
+    let mut tensors = BTreeMap::new();
+    tensors.insert(
+        "ok.comfy_quant".to_string(),
+        StTensorMeta {
+            dtype: "U8".to_string(),
+            shape: vec![ok_json.len()],
+            data_offsets: [0, ok_json.len()],
+        },
+    );
+    tensors.insert(
+        "bad.comfy_quant".to_string(),
+        StTensorMeta {
+            dtype: "U8".to_string(),
+            shape: vec![bad_json.len()],
+            data_offsets: [ok_json.len(), ok_json.len() + bad_json.len()],
+        },
+    );
+
+    let ok_meta = linear::read_comfy_quant_meta(&mut file, 0, &tensors, "ok")
+        .expect("valid metadata via read_comfy_quant_meta")
+        .expect("expected Some");
+    assert_eq!(ok_meta.format, "int8_tensorwise");
+    assert!(ok_meta.convrot);
+    assert_eq!(ok_meta.convrot_groupsize, Some(256));
+
+    assert!(
+        linear::read_comfy_quant_meta(&mut file, 0, &tensors, "missing")
+            .expect("missing metadata returns Ok(None)")
+            .is_none()
+    );
+    let bad_err = linear::read_comfy_quant_meta(&mut file, 0, &tensors, "bad")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_err.contains("unknown_format"),
+        "read_comfy_quant_meta must reject unknown format: {bad_err}"
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+}

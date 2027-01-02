@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::models::scratch::WeightMatrix;
 use dubu_kernels::kernels::{Device, GpuBuffer, gemm};
 
@@ -8,6 +10,8 @@ use super::super::kernels::{
     add_bias_rows, add_inplace_gpu, fused_swiglu_chunked, regular_hadamard_rows_gpu,
 };
 use super::{GpuGemmScratch, GpuLinear, GpuLinearBacking};
+
+static WARNED_UNDERSIZED_ROT_X: AtomicBool = AtomicBool::new(false);
 
 impl GpuLinear {
     /// Execute `out = x * W^T + bias` on GPU (`x: [batch, in_dim]`, `out: [batch, out_dim]`).
@@ -27,8 +31,7 @@ impl GpuLinear {
         if batch == 0 {
             return;
         }
-        #[cfg(all(feature = "hip", target_os = "linux"))]
-        if self.try_forward_hip_fast(dev, x, out, scratch, batch) {
+        if self.try_forward_quant_fast(dev, x, out, scratch, batch) {
             return;
         }
         if let Some(g) = self.convrot_group_size {
@@ -37,6 +40,16 @@ impl GpuLinear {
                 regular_hadamard_rows_gpu(dev, x, &scratch.rot_x, batch, self.in_dim, g);
                 self.forward_pre_rotated(dev, &scratch.rot_x, out, scratch, batch);
             } else {
+                if !WARNED_UNDERSIZED_ROT_X.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        need,
+                        capacity = scratch.rot_x.len,
+                        batch,
+                        in_dim = self.in_dim,
+                        "GpuGemmScratch::rot_x is undersized; allocating temporary buffer per call. \
+                         Size GpuGemmScratch::new with max_batch * max_cols >= need to avoid allocation thrashing."
+                    );
+                }
                 let tmp = dev.empty_f32(need);
                 regular_hadamard_rows_gpu(dev, x, &tmp, batch, self.in_dim, g);
                 self.forward_pre_rotated(dev, &tmp, out, scratch, batch);
@@ -46,8 +59,21 @@ impl GpuLinear {
         self.forward_pre_rotated(dev, x, out, scratch, batch);
     }
 
-    #[cfg(all(feature = "hip", target_os = "linux"))]
-    fn try_forward_hip_fast(
+    /// Dispatch backend-specific quantized fast paths (including fused bias epilogue) for
+    /// unrotated activations. Returns `true` when the projection (and any bias add) is complete.
+    ///
+    /// Note: `dubu_kernels::kernels::gemm::{try_gemm_w8a8_per_row_xmx_or_tiled,
+    /// try_gemm_fp8_e4m3_xmx_or_tiled}` have matching parameter signatures, but their shared
+    /// `select_dit_quant_dispatch` promotes any device with `max_shared_mem_bytes >= 16 KiB`
+    /// into `TiledF32` (not only Intel XMX). Calling them ahead of `fp8_w8a8.rs` would shadow
+    /// CUDA `cp.async` WMMA, RDNA3 HIP `128×128` WMMA, and Wave32 `64×128` CMMA, and alter
+    /// non-HIP fallback behavior. XMX/tiled dispatch therefore stays in `dubu-kernels` /
+    /// `fp8_w8a8.rs` after backend-specific WMMA/CMMA checks.
+    #[cfg_attr(
+        not(all(feature = "hip", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    fn try_forward_quant_fast(
         &self,
         dev: &Device,
         x: &GpuBuffer,
@@ -55,107 +81,121 @@ impl GpuLinear {
         scratch: &GpuGemmScratch,
         batch: usize,
     ) -> bool {
-        if batch < 16 || self.out_dim < 16 || !self.in_dim.is_multiple_of(64) {
-            return false;
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            if batch < 16 || self.out_dim < 16 || !self.in_dim.is_multiple_of(64) {
+                return false;
+            }
+            return match &self.backing {
+                GpuLinearBacking::W8A8PerRowPacked {
+                    packed_u32,
+                    scales,
+                    rows,
+                    cols,
+                } => {
+                    if scratch.x_q8_qs.len < batch * (*cols / 4) || scratch.x_q8_scales.len < batch
+                    {
+                        return false;
+                    }
+                    let q_ok = match self.convrot_group_size {
+                        Some(g) => hiprtc_diffusion::try_hadamard_quant_per_row_i8(
+                            dev,
+                            x,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                            *cols,
+                            g,
+                        ),
+                        None => hiprtc_diffusion::try_quant_per_row_i8(
+                            dev,
+                            x,
+                            &scratch.x_q8_qs,
+                            &scratch.x_q8_scales,
+                            batch,
+                            *cols,
+                        ),
+                    };
+                    if !q_ok {
+                        return false;
+                    }
+                    hiprtc_diffusion::try_gemm_w8a8_per_row_i8(
+                        dev,
+                        &scratch.x_q8_qs,
+                        &scratch.x_q8_scales,
+                        packed_u32,
+                        scales,
+                        self.bias.as_ref(),
+                        out,
+                        batch,
+                        *rows,
+                        *cols,
+                    )
+                }
+                GpuLinearBacking::Fp8E4M3Packed {
+                    packed_u32,
+                    scales,
+                    per_row_scale,
+                    rows,
+                    cols,
+                } => {
+                    if scratch.rot_x.len * 2 < batch * (*cols) {
+                        return false;
+                    }
+                    if !hiprtc_diffusion::try_cvt_f32_to_f16(
+                        dev,
+                        x,
+                        &scratch.rot_x,
+                        batch * (*cols),
+                    ) {
+                        return false;
+                    }
+                    hiprtc_diffusion::try_gemm_fp8_e4m3_f16(
+                        dev,
+                        &scratch.rot_x,
+                        packed_u32,
+                        scales,
+                        self.bias.as_ref(),
+                        out,
+                        batch,
+                        *rows,
+                        *cols,
+                        *per_row_scale,
+                    )
+                }
+                GpuLinearBacking::Matrix(_) | GpuLinearBacking::SvdQuantW4A4 { .. } => false,
+            };
         }
-        match &self.backing {
-            GpuLinearBacking::W8A8PerRowPacked {
-                packed_u32,
-                scales,
-                rows,
-                cols,
-            } => {
-                if scratch.x_q8_qs.len < batch * (*cols / 4) || scratch.x_q8_scales.len < batch {
-                    return false;
-                }
-                let q_ok = match self.convrot_group_size {
-                    Some(g) => hiprtc_diffusion::try_hadamard_quant_per_row_i8(
-                        dev,
-                        x,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                        *cols,
-                        g,
-                    ),
-                    None => hiprtc_diffusion::try_quant_per_row_i8(
-                        dev,
-                        x,
-                        &scratch.x_q8_qs,
-                        &scratch.x_q8_scales,
-                        batch,
-                        *cols,
-                    ),
-                };
-                if !q_ok {
-                    return false;
-                }
-                hiprtc_diffusion::try_gemm_w8a8_per_row_i8(
-                    dev,
-                    &scratch.x_q8_qs,
-                    &scratch.x_q8_scales,
-                    packed_u32,
-                    scales,
-                    self.bias.as_ref(),
-                    out,
-                    batch,
-                    *rows,
-                    *cols,
-                )
-            }
-            GpuLinearBacking::Fp8E4M3Packed {
-                packed_u32,
-                scales,
-                per_row_scale,
-                rows,
-                cols,
-            } => {
-                if scratch.rot_x.len * 2 < batch * (*cols) {
-                    return false;
-                }
-                if !hiprtc_diffusion::try_cvt_f32_to_f16(dev, x, &scratch.rot_x, batch * (*cols)) {
-                    return false;
-                }
-                hiprtc_diffusion::try_gemm_fp8_e4m3_f16(
-                    dev,
-                    &scratch.rot_x,
-                    packed_u32,
-                    scales,
-                    self.bias.as_ref(),
-                    out,
-                    batch,
-                    *rows,
-                    *cols,
-                    *per_row_scale,
-                )
-            }
-            GpuLinearBacking::Matrix(_) | GpuLinearBacking::SvdQuantW4A4 { .. } => false,
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            false
         }
     }
 
-    /// Execute `out = x_in * W^T + bias` assuming `x_in` has already been Hadamard-rotated
-    /// (when `convrot_group_size.is_some()`). Allows sibling projections (`q/k/v/gate` or
-    /// `mlp_gate/mlp_up`) to share one GPU Hadamard rotation per block.
-    pub fn forward_pre_rotated(
+    /// Dispatch backend-specific quantized fast paths (including fused bias epilogue) for
+    /// pre-rotated activations. Returns `true` when the projection (and any bias add) is complete.
+    #[cfg_attr(
+        not(all(feature = "hip", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    fn try_forward_pre_rotated_quant_fast(
         &self,
         dev: &Device,
         x: &GpuBuffer,
         out: &GpuBuffer,
         scratch: &GpuGemmScratch,
         batch: usize,
-    ) {
-        if batch == 0 {
-            return;
-        }
-        match &self.backing {
-            GpuLinearBacking::W8A8PerRowPacked {
+    ) -> bool {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            if let GpuLinearBacking::W8A8PerRowPacked {
                 packed_u32,
                 scales,
                 rows,
                 cols,
-            } => {
-                #[cfg(all(feature = "hip", target_os = "linux"))]
-                if batch >= 16
+            } = &self.backing
+            {
+                return batch >= 16
                     && *rows >= 16
                     && cols.is_multiple_of(64)
                     && scratch.x_q8_qs.len >= batch * (*cols / 4)
@@ -179,8 +219,34 @@ impl GpuLinear {
                         batch,
                         *rows,
                         *cols,
-                    )
-                {
+                    );
+            }
+        }
+        false
+    }
+
+    /// Execute `out = x_in * W^T + bias` assuming `x_in` has already been Hadamard-rotated
+    /// (when `convrot_group_size.is_some()`). Allows sibling projections (`q/k/v/gate` or
+    /// `mlp_gate/mlp_up`) to share one GPU Hadamard rotation per block.
+    pub fn forward_pre_rotated(
+        &self,
+        dev: &Device,
+        x: &GpuBuffer,
+        out: &GpuBuffer,
+        scratch: &GpuGemmScratch,
+        batch: usize,
+    ) {
+        if batch == 0 {
+            return;
+        }
+        match &self.backing {
+            GpuLinearBacking::W8A8PerRowPacked {
+                packed_u32,
+                scales,
+                rows,
+                cols,
+            } => {
+                if self.try_forward_pre_rotated_quant_fast(dev, x, out, scratch, batch) {
                     return;
                 }
                 gemm_w8a8_per_row_f32_gpu(dev, packed_u32, scales, x, out, batch, *rows, *cols);

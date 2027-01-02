@@ -1,7 +1,6 @@
 use anyhow::{Result, bail};
 use dubu_core::core::{BudgetQuantPlan, DType, classify_tensor_role};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use super::calibrate::{Block32HessianArchive, Block32RotatedHessian};
 
@@ -21,131 +20,65 @@ pub enum QuantRecipe {
     MediaSpeedFp8,
 }
 
-pub(super) static BLOCK_LDLQ_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub(super) static E2E_QP_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub(super) static GSQ_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub(super) static DYNAMIC_HQ_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-pub(super) static ACTIVE_BLOCK32_HESSIANS: RwLock<Option<Arc<Block32HessianArchive>>> =
-    RwLock::new(None);
-
-pub(super) struct Block32HessianGuard(Option<Arc<Block32HessianArchive>>);
-
-impl Block32HessianGuard {
-    pub(super) fn enter(archive: Option<Arc<Block32HessianArchive>>) -> Self {
-        let mut slot = ACTIVE_BLOCK32_HESSIANS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = std::mem::replace(&mut *slot, archive);
-        Self(prev)
-    }
+/// Explicit per-invocation quantization configuration replacing process-global statics.
+#[derive(Clone, Default)]
+pub struct QuantContext {
+    pub block_ldlq: bool,
+    pub e2e_qp: bool,
+    pub gsq: bool,
+    pub dynamic_hq: bool,
+    pub block32_hessians: Option<Arc<Block32HessianArchive>>,
 }
 
-impl Drop for Block32HessianGuard {
-    fn drop(&mut self) {
-        let mut slot = ACTIVE_BLOCK32_HESSIANS
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = self.0.take();
+impl QuantContext {
+    pub fn from_flags(
+        block_ldlq: bool,
+        e2e_qp: bool,
+        gsq: bool,
+        dynamic_hq: bool,
+        block32_hessians: Option<Arc<Block32HessianArchive>>,
+    ) -> Self {
+        Self {
+            block_ldlq: block_ldlq || dynamic_hq,
+            e2e_qp: e2e_qp || block_ldlq || dynamic_hq,
+            gsq,
+            dynamic_hq,
+            block32_hessians,
+        }
     }
-}
 
-pub(super) fn active_block32_hessian_for(name: &str, cols: usize) -> Option<Block32RotatedHessian> {
-    let slot = ACTIVE_BLOCK32_HESSIANS
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    slot.as_ref()?.get_for_tensor(name, cols).cloned()
-}
-
-pub(super) struct BlockLdlqGuard(bool);
-
-impl BlockLdlqGuard {
-    pub(super) fn enter(enabled: bool) -> Self {
-        let prev = BLOCK_LDLQ_ACTIVE.swap(enabled, Ordering::SeqCst);
-        Self(prev)
+    pub fn block32_hessian_for(&self, name: &str, cols: usize) -> Option<Block32RotatedHessian> {
+        self.block32_hessians
+            .as_ref()?
+            .get_for_tensor(name, cols)
+            .cloned()
     }
-}
 
-impl Drop for BlockLdlqGuard {
-    fn drop(&mut self) {
-        BLOCK_LDLQ_ACTIVE.store(self.0, Ordering::SeqCst);
+    #[inline]
+    pub(super) fn use_gsq_for(&self, dtype: DType, cols: usize) -> bool {
+        if !cols.is_multiple_of(32) {
+            return false;
+        }
+        if self.dynamic_hq {
+            // DynamicHq: use GSQ for sub-4-bit formats (DQ2/DQ2_64/DQ3/DQ3X) where
+            // coordinate-descent refinement matters most; use fast vectorized BlockLDLQ/E2E-QP
+            // for DQ4/DQ5/DQ6 unless `--gsq` is explicitly requested.
+            return matches!(dtype, DType::DQ2 | DType::DQ2_64 | DType::DQ3 | DType::DQ3X)
+                || self.gsq;
+        }
+        self.gsq
     }
-}
 
-pub(super) struct E2eQpGuard(bool);
-
-impl E2eQpGuard {
-    pub(super) fn enter(enabled: bool) -> Self {
-        let prev = E2E_QP_ACTIVE.swap(enabled, Ordering::SeqCst);
-        Self(prev)
+    #[inline]
+    pub(super) fn use_block_ldlq_or_e2e_qp_for(&self, dtype: DType, cols: usize) -> bool {
+        if !cols.is_multiple_of(32) {
+            return false;
+        }
+        if self.dynamic_hq && matches!(dtype, DType::DQ4 | DType::DQ5 | DType::DQ6) {
+            return true;
+        }
+        self.block_ldlq || self.e2e_qp
     }
-}
-
-impl Drop for E2eQpGuard {
-    fn drop(&mut self) {
-        E2E_QP_ACTIVE.store(self.0, Ordering::SeqCst);
-    }
-}
-
-pub(super) struct GsqGuard(bool);
-
-impl GsqGuard {
-    pub(super) fn enter(enabled: bool) -> Self {
-        let prev = GSQ_ACTIVE.swap(enabled, Ordering::SeqCst);
-        Self(prev)
-    }
-}
-
-impl Drop for GsqGuard {
-    fn drop(&mut self) {
-        GSQ_ACTIVE.store(self.0, Ordering::SeqCst);
-    }
-}
-
-pub(super) struct DynamicHqGuard(bool);
-
-impl DynamicHqGuard {
-    pub(super) fn enter(enabled: bool) -> Self {
-        let prev = DYNAMIC_HQ_ACTIVE.swap(enabled, Ordering::SeqCst);
-        Self(prev)
-    }
-}
-
-impl Drop for DynamicHqGuard {
-    fn drop(&mut self) {
-        DYNAMIC_HQ_ACTIVE.store(self.0, Ordering::SeqCst);
-    }
-}
-
-#[inline]
-pub(super) fn use_gsq_for(dtype: DType, cols: usize) -> bool {
-    if !cols.is_multiple_of(32) {
-        return false;
-    }
-    if DYNAMIC_HQ_ACTIVE.load(Ordering::Relaxed) {
-        // DynamicHq: use GSQ for sub-4-bit formats (DQ2/DQ2_64/DQ3/DQ3X) where
-        // coordinate-descent refinement matters most; use fast vectorized BlockLDLQ/E2E-QP
-        // for DQ4/DQ5/DQ6 unless `--gsq` is explicitly requested.
-        return matches!(dtype, DType::DQ2 | DType::DQ2_64 | DType::DQ3 | DType::DQ3X)
-            || GSQ_ACTIVE.load(Ordering::Relaxed);
-    }
-    GSQ_ACTIVE.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub(super) fn use_block_ldlq_or_e2e_qp_for(dtype: DType, cols: usize) -> bool {
-    if !cols.is_multiple_of(32) {
-        return false;
-    }
-    if DYNAMIC_HQ_ACTIVE.load(Ordering::Relaxed)
-        && matches!(dtype, DType::DQ4 | DType::DQ5 | DType::DQ6)
-    {
-        return true;
-    }
-    BLOCK_LDLQ_ACTIVE.load(Ordering::Relaxed) || E2E_QP_ACTIVE.load(Ordering::Relaxed)
 }
 
 impl QuantRecipe {

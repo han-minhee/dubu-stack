@@ -127,6 +127,109 @@ pub fn f32_to_ue5m3(val: f32) -> u8 {
     (((e as u32) << 3) | (m & 7)) as u8
 }
 
+/// Smallest positive normal value representable in UE5M3 (`e=1, m=0` -> `2^-16 ≈ 1.5258789e-5`).
+pub const UE5M3_MIN_NORMAL: f32 = f32::from_bits(111u32 << 23);
+
+/// Largest finite value representable in UE5M3 (`e=31, m=7` -> `30720.0`).
+pub const UE5M3_MAX_VAL: f32 = f32::from_bits((141u32 << 23) | (7u32 << 20));
+
+/// Boundary classification for a value encoded by [`f32_to_ue5m3_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ue5m3Clamp {
+    InRange,
+    UnderflowZero,
+    ClampedMax,
+    NonFinite,
+}
+
+/// Summary statistics from auditing block abs-max scales against UE5M3 bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ue5m3RangeStats {
+    pub total_blocks: usize,
+    pub underflow_zero_count: usize,
+    pub clamped_max_count: usize,
+    pub non_finite_count: usize,
+    pub min_nonzero_scale: f32,
+    pub max_scale: f32,
+}
+
+/// Encode `val` using [`f32_to_ue5m3`] and report underflow, saturation, or non-finite input.
+#[inline]
+pub fn f32_to_ue5m3_checked(val: f32) -> (u8, Ue5m3Clamp) {
+    if !val.is_finite() {
+        return (0, Ue5m3Clamp::NonFinite);
+    }
+    if val <= 0.0 {
+        return (0, Ue5m3Clamp::InRange);
+    }
+    if val < UE5M3_MIN_NORMAL * 0.5 {
+        return (0, Ue5m3Clamp::UnderflowZero);
+    }
+    if val > UE5M3_MAX_VAL {
+        return (0xFF, Ue5m3Clamp::ClampedMax);
+    }
+    (f32_to_ue5m3(val), Ue5m3Clamp::InRange)
+}
+
+/// Audit per-block abs-max scales of a row-major `[rows, cols]` weight matrix against UE5M3 bounds.
+pub fn audit_rowquad_ue5m3_scales(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    block_size: usize,
+) -> Ue5m3RangeStats {
+    let mut stats = Ue5m3RangeStats {
+        total_blocks: 0,
+        underflow_zero_count: 0,
+        clamped_max_count: 0,
+        non_finite_count: 0,
+        min_nonzero_scale: f32::INFINITY,
+        max_scale: 0.0,
+    };
+    if rows == 0 || cols == 0 || block_size == 0 || !cols.is_multiple_of(block_size) {
+        return stats;
+    }
+    let Some(expected) = rows.checked_mul(cols) else {
+        return stats;
+    };
+    if weights.len() < expected {
+        return stats;
+    }
+    for r in 0..rows {
+        let row = &weights[r * cols..(r + 1) * cols];
+        for blk in row.chunks_exact(block_size) {
+            stats.total_blocks += 1;
+            let mut has_non_finite = false;
+            let mut amax = 0.0f32;
+            for &v in blk {
+                if !v.is_finite() {
+                    has_non_finite = true;
+                } else {
+                    amax = amax.max(v.abs());
+                }
+            }
+            let scale = if has_non_finite { f32::NAN } else { amax };
+            let (_, clamp) = f32_to_ue5m3_checked(scale);
+            match clamp {
+                Ue5m3Clamp::InRange => {}
+                Ue5m3Clamp::UnderflowZero => stats.underflow_zero_count += 1,
+                Ue5m3Clamp::ClampedMax => stats.clamped_max_count += 1,
+                Ue5m3Clamp::NonFinite => stats.non_finite_count += 1,
+            }
+            if scale.is_finite() {
+                if scale > 0.0 {
+                    stats.min_nonzero_scale = stats.min_nonzero_scale.min(scale);
+                }
+                stats.max_scale = stats.max_scale.max(scale);
+            }
+        }
+    }
+    if stats.min_nonzero_scale == f32::INFINITY {
+        stats.min_nonzero_scale = 0.0;
+    }
+    stats
+}
+
 /// Decode a **UE5M3** byte into `f32` (matches GPU branchless bitcast exactly).
 #[inline]
 pub fn ue5m3_to_f32(byte: u8) -> f32 {

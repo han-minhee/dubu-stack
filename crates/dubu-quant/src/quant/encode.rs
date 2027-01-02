@@ -28,7 +28,6 @@ use dubu_core::core::{
 };
 use dubu_core::gguf::GgufFile;
 use half::{bf16, f16};
-use std::sync::atomic::Ordering;
 
 use super::calibrate::Block32RotatedHessian;
 use super::gguf::*;
@@ -318,7 +317,52 @@ pub(super) fn condition_importance_diag(imp: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+pub(super) fn audit_and_warn_ue5m3_scales(
+    tensor_name: &str,
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    dtype: DType,
+) -> Option<dubu_core::core::Ue5m3RangeStats> {
+    if !matches!(
+        dtype,
+        DType::DQ2
+            | DType::DQ2_64
+            | DType::DQ3
+            | DType::DQ3X
+            | DType::DQ4
+            | DType::DQ4R
+            | DType::DQ5
+            | DType::DQ6
+            | DType::DQ8
+    ) {
+        return None;
+    }
+    let bs = dtype.block_size();
+    if bs == 0 {
+        return None;
+    }
+    let stats = dubu_core::core::audit_rowquad_ue5m3_scales(weights, rows, cols, bs);
+    if stats.clamped_max_count > 0 || stats.non_finite_count > 0 || stats.underflow_zero_count > 0 {
+        tracing::warn!(
+            tensor = tensor_name,
+            dtype = dtype.name(),
+            total_blocks = stats.total_blocks,
+            clamped_max_count = stats.clamped_max_count,
+            non_finite_count = stats.non_finite_count,
+            underflow_zero_count = stats.underflow_zero_count,
+            min_nonzero_scale = stats.min_nonzero_scale,
+            max_scale = stats.max_scale,
+            "Row-Quad UE5M3 scale boundary condition detected; keeping requested shard dtype"
+        );
+    }
+    Some(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_plane_matrix(
+    ctx: &QuantContext,
+    tensor_name: &str,
     weights: &[f32],
     rows: usize,
     cols: usize,
@@ -326,7 +370,17 @@ pub(super) fn encode_plane_matrix(
     imp: Option<&[f32]>,
     hessian: Option<&HessianMatrix>,
 ) -> Result<EncodedPlanes> {
-    encode_plane_matrix_with_block32(weights, rows, cols, dtype, imp, hessian, None)
+    encode_plane_matrix_with_block32(
+        ctx,
+        tensor_name,
+        weights,
+        rows,
+        cols,
+        dtype,
+        imp,
+        hessian,
+        None,
+    )
 }
 
 /// Select the `GsqConfig` for block-32 rotated Hessian GSQ:
@@ -335,8 +389,8 @@ pub(super) fn encode_plane_matrix(
 ///   steps on top of SIMD `f64` RTN/LDLQ coordinate descent + `(scale ± 1, code CD)`
 ///   neighbor polishing, matching 36-step distortion on `DQ3X` at ~8× lower cost.
 #[inline]
-pub(super) fn active_block32_gsq_cfg() -> GsqConfig {
-    if GSQ_ACTIVE.load(Ordering::Relaxed) {
+pub(super) fn active_block32_gsq_cfg(ctx: &QuantContext) -> GsqConfig {
+    if ctx.gsq {
         GsqConfig::default()
     } else {
         GsqConfig {
@@ -356,7 +410,10 @@ pub(super) fn block32_cd_polish_cfg() -> GsqConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_plane_matrix_with_block32(
+    ctx: &QuantContext,
+    tensor_name: &str,
     weights: &[f32],
     rows: usize,
     cols: usize,
@@ -365,12 +422,13 @@ pub(super) fn encode_plane_matrix_with_block32(
     hessian: Option<&HessianMatrix>,
     block32_hessian: Option<&Block32RotatedHessian>,
 ) -> Result<EncodedPlanes> {
+    let _ = audit_and_warn_ue5m3_scales(tensor_name, weights, rows, cols, dtype);
     let conditioned_imp = imp.map(condition_importance_diag);
     let imp = conditioned_imp.as_deref();
     let gsq_cfg = GsqConfig::default();
-    let b32_gsq_cfg = active_block32_gsq_cfg();
+    let b32_gsq_cfg = active_block32_gsq_cfg(ctx);
     let b32_cd_cfg = block32_cd_polish_cfg();
-    let b32_e2e_qp = E2E_QP_ACTIVE.load(Ordering::Relaxed);
+    let b32_e2e_qp = ctx.e2e_qp;
     let b32 = block32_hessian.filter(|h| h.cols == cols && cols.is_multiple_of(32));
     Ok(match dtype {
         DType::Q8_0 => {
@@ -396,7 +454,7 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ4 => {
-            let rep = if use_gsq_for(DType::DQ4, cols) {
+            let rep = if ctx.use_gsq_for(DType::DQ4, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog24_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else if let Some(hb) = b32 {
@@ -410,7 +468,7 @@ pub(super) fn encode_plane_matrix_with_block32(
                 } else {
                     quantize_uprog24_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ4, cols) {
+            } else if ctx.use_block_ldlq_or_e2e_qp_for(DType::DQ4, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog24_block_ldlq(weights, rows, cols, h, true)?
                 } else if let Some(hb) = b32 {
@@ -447,7 +505,7 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ2 => {
-            let rep = if use_gsq_for(DType::DQ2, cols) {
+            let rep = if ctx.use_gsq_for(DType::DQ2, cols) {
                 if let Some(h) = hessian {
                     quantize_u2_i8_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else if let Some(hb) = b32 {
@@ -461,7 +519,7 @@ pub(super) fn encode_plane_matrix_with_block32(
                 } else {
                     quantize_u2_i8_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ2, cols) {
+            } else if ctx.use_block_ldlq_or_e2e_qp_for(DType::DQ2, cols) {
                 if let Some(h) = hessian {
                     quantize_u2_i8_block_ldlq(weights, rows, cols, h, true)?
                 } else if let Some(hb) = b32 {
@@ -498,13 +556,13 @@ pub(super) fn encode_plane_matrix_with_block32(
         }
         DType::DQ2_64 => {
             let use_b32 =
-                use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) && b32.is_some();
+                ctx.use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) && b32.is_some();
             if hessian.is_some() && !use_b32 {
                 bail!(
                     "DQ2_64 full-Hessian quantization is not supported; use DQ2 or block32 Hessian"
                 );
             }
-            let rep = if use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) {
+            let rep = if ctx.use_gsq_for(DType::DQ2_64, cols) && cols.is_multiple_of(64) {
                 if let Some(hb) = b32 {
                     quantize_u2_i8_64_gsq_block32_hessian(
                         weights,
@@ -528,7 +586,7 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ3 => {
-            let rep = if use_gsq_for(DType::DQ3, cols) {
+            let rep = if ctx.use_gsq_for(DType::DQ3, cols) {
                 if let Some(h) = hessian {
                     quantize_u3_sliced_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else if let Some(hb) = b32 {
@@ -542,7 +600,7 @@ pub(super) fn encode_plane_matrix_with_block32(
                 } else {
                     quantize_u3_sliced_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ3, cols) {
+            } else if ctx.use_block_ldlq_or_e2e_qp_for(DType::DQ3, cols) {
                 if let Some(h) = hessian {
                     quantize_u3_sliced_block_ldlq(weights, rows, cols, h, true)?
                 } else if let Some(hb) = b32 {
@@ -579,7 +637,7 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ3X => {
-            let rep = if use_gsq_for(DType::DQ3X, cols) {
+            let rep = if ctx.use_gsq_for(DType::DQ3X, cols) {
                 if let Some(h) = hessian {
                     quantize_uspq3_ldlq_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else if let Some(hb) = b32 {
@@ -593,7 +651,7 @@ pub(super) fn encode_plane_matrix_with_block32(
                 } else {
                     quantize_uspq3_ldlq_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ3X, cols) {
+            } else if ctx.use_block_ldlq_or_e2e_qp_for(DType::DQ3X, cols) {
                 if let Some(h) = hessian {
                     quantize_uspq3_ldlq_block_ldlq(weights, rows, cols, h, true)?
                 } else if let Some(hb) = b32 {
@@ -642,7 +700,7 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ5 => {
-            let rep = if use_gsq_for(DType::DQ5, cols) {
+            let rep = if ctx.use_gsq_for(DType::DQ5, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog45_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else if let Some(hb) = b32 {
@@ -656,7 +714,7 @@ pub(super) fn encode_plane_matrix_with_block32(
                 } else {
                     quantize_uprog45_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ5, cols) {
+            } else if ctx.use_block_ldlq_or_e2e_qp_for(DType::DQ5, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog45_block_ldlq(weights, rows, cols, h, true)?
                 } else if let Some(hb) = b32 {
@@ -693,7 +751,7 @@ pub(super) fn encode_plane_matrix_with_block32(
             )
         }
         DType::DQ6 => {
-            let rep = if use_gsq_for(DType::DQ6, cols) {
+            let rep = if ctx.use_gsq_for(DType::DQ6, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog46_gsq_hessian(weights, rows, cols, h, &gsq_cfg)?
                 } else if let Some(hb) = b32 {
@@ -707,7 +765,7 @@ pub(super) fn encode_plane_matrix_with_block32(
                 } else {
                     quantize_uprog46_gsq(weights, rows, cols, imp, &gsq_cfg)?
                 }
-            } else if use_block_ldlq_or_e2e_qp_for(DType::DQ6, cols) {
+            } else if ctx.use_block_ldlq_or_e2e_qp_for(DType::DQ6, cols) {
                 if let Some(h) = hessian {
                     quantize_uprog46_block_ldlq(weights, rows, cols, h, true)?
                 } else if let Some(hb) = b32 {
@@ -868,6 +926,7 @@ pub(super) fn repack_q8_0_rows(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_streaming_host_2d(
+    qctx: &QuantContext,
     writers: &mut [ShardWriter],
     gguf: &GgufFile,
     name: &str,
@@ -1044,7 +1103,7 @@ pub(super) fn write_streaming_host_2d(
 
     let (r, c, mat) = load_gguf_2d_f32(gguf, name)?;
     write_sharded_2d(
-        writers, name, r, c, &mat, eff_dt, shard_axis, imatrix, hessians,
+        qctx, writers, name, r, c, &mat, eff_dt, shard_axis, imatrix, hessians,
     )
 }
 
@@ -1104,6 +1163,7 @@ pub fn write_coalesced_cold_expert_clusters(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_sharded_2d(
+    ctx: &QuantContext,
     writers: &mut [ShardWriter],
     name: &str,
     rows: usize,
@@ -1131,13 +1191,15 @@ pub(super) fn write_sharded_2d(
     } else {
         None
     };
-    let b32_full = active_block32_hessian_for(name, cols);
+    let b32_full = ctx.block32_hessian_for(name, cols);
     for (rank, w) in writers.iter_mut().enumerate() {
         match shard_axis {
             None => {
                 let eff_dt = safe_2d_dtype(dtype, rows, cols);
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
                 let (padded, planes) = encode_plane_matrix_with_block32(
+                    ctx,
+                    name,
                     weights,
                     rows,
                     cols,
@@ -1157,6 +1219,8 @@ pub(super) fn write_sharded_2d(
                 let sub = &weights[r0 * cols..(r0 + shard_rows) * cols];
                 let imp = imatrix.and_then(|t| t.row_importance(name, cols, None));
                 let (padded, planes) = encode_plane_matrix_with_block32(
+                    ctx,
+                    name,
                     sub,
                     shard_rows,
                     cols,
@@ -1193,6 +1257,8 @@ pub(super) fn write_sharded_2d(
                         .and_then(|hb| hb.slice_col_blocks(c0, shard_cols))
                 };
                 let (padded, planes) = encode_plane_matrix_with_block32(
+                    ctx,
+                    name,
                     &sub,
                     rows,
                     shard_cols,

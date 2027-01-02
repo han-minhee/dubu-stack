@@ -2,10 +2,16 @@ use crate::core::dtype::{CoreError, DType};
 use serde::{Deserialize, Serialize};
 
 pub const DUBU_MAGIC: &[u8; 4] = b"DUBU";
+pub const DUBU_FORMAT_VERSION: u32 = 1;
 pub const SHARD_ALIGN: usize = 64;
 pub const SHARD_SSD_ALIGN: usize = 4096;
 pub const SHARD_SSD_EXTENT_ALIGN: usize = 16384;
 pub(super) const PREAMBLE_BYTES: usize = 64;
+pub(super) const PREAMBLE_VERSION_OFFSET: usize = 4;
+pub(super) const PREAMBLE_HEADER_OFF: usize = 8;
+pub(super) const PREAMBLE_HEADER_LEN: usize = 16;
+pub(super) const PREAMBLE_HEADER_SHA256_START: usize = 24;
+pub(super) const PREAMBLE_HEADER_SHA256_END: usize = 56;
 /// Storage tier assignment for `.dubu` tensors and progressive planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,6 +65,10 @@ impl ShardTensorEntry {
 /// Self-contained JSON header embedded at `header_offset` in `.dubu` files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShardHeader {
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub min_reader_version: u32,
     pub arch: String,
     pub rank: usize,
     pub world_size: usize,

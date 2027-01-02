@@ -986,3 +986,137 @@ fn svdquant_lora_compat_composes_without_double_counting_scales() {
         "zero LoRA rank must be rejected"
     );
 }
+
+#[test]
+fn parse_and_validate_comfy_quant_enforces_schema() {
+    let int8_ok = parse_and_validate_comfy_quant(
+        br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256,"schema_version":1}"#,
+        "blk.0.attn.q.comfy_quant",
+    )
+    .unwrap();
+    assert_eq!(int8_ok.format, "int8_tensorwise");
+    assert!(int8_ok.convrot);
+    assert_eq!(int8_ok.convrot_groupsize, Some(256));
+    assert_eq!(int8_ok.schema_version, Some(1));
+    assert_eq!(int8_ok.rank, None);
+
+    for g in [16usize, 64, 256] {
+        let raw =
+            format!(r#"{{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":{g}}}"#);
+        assert!(parse_and_validate_comfy_quant(raw.as_bytes(), "k").is_ok());
+    }
+    assert!(
+        parse_and_validate_comfy_quant(br#"{"format":"int8_tensorwise","convrot":true}"#, "k")
+            .is_ok()
+    );
+    assert!(parse_and_validate_comfy_quant(br#"{"format":"float8_e4m3fn"}"#, "k").is_ok());
+    for r in [16usize, 32, 64] {
+        let raw = format!(
+            r#"{{"format":"svdquant_w4a4","rank":{r},"weight_bits":4,"symmetric":true,"low_rank_dtype":"f16"}}"#
+        );
+        let parsed = parse_and_validate_comfy_quant(raw.as_bytes(), "k").unwrap();
+        assert_eq!(parsed.rank, Some(r));
+    }
+
+    // Invalid format, schema_version, convrot_groupsize, rank, and JSON syntax.
+    assert!(parse_and_validate_comfy_quant(br#"{"format":"nf4_unknown"}"#, "k").is_err());
+    assert!(
+        parse_and_validate_comfy_quant(br#"{"format":"int8_tensorwise","schema_version":2}"#, "k")
+            .is_err()
+    );
+    assert!(
+        parse_and_validate_comfy_quant(
+            br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":128}"#,
+            "k"
+        )
+        .is_err()
+    );
+    assert!(
+        parse_and_validate_comfy_quant(br#"{"format":"svdquant_w4a4","rank":8}"#, "k").is_err()
+    );
+    assert!(parse_and_validate_comfy_quant(b"{not-json", "k").is_err());
+
+    // MediaQuantFormat::tier mapping.
+    assert_eq!(
+        MediaQuantFormat::W8A8Int8ConvRot { group_size: 256 }.tier(),
+        crate::core::dtype::QuantFormatTier::Production
+    );
+    assert_eq!(
+        MediaQuantFormat::Fp8E4M3Scaled.tier(),
+        crate::core::dtype::QuantFormatTier::Production
+    );
+    assert_eq!(
+        MediaQuantFormat::SvdQuantW4A4 { rank: 32 }.tier(),
+        crate::core::dtype::QuantFormatTier::Experimental
+    );
+}
+
+#[test]
+fn w8a8_int8_convrot_with_lora_preserves_linearity_and_snr() {
+    let rows = 32usize;
+    let cols = 256usize;
+    let rank = 8usize;
+    let group_size = 64usize;
+    let scale = 0.35f32;
+
+    let w = lcg_gaussianish(rows * cols, 777);
+    let lora_b = lcg_gaussianish(rows * rank, 888);
+    let lora_a = lcg_gaussianish(rank * cols, 999);
+
+    let mut delta_w = vec![0.0f32; rows * cols];
+    apply_lora_delta_f32(&mut delta_w, rows, cols, &lora_b, &lora_a, rank, scale).unwrap();
+    let mut w_plus_dw = w.clone();
+    apply_lora_delta_f32(&mut w_plus_dw, rows, cols, &lora_b, &lora_a, rank, scale).unwrap();
+
+    // Verify linearity of H_G: (W + ΔW) H_G == W H_G + ΔW H_G.
+    for r in 0..rows {
+        let mut lhs = w_plus_dw[r * cols..(r + 1) * cols].to_vec();
+        let mut w_rot = w[r * cols..(r + 1) * cols].to_vec();
+        let mut dw_rot = delta_w[r * cols..(r + 1) * cols].to_vec();
+        for grp in lhs.chunks_exact_mut(group_size) {
+            apply_regular_hadamard_block_inplace(grp).unwrap();
+        }
+        for grp in w_rot.chunks_exact_mut(group_size) {
+            apply_regular_hadamard_block_inplace(grp).unwrap();
+        }
+        for grp in dw_rot.chunks_exact_mut(group_size) {
+            apply_regular_hadamard_block_inplace(grp).unwrap();
+        }
+        for c in 0..cols {
+            let rhs = w_rot[c] + dw_rot[c];
+            assert!(
+                (lhs[c] - rhs).abs() < 1e-5,
+                "H_G linearity mismatch at ({r},{c}): {} vs {rhs}",
+                lhs[c]
+            );
+        }
+    }
+
+    let (q_i8, scales) = quantize_w8a8_int8_convrot_with_lora(
+        &w, rows, cols, group_size, &lora_b, &lora_a, rank, scale,
+    )
+    .unwrap();
+    let recon = dequantize_w8a8_int8_convrot(&q_i8, &scales, rows, cols, group_size).unwrap();
+    let (psnr_db, sqnr_db, max_abs_err) = distortion_metrics(&w_plus_dw, &recon).unwrap();
+    assert!(
+        sqnr_db >= 40.0,
+        "W8A8 ConvRot+LoRA SQNR too low: {sqnr_db:.2} dB (psnr={psnr_db:.2}, max_err={max_abs_err})"
+    );
+    assert!(
+        psnr_db >= 48.0,
+        "W8A8 ConvRot+LoRA PSNR too low: {psnr_db:.2} dB (sqnr={sqnr_db:.2}, max_err={max_abs_err})"
+    );
+
+    // Shape validation guards.
+    let mut short_w = vec![0.0f32; rows * cols - 1];
+    assert!(apply_lora_delta_f32(&mut short_w, rows, cols, &lora_b, &lora_a, rank, scale).is_err());
+    let mut ok_w = w.clone();
+    assert!(apply_lora_delta_f32(&mut ok_w, rows, cols, &lora_b, &lora_a, 0, scale).is_err());
+    assert!(apply_lora_delta_f32(&mut ok_w, rows, cols, &lora_b, &lora_a, rank, f32::NAN).is_err());
+    assert!(
+        apply_lora_delta_f32(&mut ok_w, rows, cols, &lora_b[1..], &lora_a, rank, scale).is_err()
+    );
+    assert!(
+        apply_lora_delta_f32(&mut ok_w, rows, cols, &lora_b, &lora_a[1..], rank, scale).is_err()
+    );
+}

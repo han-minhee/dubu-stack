@@ -1,16 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 use crate::models::scratch::WeightMatrix;
+use dubu_core::core::media_quant::{ComfyQuantMeta, parse_and_validate_comfy_quant};
 use dubu_core::core::repack_q8_0_bytes;
 use dubu_kernels::kernels::Device;
 
 use super::super::io::{StTensorMeta, read_st_raw_bytes};
-use super::{ComfyQuantMeta, GpuLinearBacking};
+use super::GpuLinearBacking;
 
-pub(super) fn read_comfy_quant_meta(
+pub(in super::super) fn read_comfy_quant_meta(
     file: &mut File,
     data_base: u64,
     tensors: &BTreeMap<String, StTensorMeta>,
@@ -21,9 +22,7 @@ pub(super) fn read_comfy_quant_meta(
         return Ok(None);
     };
     let raw = read_st_raw_bytes(file, data_base, meta)?;
-    let parsed: ComfyQuantMeta = serde_json::from_slice(&raw)
-        .with_context(|| format!("parse comfy_quant JSON for '{key}'"))?;
-    let _ = &parsed.format;
+    let parsed = parse_and_validate_comfy_quant(&raw, &key)?;
     Ok(Some(parsed))
 }
 

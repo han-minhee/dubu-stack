@@ -244,3 +244,187 @@ fn role_classification_path_resolution_and_legacy_dbus_magic() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v1_roundtrip_writes_version_and_header_sha256() {
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!(
+        "dubu_shard_v1_test_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard_path = dir.join("v1.dubu");
+
+    let mut sw = ShardWriter::create(
+        &shard_path,
+        "qwen4",
+        0,
+        1,
+        "tp",
+        "budget",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    sw.add_tensor(
+        "blk.0.attn_q.weight",
+        DType::DQ4,
+        vec![4, 32],
+        4,
+        None,
+        &[("plane_hi", &[7u8; 64])],
+    )
+    .unwrap();
+    let written_header = sw.finish().unwrap();
+    assert_eq!(written_header.format_version, DUBU_FORMAT_VERSION);
+    assert_eq!(written_header.min_reader_version, 1);
+
+    let raw = std::fs::read(&shard_path).unwrap();
+    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    assert_eq!(version, 1);
+    let header_off = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+    let header_len = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    let stored_sha = &raw[24..56];
+    assert!(stored_sha.iter().any(|&b| b != 0));
+    let expected_sha = Sha256::digest(&raw[header_off..header_off + header_len]);
+    assert_eq!(stored_sha, expected_sha.as_slice());
+
+    let sf = ShardFile::open(&shard_path).unwrap();
+    assert_eq!(sf.header.format_version, 1);
+    assert_eq!(sf.header.min_reader_version, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupted_header_byte_fails_sha256_check() {
+    let dir = std::env::temp_dir().join(format!(
+        "dubu_shard_corrupt_test_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard_path = dir.join("corrupt.dubu");
+
+    let sw = ShardWriter::create(
+        &shard_path,
+        "qwen4",
+        0,
+        1,
+        "tp",
+        "budget",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    sw.finish().unwrap();
+
+    let mut raw = std::fs::read(&shard_path).unwrap();
+    let header_off = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+    let header_len = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    let needle = b"budget";
+    let pos = raw[header_off..header_off + header_len]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("recipe string present in JSON header");
+    // Flip a valid ASCII character inside the JSON string so SHA-256 (not JSON parse) rejects it.
+    raw[header_off + pos] = b'B';
+    std::fs::write(&shard_path, &raw).unwrap();
+
+    let err = match ShardFile::open(&shard_path) {
+        Ok(_) => panic!("corrupted header must fail SHA-256 verification"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("checksum"),
+        "expected checksum mismatch error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_v0_file_without_version_fields_opens_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "dubu_shard_v0_test_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard_path = dir.join("legacy_v0.dubu");
+
+    let header_json = serde_json::json!({
+        "arch": "qwen4",
+        "rank": 0,
+        "world_size": 1,
+        "parallel_mode": "tp",
+        "recipe": "budget",
+        "metadata_json": {},
+        "tensors": []
+    });
+    let json_bytes = serde_json::to_vec(&header_json).unwrap();
+    let mut raw = vec![0u8; PREAMBLE_BYTES];
+    raw[0..4].copy_from_slice(DUBU_MAGIC);
+    // bytes 4..8 stay 0 (legacy v0), bytes 24..56 stay 0 (no SHA-256).
+    raw[8..16].copy_from_slice(&(PREAMBLE_BYTES as u64).to_le_bytes());
+    raw[16..24].copy_from_slice(&(json_bytes.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&json_bytes);
+    std::fs::write(&shard_path, &raw).unwrap();
+
+    let sf = ShardFile::open(&shard_path).unwrap();
+    assert_eq!(sf.header.format_version, 0);
+    assert_eq!(sf.header.min_reader_version, 0);
+    assert_eq!(sf.header.arch, "qwen4");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn future_min_reader_version_fails_cleanly() {
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!(
+        "dubu_shard_future_ver_test_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shard_path = dir.join("future.dubu");
+
+    let mut sw = ShardWriter::create(
+        &shard_path,
+        "qwen4",
+        0,
+        1,
+        "tp",
+        "budget",
+        serde_json::json!({}),
+    )
+    .unwrap();
+    sw.header_mut().min_reader_version = 99;
+    sw.finish().unwrap();
+
+    // Also double-check preamble hash matches what reader expects.
+    let raw = std::fs::read(&shard_path).unwrap();
+    let header_off = u64::from_le_bytes(raw[8..16].try_into().unwrap()) as usize;
+    let header_len = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    assert_eq!(
+        &raw[24..56],
+        Sha256::digest(&raw[header_off..header_off + header_len]).as_slice()
+    );
+
+    let err = match ShardFile::open(&shard_path) {
+        Ok(_) => panic!("future min_reader_version must be rejected"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("99") && err.contains("upgrade"),
+        "expected reader upgrade error mentioning version 99, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

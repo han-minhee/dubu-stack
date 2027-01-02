@@ -48,7 +48,14 @@ Pass a directory to `dubu serve <dir>`; files resolve by name:
 - `rank<r>-of-<w>.dubu` — multi-node rank shard
 - `engram.dubu` — optional SSD-offloaded Engram table (auto-detected)
 
-Each file holds a `DUBU` magic preamble + JSON manifest (shapes, dtypes, offsets, tiers), aligned resident weights, and page-aligned cold payloads for NVMe streaming.
+Each file starts with a 64-byte preamble (`0..4` `DUBU` magic, `4..8` format version `u32` LE — `1` for v1, `0` accepted for legacy v0, `8..16` header offset `u64` LE, `16..24` header byte length `u64` LE, `24..56` JSON header SHA-256 digest when non-zero on v1+), followed by aligned resident weights, page-aligned cold payloads for NVMe streaming, and the JSON manifest (`format_version`, `min_reader_version`, shapes, dtypes, offsets, tiers). Readers reject unsupported preamble versions, mismatched header SHA-256 digests, and headers with `min_reader_version > DUBU_FORMAT_VERSION`.
+
+### Format tiers (`QuantFormatTier`)
+
+- **Floating:** `F32`, `F16`, `BF16`, `F8_E4M3`
+- **Production:** `DQ2`, `DQ4`, `DQ6`, `DQ8`, `Q8_0`, media `W8A8Int8ConvRot`, media `Fp8E4M3Scaled`
+- **Experimental:** `DQ2_64`, `DQ3`, `DQ3X`, `DQ4R`, `DQ5`, `MXFP4`, `NVFP4`, media `SvdQuantW4A4`
+- **LegacyGguf:** `Q4_0`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`
 
 ## Sidecar files
 

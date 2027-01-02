@@ -1,6 +1,11 @@
-use super::{DUBU_MAGIC, PREAMBLE_BYTES, ShardHeader, ShardTensorEntry, cache_err};
+use super::{
+    DUBU_FORMAT_VERSION, DUBU_MAGIC, PREAMBLE_BYTES, PREAMBLE_HEADER_LEN, PREAMBLE_HEADER_OFF,
+    PREAMBLE_HEADER_SHA256_END, PREAMBLE_HEADER_SHA256_START, PREAMBLE_VERSION_OFFSET, ShardHeader,
+    ShardTensorEntry, cache_err,
+};
 use crate::core::dtype::{CoreError, Result};
 use memmap2::Mmap;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -74,14 +79,26 @@ impl ShardFile {
         if &mmap[0..4] != DUBU_MAGIC {
             return Err(CoreError::CacheError("invalid dubu magic".into()));
         }
-        let version = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
-        if version != 0 && version != 1 {
+        let version = u32::from_le_bytes(
+            mmap[PREAMBLE_VERSION_OFFSET..PREAMBLE_VERSION_OFFSET + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if version != 0 && version != DUBU_FORMAT_VERSION {
             return Err(CoreError::CacheError(format!(
-                "unsupported .dubu version {version} (expected 0 or 1)"
+                "unsupported .dubu version {version} (expected 0 or {DUBU_FORMAT_VERSION})"
             )));
         }
-        let header_offset_u64 = u64::from_le_bytes(mmap[8..16].try_into().unwrap());
-        let header_len_u64 = u64::from_le_bytes(mmap[16..24].try_into().unwrap());
+        let header_offset_u64 = u64::from_le_bytes(
+            mmap[PREAMBLE_HEADER_OFF..PREAMBLE_HEADER_OFF + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let header_len_u64 = u64::from_le_bytes(
+            mmap[PREAMBLE_HEADER_LEN..PREAMBLE_HEADER_LEN + 8]
+                .try_into()
+                .unwrap(),
+        );
         const MAX_SHARD_HEADER_BYTES: u64 = 64 * 1024 * 1024;
         if header_len_u64 > MAX_SHARD_HEADER_BYTES {
             return Err(CoreError::CacheError(format!(
@@ -99,8 +116,28 @@ impl ShardFile {
                 ".dubu header extends beyond EOF".into(),
             ));
         }
-        let header: ShardHeader = serde_json::from_slice(&mmap[header_offset..header_end])
+        let header_bytes = &mmap[header_offset..header_end];
+        if version >= 1 {
+            let expected_sha = &mmap[PREAMBLE_HEADER_SHA256_START..PREAMBLE_HEADER_SHA256_END];
+            if expected_sha.iter().any(|&b| b != 0) {
+                let actual_sha = Sha256::digest(header_bytes);
+                if actual_sha.as_slice() != expected_sha {
+                    return Err(CoreError::CacheError(format!(
+                        ".dubu header SHA-256 checksum mismatch (expected {}, got {})",
+                        hex::encode(expected_sha),
+                        hex::encode(actual_sha)
+                    )));
+                }
+            }
+        }
+        let header: ShardHeader = serde_json::from_slice(header_bytes)
             .map_err(|e| CoreError::CacheError(format!("invalid .dubu header json: {e}")))?;
+        if header.min_reader_version > DUBU_FORMAT_VERSION {
+            return Err(CoreError::CacheError(format!(
+                ".dubu requires reader version {} (supported <= {DUBU_FORMAT_VERSION}); reader upgrade required",
+                header.min_reader_version
+            )));
+        }
         let mut index = HashMap::with_capacity(header.tensors.len());
         for (i, t) in header.tensors.iter().enumerate() {
             index.insert(t.name.clone(), i);

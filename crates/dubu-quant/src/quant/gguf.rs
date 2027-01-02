@@ -69,6 +69,7 @@ pub(super) fn load_gguf_2d_f32(gguf: &GgufFile, name: &str) -> Result<(usize, us
 }
 
 pub(super) fn quantize_gguf_model(
+    qctx: &QuantContext,
     gguf: &GgufFile,
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
@@ -178,6 +179,8 @@ pub(super) fn quantize_gguf_model(
                         })?;
                 }
                 let (padded, planes) = encode_plane_matrix(
+                    qctx,
+                    name,
                     &mat,
                     total_rows,
                     cols,
@@ -252,6 +255,8 @@ pub(super) fn quantize_gguf_model(
                         .and_then(|ha| ha.get_rotated(name, cols).transpose())
                         .transpose()?;
                     let (padded, planes) = encode_plane_matrix(
+                        qctx,
+                        &slice_name,
                         &mat,
                         erows,
                         cols,
@@ -422,6 +427,8 @@ pub(super) fn quantize_gguf_model(
                         sub.extend_from_slice(&mat[r0 * cols..(r0 + local_step_rows) * cols]);
                     }
                     let (padded, planes) = encode_plane_matrix(
+                        qctx,
+                        name,
                         &sub,
                         out_rows,
                         cols,
@@ -534,14 +541,14 @@ pub(super) fn quantize_gguf_model(
                     || rows * cols > 50_000_000)
             {
                 write_streaming_host_2d(
-                    writers, gguf, name, rows, cols, target_dt, axis, imatrix, hessians,
+                    qctx, writers, gguf, name, rows, cols, target_dt, axis, imatrix, hessians,
                 )?;
                 continue;
             }
             let (rows, cols, mut mat) = load_gguf_2d_f32(gguf, name)?;
             maybe_fold_lora_2d(name, &mut mat, rows, cols, lora, lora_matched)?;
             write_sharded_2d(
-                writers, name, rows, cols, &mat, target_dt, axis, imatrix, hessians,
+                qctx, writers, name, rows, cols, &mat, target_dt, axis, imatrix, hessians,
             )?;
             continue;
         }
@@ -597,8 +604,8 @@ pub(super) fn quantize_gguf_model(
                 let (mut g_sr, mut g_pad) = (0usize, 0usize);
                 let (mut u_sr, mut u_pad) = (0usize, 0usize);
 
-                let b32_g = active_block32_hessian_for(&gate_name, cols);
-                let b32_u = active_block32_hessian_for(&up_name, cols);
+                let b32_g = qctx.block32_hessian_for(&gate_name, cols);
+                let b32_u = qctx.block32_hessian_for(&up_name, cols);
                 for e in 0..n_exp {
                     let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
                     let mut mat = vec![0.0f32; erows * cols];
@@ -628,6 +635,8 @@ pub(super) fn quantize_gguf_model(
                         let g_eff_dt = safe_2d_dtype(gate_dt, s, cols);
                         let u_eff_dt = safe_2d_dtype(up_dt, s, cols);
                         let (gp, g_planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &gate_name,
                             &g_slice[r0 * cols..(r0 + s) * cols],
                             s,
                             cols,
@@ -637,6 +646,8 @@ pub(super) fn quantize_gguf_model(
                             b32_g.as_ref(),
                         )?;
                         let (up, u_planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &up_name,
                             &u_slice[r0 * cols..(r0 + s) * cols],
                             s,
                             cols,
@@ -705,7 +716,7 @@ pub(super) fn quantize_gguf_model(
             let mut out_cols = 0usize;
             let mut exp_padded = 0usize;
 
-            let b32_full = active_block32_hessian_for(name, cols);
+            let b32_full = qctx.block32_hessian_for(name, cols);
             for e in 0..n_exp {
                 let eraw = &raw[e * exp_bytes..(e + 1) * exp_bytes];
                 let mut mat = vec![0.0f32; erows * cols];
@@ -750,6 +761,8 @@ pub(super) fn quantize_gguf_model(
                         safe_2d_dtype(target_dt, erows, sc)
                     };
                     let (padded, planes) = encode_plane_matrix_with_block32(
+                        qctx,
+                        name,
                         &sub,
                         sr,
                         sc,

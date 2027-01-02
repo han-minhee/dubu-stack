@@ -7,6 +7,7 @@ use super::super::recipe::*;
 use super::super::*;
 
 pub(in crate::quant) fn quantize_hf_model(
+    qctx: &QuantContext,
     st: &mut SafeTensorsSource,
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
@@ -25,6 +26,7 @@ pub(in crate::quant) fn quantize_hf_model(
             .context("missing embed_tokens")?;
         let (r, c, w) = st.load_linear_f32(&emb_key)?;
         write_sharded_2d(
+            qctx,
             writers,
             "token_embd.weight",
             r,
@@ -43,6 +45,7 @@ pub(in crate::quant) fn quantize_hf_model(
             .context("missing lm_head")?;
         let (r, c, w) = st.load_linear_f32(&out_key)?;
         write_sharded_2d(
+            qctx,
             writers,
             "output.weight",
             r,
@@ -89,6 +92,7 @@ pub(in crate::quant) fn quantize_hf_model(
             let gname = format!("blk.{l}.{gg_s}.weight");
             maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
             write_sharded_2d(
+                qctx,
                 writers,
                 &gname,
                 rows,
@@ -127,6 +131,7 @@ pub(in crate::quant) fn quantize_hf_model(
                     None
                 };
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -159,6 +164,7 @@ pub(in crate::quant) fn quantize_hf_model(
                 let gname = format!("blk.{l}.{gg_s}.weight");
                 maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -173,6 +179,7 @@ pub(in crate::quant) fn quantize_hf_model(
         } else {
             let (rr, rc, gate_w) = st.load_linear_f32(&format!("{lp}.block_sparse_moe.gate"))?;
             write_sharded_2d(
+                qctx,
                 writers,
                 &format!("blk.{l}.ffn_gate_inp.weight"),
                 rr,
@@ -209,6 +216,7 @@ pub(in crate::quant) fn quantize_hf_model(
                 let gname = format!("blk.{l}.{gg_s}.weight");
                 maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     rows,
@@ -240,7 +248,7 @@ pub(in crate::quant) fn quantize_hf_model(
                 for e in 0..config.n_experts {
                     let base = format!("{lp}.block_sparse_moe.experts.{e}.{st_w}");
                     let (erows, ecols, mat) = st.load_linear_f32(&base)?;
-                    let b32_full = active_block32_hessian_for(&gname, ecols);
+                    let b32_full = qctx.block32_hessian_for(&gname, ecols);
                     for rank in 0..tp {
                         let (sr, sc, sub, imp, b32_sub) = if axis == 0 {
                             let s = erows / tp;
@@ -267,6 +275,8 @@ pub(in crate::quant) fn quantize_hf_model(
                             (erows, s, slice_cols(&mat, erows, ecols, c0, s), imp, b32_s)
                         };
                         let (padded, planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &gname,
                             &sub,
                             sr,
                             sc,

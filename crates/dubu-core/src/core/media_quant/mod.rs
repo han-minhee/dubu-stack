@@ -7,7 +7,8 @@
 //! with ComfyUI / `comfy-kitchen` (`comfy_quant` per-module JSON metadata) and native `dubu`
 //! inference.
 
-use anyhow::{Result, bail, ensure};
+use crate::core::dtype::QuantFormatTier;
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 mod fp8_convrot;
@@ -18,8 +19,9 @@ mod svdquant;
 mod tests;
 
 pub use fp8_convrot::{
-    apply_regular_hadamard_block_inplace, dequantize_fp8_e4m3_scaled, dequantize_w8a8_int8_convrot,
-    f32_to_fp8_e4m3fn, fp8_e4m3fn_to_f32, quantize_fp8_e4m3_scaled, quantize_w8a8_int8_convrot,
+    apply_lora_delta_f32, apply_regular_hadamard_block_inplace, dequantize_fp8_e4m3_scaled,
+    dequantize_w8a8_int8_convrot, f32_to_fp8_e4m3fn, fp8_e4m3fn_to_f32, quantize_fp8_e4m3_scaled,
+    quantize_w8a8_int8_convrot, quantize_w8a8_int8_convrot_with_lora,
 };
 pub use metrics::{
     DistortionStats, dequantize_w4_symmetric_per_row, distortion_metrics,
@@ -53,6 +55,54 @@ pub fn validate_svdquant_rank(rank: usize) -> Result<()> {
         "invalid SVDQuant rank {rank} (expected one of 16, 32, 64)"
     );
     Ok(())
+}
+
+/// Canonical metadata parsed from a `<layer>.comfy_quant` JSON tensor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComfyQuantMeta {
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub convrot: bool,
+    #[serde(default)]
+    pub convrot_groupsize: Option<usize>,
+    #[serde(default)]
+    pub schema_version: Option<u32>,
+    #[serde(default)]
+    pub rank: Option<usize>,
+}
+
+/// Parse and strictly validate a `<layer>.comfy_quant` JSON payload.
+pub fn parse_and_validate_comfy_quant(raw: &[u8], key: &str) -> Result<ComfyQuantMeta> {
+    let meta: ComfyQuantMeta = serde_json::from_slice(raw)
+        .with_context(|| format!("parse comfy_quant JSON for '{key}'"))?;
+    match meta.format.as_str() {
+        "int8_tensorwise" | "float8_e4m3fn" | "svdquant_w4a4" => {}
+        other => bail!(
+            "unsupported comfy_quant format '{other}' for '{key}' (expected int8_tensorwise, float8_e4m3fn, or svdquant_w4a4)"
+        ),
+    }
+    if let Some(version) = meta.schema_version {
+        ensure!(
+            version == 1,
+            "unsupported comfy_quant schema_version {version} for '{key}' (expected 1)"
+        );
+    }
+    if meta.convrot
+        && let Some(group_size) = meta.convrot_groupsize
+    {
+        ensure!(
+            matches!(group_size, 16 | 64 | 256),
+            "invalid comfy_quant convrot_groupsize {group_size} for '{key}' (expected 16, 64, or 256)"
+        );
+    }
+    if meta.format == "svdquant_w4a4"
+        && let Some(rank) = meta.rank
+    {
+        validate_svdquant_rank(rank)
+            .with_context(|| format!("invalid comfy_quant rank for '{key}'"))?;
+    }
+    Ok(meta)
 }
 
 /// Compute-native media quantization format.
@@ -123,6 +173,14 @@ impl MediaQuantFormat {
                 64 => "svdquant_w4a4_r64",
                 _ => "svdquant_w4a4",
             },
+        }
+    }
+
+    /// Canonical lifecycle tier for this media quantization format.
+    pub const fn tier(self) -> QuantFormatTier {
+        match self {
+            Self::W8A8Int8ConvRot { .. } | Self::Fp8E4M3Scaled => QuantFormatTier::Production,
+            Self::SvdQuantW4A4 { .. } => QuantFormatTier::Experimental,
         }
     }
 }

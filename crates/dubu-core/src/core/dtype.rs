@@ -17,6 +17,15 @@ pub enum CoreError {
 
 pub type Result<T> = std::result::Result<T, CoreError>;
 
+/// Lifecycle and support tier for tensor and quantization formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QuantFormatTier {
+    Floating,
+    Production,
+    Experimental,
+    LegacyGguf,
+}
+
 /// Tensor element / block storage data types supported by dubu-engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[allow(non_camel_case_types)]
@@ -182,6 +191,35 @@ impl DType {
         !matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
 
+    /// Canonical lifecycle tier for this data type.
+    pub const fn quant_tier(self) -> QuantFormatTier {
+        match self {
+            Self::F32 | Self::F16 | Self::BF16 | Self::F8_E4M3 => QuantFormatTier::Floating,
+            Self::DQ2 | Self::DQ4 | Self::DQ6 | Self::DQ8 | Self::Q8_0 => {
+                QuantFormatTier::Production
+            }
+            Self::DQ2_64
+            | Self::DQ3
+            | Self::DQ3X
+            | Self::DQ4R
+            | Self::DQ5
+            | Self::MXFP4
+            | Self::NVFP4 => QuantFormatTier::Experimental,
+            Self::Q4_0
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q2_K
+            | Self::Q3_K
+            | Self::Q4_K
+            | Self::Q5_K
+            | Self::Q6_K
+            | Self::IQ3_XXS
+            | Self::IQ3_S
+            | Self::IQ4_NL
+            | Self::IQ4_XS => QuantFormatTier::LegacyGguf,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::F32 => "f32",
@@ -311,5 +349,42 @@ mod tests {
         assert_eq!(DType::IQ3_S.row_bytes(512).unwrap(), 220);
         assert_eq!(DType::IQ3_S.soa_row_bytes(512).unwrap(), 220);
         assert!(DType::IQ3_S.row_bytes(255).is_err());
+    }
+
+    #[test]
+    fn quant_format_tier_classification() {
+        for dt in [DType::F32, DType::F16, DType::BF16, DType::F8_E4M3] {
+            assert_eq!(dt.quant_tier(), QuantFormatTier::Floating);
+        }
+        for dt in [DType::DQ2, DType::DQ4, DType::DQ6, DType::DQ8, DType::Q8_0] {
+            assert_eq!(dt.quant_tier(), QuantFormatTier::Production);
+        }
+        for dt in [
+            DType::DQ2_64,
+            DType::DQ3,
+            DType::DQ3X,
+            DType::DQ4R,
+            DType::DQ5,
+            DType::MXFP4,
+            DType::NVFP4,
+        ] {
+            assert_eq!(dt.quant_tier(), QuantFormatTier::Experimental);
+        }
+        for dt in [
+            DType::Q4_0,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q2_K,
+            DType::Q3_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
+            DType::IQ3_XXS,
+            DType::IQ3_S,
+            DType::IQ4_NL,
+            DType::IQ4_XS,
+        ] {
+            assert_eq!(dt.quant_tier(), QuantFormatTier::LegacyGguf);
+        }
     }
 }

@@ -65,6 +65,98 @@ pub fn apply_regular_hadamard_block_inplace(block: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Fold a low-rank LoRA delta into a row-major weight matrix in place:
+/// `W'[out_dim, in_dim] = W + scale * (B[out_dim, rank] @ A[rank, in_dim])`.
+pub fn apply_lora_delta_f32(
+    weight: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    lora_b: &[f32],
+    lora_a: &[f32],
+    rank: usize,
+    scale: f32,
+) -> Result<()> {
+    ensure!(rank > 0, "LoRA rank must be > 0");
+    ensure!(scale.is_finite(), "LoRA scale must be finite, got {scale}");
+    let expected_w = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| anyhow::anyhow!("weight shape {out_dim}x{in_dim} overflows usize"))?;
+    let expected_b = out_dim
+        .checked_mul(rank)
+        .ok_or_else(|| anyhow::anyhow!("lora_b shape {out_dim}x{rank} overflows usize"))?;
+    let expected_a = rank
+        .checked_mul(in_dim)
+        .ok_or_else(|| anyhow::anyhow!("lora_a shape {rank}x{in_dim} overflows usize"))?;
+    ensure!(
+        weight.len() == expected_w,
+        "weight length {} != out_dim({out_dim}) * in_dim({in_dim})",
+        weight.len()
+    );
+    ensure!(
+        lora_b.len() == expected_b,
+        "lora_b length {} != out_dim({out_dim}) * rank({rank})",
+        lora_b.len()
+    );
+    ensure!(
+        lora_a.len() == expected_a,
+        "lora_a length {} != rank({rank}) * in_dim({in_dim})",
+        lora_a.len()
+    );
+    ensure!(
+        lora_b.iter().all(|v| v.is_finite()) && lora_a.iter().all(|v| v.is_finite()),
+        "LoRA factors must be finite"
+    );
+    if scale == 0.0 || out_dim == 0 || in_dim == 0 {
+        return Ok(());
+    }
+    weight
+        .par_chunks_exact_mut(in_dim)
+        .enumerate()
+        .for_each(|(r, w_row)| {
+            let b_row = &lora_b[r * rank..(r + 1) * rank];
+            for (k, &bk) in b_row.iter().enumerate() {
+                let s_bk = scale * bk;
+                if s_bk == 0.0 {
+                    continue;
+                }
+                let a_row = &lora_a[k * in_dim..(k + 1) * in_dim];
+                for (w, &ak) in w_row.iter_mut().zip(a_row.iter()) {
+                    *w += s_bk * ak;
+                }
+            }
+        });
+    Ok(())
+}
+
+/// Fold an offline LoRA delta `scale * (B @ A)` into `weights` before applying regular
+/// Hadamard `convrot` rotation and per-row symmetric INT8 quantization.
+///
+/// By linearity of `H_G`, `(W + ΔW) H_G = W H_G + ΔW H_G`, preserving exact rotated-domain
+/// semantics while keeping runtime inference on the single INT8 WMMA path.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_w8a8_int8_convrot_with_lora(
+    weights: &[f32],
+    rows: usize,
+    cols: usize,
+    group_size: usize,
+    lora_b: &[f32],
+    lora_a: &[f32],
+    rank: usize,
+    scale: f32,
+) -> Result<(Vec<i8>, Vec<f32>)> {
+    let expected_w = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("weight shape {rows}x{cols} overflows usize"))?;
+    ensure!(
+        weights.len() == expected_w,
+        "weight length {} != rows({rows}) * cols({cols})",
+        weights.len()
+    );
+    let mut merged = weights.to_vec();
+    apply_lora_delta_f32(&mut merged, rows, cols, lora_b, lora_a, rank, scale)?;
+    quantize_w8a8_int8_convrot(&merged, rows, cols, group_size)
+}
+
 /// Quantize a 2D weight matrix `[rows, cols]` to ComfyUI-compatible W8A8 INT8 ConvRot.
 ///
 /// Returns `(q_i8_row_major, row_scales_f32)`.

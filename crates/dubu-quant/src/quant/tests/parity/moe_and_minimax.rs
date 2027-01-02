@@ -228,9 +228,7 @@ fn moe_u3_sliced_shard_forward_parity() {
 
 #[test]
 fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
-    let _serial = GUARD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ldlq_guard = BlockLdlqGuard::enter(true);
-    let _e2e_guard = E2eQpGuard::enter(true);
+    let qctx = QuantContext::from_flags(true, true, false, false, None);
     // Synthetic MiniMax-M3.1-Flash expert mixed-precision (4.25 / 3.25 / 2.25 bpw) + E2E-QP
     // + 4 KiB coalesced `(gate+up+down)` SSD cold-tail tier roundtrip.
     let rows = 64usize;
@@ -240,9 +238,39 @@ fn minimax_m3_mixed_precision_e2e_qp_and_coalesced_ssd_tier_parity() {
         .collect();
     let imp: Vec<f32> = (0..cols).map(|c| 1.0 + (c as f32) * 0.05).collect();
 
-    let (p4, planes4) = encode_plane_matrix(&w, rows, cols, DType::DQ4, Some(&imp), None).unwrap();
-    let (p3, planes3) = encode_plane_matrix(&w, rows, cols, DType::DQ3, Some(&imp), None).unwrap();
-    let (p2, planes2) = encode_plane_matrix(&w, rows, cols, DType::DQ2, Some(&imp), None).unwrap();
+    let (p4, planes4) = encode_plane_matrix(
+        &qctx,
+        "test.dq4",
+        &w,
+        rows,
+        cols,
+        DType::DQ4,
+        Some(&imp),
+        None,
+    )
+    .unwrap();
+    let (p3, planes3) = encode_plane_matrix(
+        &qctx,
+        "test.dq3",
+        &w,
+        rows,
+        cols,
+        DType::DQ3,
+        Some(&imp),
+        None,
+    )
+    .unwrap();
+    let (p2, planes2) = encode_plane_matrix(
+        &qctx,
+        "test.dq2",
+        &w,
+        rows,
+        cols,
+        DType::DQ2,
+        Some(&imp),
+        None,
+    )
+    .unwrap();
     assert_eq!(p4, rows);
     assert_eq!(p3, rows);
     assert_eq!(p2, rows);

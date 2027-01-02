@@ -1,8 +1,10 @@
 use super::{
-    DUBU_MAGIC, PREAMBLE_BYTES, SHARD_ALIGN, SHARD_SSD_ALIGN, ShardHeader, ShardPlane,
-    ShardTensorEntry, StorageTier, cache_err,
+    DUBU_FORMAT_VERSION, DUBU_MAGIC, PREAMBLE_BYTES, PREAMBLE_HEADER_OFF,
+    PREAMBLE_HEADER_SHA256_END, PREAMBLE_HEADER_SHA256_START, PREAMBLE_VERSION_OFFSET, SHARD_ALIGN,
+    SHARD_SSD_ALIGN, ShardHeader, ShardPlane, ShardTensorEntry, StorageTier, cache_err,
 };
 use crate::core::dtype::{CoreError, DType, Result, align_up};
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -39,14 +41,17 @@ impl ShardWriter {
             .open(path)
             .map_err(cache_err)?;
         let mut writer = BufWriter::with_capacity(4 << 20, file);
-        let preamble = [DUBU_MAGIC[0], DUBU_MAGIC[1], DUBU_MAGIC[2], DUBU_MAGIC[3]];
         let mut hdr_preamble = [0u8; PREAMBLE_BYTES];
-        hdr_preamble[0..4].copy_from_slice(&preamble);
+        hdr_preamble[0..4].copy_from_slice(DUBU_MAGIC);
+        hdr_preamble[PREAMBLE_VERSION_OFFSET..PREAMBLE_VERSION_OFFSET + 4]
+            .copy_from_slice(&DUBU_FORMAT_VERSION.to_le_bytes());
         writer.write_all(&hdr_preamble).map_err(cache_err)?;
         Ok(Self {
             writer,
             cursor: PREAMBLE_BYTES as u64,
             header: ShardHeader {
+                format_version: DUBU_FORMAT_VERSION,
+                min_reader_version: DUBU_FORMAT_VERSION,
                 arch: arch.into(),
                 rank,
                 world_size,
@@ -289,7 +294,7 @@ impl ShardWriter {
         Ok(())
     }
 
-    /// Flush payloads, append JSON header, and patch preamble pointers at bytes `8..24`.
+    /// Flush payloads, append JSON header, and patch preamble pointers (`8..24`) and SHA-256 (`24..56`).
     pub fn finish(mut self) -> Result<ShardHeader> {
         let aligned = align_up(self.cursor as usize, SHARD_ALIGN) as u64;
         if aligned > self.cursor {
@@ -301,6 +306,11 @@ impl ShardWriter {
         let header_offset = self.cursor;
         let json = serde_json::to_vec(&self.header).map_err(cache_err)?;
         let header_len = json.len() as u64;
+        let header_sha256 = Sha256::digest(&json);
+        debug_assert_eq!(
+            header_sha256.len(),
+            PREAMBLE_HEADER_SHA256_END - PREAMBLE_HEADER_SHA256_START
+        );
         self.writer.write_all(&json).map_err(cache_err)?;
         self.writer.flush().map_err(cache_err)?;
 
@@ -308,10 +318,15 @@ impl ShardWriter {
             .writer
             .into_inner()
             .map_err(|e| cache_err(e.into_error()))?;
-        file.seek(SeekFrom::Start(8)).map_err(cache_err)?;
+        file.seek(SeekFrom::Start(PREAMBLE_HEADER_OFF as u64))
+            .map_err(cache_err)?;
         file.write_all(&header_offset.to_le_bytes())
             .map_err(cache_err)?;
         file.write_all(&header_len.to_le_bytes())
+            .map_err(cache_err)?;
+        file.seek(SeekFrom::Start(PREAMBLE_HEADER_SHA256_START as u64))
+            .map_err(cache_err)?;
+        file.write_all(header_sha256.as_slice())
             .map_err(cache_err)?;
         file.flush().map_err(cache_err)?;
         Ok(self.header)

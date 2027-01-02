@@ -10,6 +10,7 @@ use super::super::*;
 /// (FP8 E4M3 with 128x128 `weight_scale_inv` or BF16/F32) into `.dubu` TP shards.
 /// Ignores the vision tower (`model.visual.*`, `linear_proj.*`).
 pub(in crate::quant) fn quantize_hf_ling3(
+    qctx: &QuantContext,
     st: &mut SafeTensorsSource,
     config: &ModelConfig,
     recipe: &ResolvedRecipe,
@@ -50,6 +51,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
             bail!("token_embd rows {r} not divisible by tp={tp}");
         }
         write_sharded_2d(
+            qctx,
             writers,
             "token_embd.weight",
             r,
@@ -70,6 +72,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
             bail!("lm_head rows {r} not divisible by tp={tp}");
         }
         write_sharded_2d(
+            qctx,
             writers,
             "output.weight",
             r,
@@ -137,8 +140,16 @@ pub(in crate::quant) fn quantize_hf_ling3(
                     }
                 }
             }
-            let (pad, planes) =
-                encode_plane_matrix(&head_mat, local_nh * out_dim, in_dim, eff_dt, None, None)?;
+            let (pad, planes) = encode_plane_matrix(
+                qctx,
+                dst_name,
+                &head_mat,
+                local_nh * out_dim,
+                in_dim,
+                eff_dt,
+                None,
+                None,
+            )?;
             let refs: Vec<(&str, &[u8])> = planes.iter().map(|(n, b)| (*n, b.as_slice())).collect();
             w.add_tensor(
                 dst_name,
@@ -193,7 +204,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
                 } else {
                     recipe.tensor_dtype(&gname, Some(l), n_layers, n_dense_lead)
                 };
-                write_sharded_2d(writers, &gname, r, c, &w, dt, axis, imatrix, hessians)?;
+                write_sharded_2d(qctx, writers, &gname, r, c, &w, dt, axis, imatrix, hessians)?;
             }
             let (_, qan) =
                 st.load_norm_f32_direct(&format!("{lp}.attention.q_a_layernorm.weight"))?;
@@ -272,6 +283,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
                 let gname = format!("blk.{l}.{dst_s}.weight");
                 maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     r,
@@ -339,6 +351,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
                 let gname = format!("blk.{l}.{dst_s}.weight");
                 maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                 write_sharded_2d(
+                    qctx,
                     writers,
                     &gname,
                     r,
@@ -353,6 +366,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
         } else {
             let (rr, rc, rw) = st.load_linear_f32_direct(&format!("{lp}.mlp.gate"))?;
             write_sharded_2d(
+                qctx,
                 writers,
                 &format!("blk.{l}.ffn_gate_inp.weight"),
                 rr,
@@ -396,6 +410,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
                     let gname = format!("blk.{l}.{dst_s}.weight");
                     maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                     write_sharded_2d(
+                        qctx,
                         writers,
                         &gname,
                         r,
@@ -436,7 +451,7 @@ pub(in crate::quant) fn quantize_hf_ling3(
                 let mut padded_r = local_r;
                 let mut shard_scratch = vec![0.0f32; local_r * local_c];
 
-                let b32_full = active_block32_hessian_for(&gname, full_c);
+                let b32_full = qctx.block32_hessian_for(&gname, full_c);
                 for e in 0..n_exp {
                     let base = format!("{lp}.mlp.experts.{e}.{proj_src}");
                     let (r, c, w) = st.load_linear_f32_direct(&base)?;
@@ -471,6 +486,8 @@ pub(in crate::quant) fn quantize_hf_ling3(
                             .and_then(|ha| ha.get_rotated(&gname, local_c).transpose())
                             .transpose()?;
                         let (pr, planes) = encode_plane_matrix_with_block32(
+                            qctx,
+                            &gname,
                             mat_slice,
                             local_r,
                             local_c,

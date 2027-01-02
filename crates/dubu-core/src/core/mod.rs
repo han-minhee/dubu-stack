@@ -54,7 +54,7 @@ pub use config::{
     PartialSpeculativeConfig, PartialSsdConfig, RuntimeConfig, ServerStackConfig,
     SpeculativeConfig,
 };
-pub use dtype::{CoreError, DType, Result, align_up};
+pub use dtype::{CoreError, DType, QuantFormatTier, Result, align_up};
 pub use gsq::{
     GsqConfig, gsq_optimize_block32, gsq_quantize_fwht_codes_hessian, quantize_u2_i8_64_gsq,
     quantize_u2_i8_gsq, quantize_u2_i8_gsq_hessian, quantize_u3_sliced_gsq,
@@ -116,24 +116,25 @@ pub use rowquad::{
     GAUSS_2BIT_MAGS, GAUSS_2BIT_THRESH, GAUSS_3BIT_MAGS, KV_Q2_CENTROIDS, KV_Q3_CENTROIDS,
     QuantQualityMetrics, RepackedU2I8, RepackedU2I8_64, RepackedU3Sliced, RepackedU8H,
     RepackedUProg24, RepackedUProg45, RepackedUProg46, RepackedURes24, RepackedUSpq3Ldlq,
-    SPQ3_LDLQ_OUTLIERS_PER_ROW, bf16_bits_to_f32, cpu_matvec_f32, dequantize_kv_q2_h_row,
+    SPQ3_LDLQ_OUTLIERS_PER_ROW, UE5M3_MAX_VAL, UE5M3_MIN_NORMAL, Ue5m3Clamp, Ue5m3RangeStats,
+    audit_rowquad_ue5m3_scales, bf16_bits_to_f32, cpu_matvec_f32, dequantize_kv_q2_h_row,
     dequantize_kv_q3_h_row, dequantize_kv_q4_h_row, dequantize_u2_i8_64_row, dequantize_u2_i8_row,
     dequantize_u3_sliced_row, dequantize_u8_h_row, dequantize_uprog24_row, dequantize_uprog45_row,
     dequantize_uprog46_row, dequantize_ures24_row, dequantize_uspq3_ldlq_row,
-    evaluate_quant_quality, f32_to_bf16_bits, f32_to_ue5m3, fwht_block32_inplace, fwht_blocks32,
-    pack_bf16_pair, quantize_kv_q2_h_row, quantize_kv_q3_h_row, quantize_kv_q4_h_row,
-    quantize_u2_i8, quantize_u2_i8_64, quantize_u2_i8_64_with_imatrix, quantize_u2_i8_with_imatrix,
-    quantize_u3_sliced, quantize_u3_sliced_with_imatrix, quantize_u8_h, quantize_u8_h_with_imatrix,
-    quantize_uprog24, quantize_uprog24_with_imatrix, quantize_uprog45,
-    quantize_uprog45_with_imatrix, quantize_uprog46, quantize_uprog46_with_imatrix,
-    quantize_ures24, quantize_ures24_with_imatrix, quantize_uspq3_ldlq,
-    quantize_uspq3_ldlq_with_imatrix, ue5m3_to_f32,
+    evaluate_quant_quality, f32_to_bf16_bits, f32_to_ue5m3, f32_to_ue5m3_checked,
+    fwht_block32_inplace, fwht_blocks32, pack_bf16_pair, quantize_kv_q2_h_row,
+    quantize_kv_q3_h_row, quantize_kv_q4_h_row, quantize_u2_i8, quantize_u2_i8_64,
+    quantize_u2_i8_64_with_imatrix, quantize_u2_i8_with_imatrix, quantize_u3_sliced,
+    quantize_u3_sliced_with_imatrix, quantize_u8_h, quantize_u8_h_with_imatrix, quantize_uprog24,
+    quantize_uprog24_with_imatrix, quantize_uprog45, quantize_uprog45_with_imatrix,
+    quantize_uprog46, quantize_uprog46_with_imatrix, quantize_ures24, quantize_ures24_with_imatrix,
+    quantize_uspq3_ldlq, quantize_uspq3_ldlq_with_imatrix, ue5m3_to_f32,
 };
 pub use shard::{
-    DUBU_MAGIC, FileRole, SHARD_ALIGN, SHARD_SSD_ALIGN, SHARD_SSD_EXTENT_ALIGN, ShardFile,
-    ShardHeader, ShardPlane, ShardPlaneRegion, ShardPlaneView, ShardStreamingPlane,
-    ShardTensorEntry, ShardWriter, StorageTier, classify_shard_filename, engram_filename,
-    find_engram_path, is_shard_extension, resolve_shard_path, weight_filename,
+    DUBU_FORMAT_VERSION, DUBU_MAGIC, FileRole, SHARD_ALIGN, SHARD_SSD_ALIGN,
+    SHARD_SSD_EXTENT_ALIGN, ShardFile, ShardHeader, ShardPlane, ShardPlaneRegion, ShardPlaneView,
+    ShardStreamingPlane, ShardTensorEntry, ShardWriter, StorageTier, classify_shard_filename,
+    engram_filename, find_engram_path, is_shard_extension, resolve_shard_path, weight_filename,
 };
 pub use ssd::{
     AsyncBlockStore, AsyncBlockStoreBackend, BlockIoEngine, BlockReadBatch, BlockReadOp,
