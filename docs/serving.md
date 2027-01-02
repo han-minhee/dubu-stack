@@ -32,7 +32,21 @@ curl http://127.0.0.1:13828/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-`qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin routes live at `/admin/v1/*` (loopback-only unless `server.admin_key_file` is set). `/healthz`, `/readyz`, and `/metrics` are unauthenticated. `dubu-server` is strictly headless (`/` returns a JSON service descriptor); use [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`) for the full unified WebUI (Agent, Media, Realtime Voice, 3D Studio, and Stack control).
+`qwen4-35b-a3b` also serves `/v1/responses` (SSE) and `GET /v1/realtime` (WebSocket). Admin routes live at `/admin/v1/*` (loopback-only unless `server.admin_key_file` is set). `/healthz`, `/readyz`, `/metrics`, and `/v1/openapi.json` are unauthenticated. `dubu-server` is strictly headless (`/` returns a JSON service descriptor with endpoint index and `quant_codecs`); use [`dubu-kimchi`](https://github.com/han-minhee/dubu-kimchi) (`dubu-kimchi serve`) for the full unified WebUI (Agent, Media, Realtime Voice, 3D Studio, and Stack control).
+
+### Compatibility APIs, OpenAPI & CORS
+
+- **Anthropic Messages API:** `POST /v1/messages` and `POST /v1/messages/count_tokens` support `system`, `thinking`, `tool_use`/`tool_result` history, and named SSE events (`message_start`, `message_delta`, `message_stop`), accepting either `Authorization: Bearer <key>` or `x-api-key`. Point Claude Code at a local server with:
+
+  ```sh
+  ANTHROPIC_BASE_URL=http://127.0.0.1:13828 claude
+  ```
+
+  Set `ANTHROPIC_API_KEY` when `server.api_key_file` is configured.
+- **Ollama discovery (read-only):** `GET /api/version`, `GET /api/tags`, `GET /api/ps` (currently loaded slots only), and `POST /api/show` expose registered model metadata for Ollama- and OpenWebUI-compatible clients.
+- **OpenAPI 3.1:** `GET /v1/openapi.json` serves the live self-describing OpenAPI 3.1 schema covering OpenAI, Anthropic, Ollama discovery, utility, media/ComfyUI, and admin routes.
+- **CORS:** Configured via `server.cors_origins` / `DUBU_SERVER__CORS_ORIGINS` (comma-separated). When empty, defaults safely to loopback development origins (`localhost`, `127.0.0.1`, `[::1]`). Explicit origins echo verbatim (case-insensitive) and `*` returns a wildcard without credentials; preflight `OPTIONS` returns `204` without bypassing auth on API routes.
+- **ComfyUI / media discovery:** `GET /v1/media/models` and `GET /v1/media/workflows` advertise `comfy_quant` schema v1 metadata (`int8_tensorwise`, `float8_e4m3fn`, `svdquant_w4a4`). `POST /v1/media/comfyui/prompt` validates a raw ComfyUI workflow graph (`prompt` object with non-empty `class_type` per node, optional `client_id` `<= 128` chars and `priority` `<= 64` chars defaulting to `"P2_comfyui"`), runs the admission gate and concurrency limit, forwards to ComfyUI `POST /prompt`, and returns `202` with `prompt_id` and `status: "queued"` (or `503` `comfy_not_configured` when no ComfyUI upstream is configured).
 
 ## Telemetry, lifecycle & load benchmarks
 
