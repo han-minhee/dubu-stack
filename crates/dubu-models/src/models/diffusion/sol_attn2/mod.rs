@@ -142,11 +142,12 @@ impl DiffusionAttentionMode {
     }
 }
 
-/// Unified GPU bidirectional attention dispatch for `MiniMaxH3`, `Magi2`, `Flux3`, and `Krea2`.
+/// Unified GPU bidirectional attention dispatch for `MiniMaxH3`, `Flux3`, and `Krea2`.
 ///
-/// Honors `radial` when provided, otherwise checks `DiffusionAttentionMode::from_env()` for
-/// opt-in `SolAttn2` (falling back cleanly to dense WMMA FlashAttention when `seq_len` is
-/// below `min_seq_len` or until the native `feat/sol-attn2-hiprtc` kernel lands).
+/// Honors `radial` when provided, otherwise dispatches opt-in `SolAttn2` to
+/// `dubu_kernels::kernels::attention::sol_attn2_bidirectional_attention` when shape,
+/// `min_seq_len`, and canonical `1/sqrt(head_dim)` scaling match (falling back cleanly to
+/// dense WMMA FlashAttention otherwise). `Magi2` retains learned-sink attention separately.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_bidirectional_attention_gpu(
     dev: &Device,
@@ -186,11 +187,27 @@ pub fn dispatch_bidirectional_attention_gpu(
         && cfg.should_activate(m_q.min(m_kv))
         && m_q == m_kv
         && n_heads == n_kv_heads
+        && dubu_kernels::kernels::attention::sol_attn2_shape_supported(
+            m_q,
+            n_heads,
+            head_dim,
+            cfg.block_k,
+        )
+        && (scale - 1.0f32 / (head_dim as f32).sqrt()).abs() <= 1e-6
     {
-        // Hook point for `dubu_kernels::kernels::attention::sol_attn2_bidirectional_attention`
-        // once `feat/sol-attn2-hiprtc` merges. Falls back safely to dense WMMA FlashAttention
-        // on unsupported backends/shapes without altering output correctness.
-        let _ = cfg;
+        let _used_hip = dubu_kernels::kernels::attention::sol_attn2_bidirectional_attention(
+            dev,
+            q,
+            k,
+            v,
+            out,
+            m_q,
+            n_heads,
+            head_dim,
+            cfg.beta,
+            cfg.block_k,
+        );
+        return;
     }
     bidirectional_attention_gpu(
         dev, q, k, v, out, m_q, m_kv, n_heads, n_kv_heads, head_dim, scale,
