@@ -91,6 +91,14 @@ fn probe_amd_xdna_live() {
 #[cfg(not(target_os = "linux"))]
 fn probe_amd_xdna_live() {}
 
+macro_rules! say {
+    ($quiet:expr, $($arg:tt)*) => {
+        if !$quiet {
+            println!($($arg)*);
+        }
+    };
+}
+
 pub fn run_npu_bench(
     dev: &Device,
     stack: &DubuConfig,
@@ -98,6 +106,18 @@ pub fn run_npu_bench(
     save_calibration: bool,
     iters: usize,
 ) -> Result<()> {
+    let _ = run_npu_bench_with_json(dev, stack, npu_probe, save_calibration, iters, false)?;
+    Ok(())
+}
+
+pub(super) fn run_npu_bench_with_json(
+    dev: &Device,
+    stack: &DubuConfig,
+    npu_probe: &NpuCapability,
+    save_calibration: bool,
+    iters: usize,
+    json: bool,
+) -> Result<serde_json::Value> {
     let probed = if npu_probe.available {
         npu_probe.clone()
     } else {
@@ -110,15 +130,17 @@ pub fn run_npu_bench(
     let session = NpuSession::init_for_device(&dev.profile, bench_cfg.clone());
     let stats = session.stats();
 
-    println!("=== DUBU NPU + GPU Hybrid Microbenchmark ===");
-    println!(
+    say!(json, "=== DUBU NPU + GPU Hybrid Microbenchmark ===");
+    say!(
+        json,
         "  GPU adapter      : {} ({}, cmma_f16={}, bandwidth={:.1} GB/s)",
         dev.profile.name,
         dev.profile.backend_name,
         dev.supports_cmma_f16_f32,
         dev.profile.effective_bandwidth_gbs(),
     );
-    println!(
+    say!(
+        json,
         "  NPU probe        : available={} vendor={:?} backend={:?} device=\"{}\" arch={} tops={:.1} zero_copy={:?}",
         probed.available,
         probed.vendor,
@@ -129,12 +151,13 @@ pub fn run_npu_bench(
         probed.zero_copy,
     );
     if let Some(ref rt) = probed.runtime_path {
-        println!("  NPU runtime path : {}", rt.display());
+        say!(json, "  NPU runtime path : {}", rt.display());
     }
     if let Some(ref reason) = probed.unavailable_reason {
-        println!("  NPU note         : {reason}");
+        say!(json, "  NPU note         : {reason}");
     }
-    println!(
+    say!(
+        json,
         "  NPU session      : executor={} f16_gemm={} backend={} cal_gpu={:.1} GFLOP/s cal_npu={:.1} GFLOP/s profile={}",
         session.has_gemm_executor(),
         session.supports_f16_gemm(),
@@ -172,7 +195,8 @@ pub fn run_npu_bench(
                 .zip(npu_out.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            println!(
+            say!(
+                json,
                 "  Parity check     : [64,1024]x[1024,1024] max_abs_err={max_abs_err:.5} ({})",
                 if max_abs_err < 1e-2 { "PASS" } else { "WARN" }
             );
@@ -181,12 +205,16 @@ pub fn run_npu_bench(
                 "GPU vs NPU FP16 GEMM numerical parity failed: max_abs_err={max_abs_err:.5} >= 1e-2"
             );
         } else {
-            println!("  Parity check     : NPU executor declined parity test");
+            say!(
+                json,
+                "  Parity check     : NPU executor declined parity test"
+            );
         }
     }
 
     // 2. GEMM sweep: GPU-only vs NPU-only vs Concurrent GPU||NPU across prefill sizes.
-    println!(
+    say!(
+        json,
         "\n{:<16} | {:>11} | {:>11} | {:>14} | {:>8} | {:>10} | {:>18}",
         "Shape (MxNxK)",
         "GPU (TF/s)",
@@ -196,7 +224,7 @@ pub fn run_npu_bench(
         "Contention",
         "Power (G/N/C W)"
     );
-    println!("{}", "-".repeat(104));
+    say!(json, "{}", "-".repeat(104));
 
     let init_cal = session.calibration_snapshot();
     let mut cal_gpu_128_gflops = init_cal.gpu_prefill_gflops;
@@ -206,6 +234,7 @@ pub fn run_npu_bench(
     let mut cal_conc_watts = init_cal.concurrent_avg_watts;
     let mut cal_eta = init_cal.concurrent_contention_eta;
     let mut rec_min_batch: Option<usize> = None;
+    let mut json_rows: Vec<serde_json::Value> = Vec::new();
 
     for &(n, k) in &[(4096usize, 4096usize), (5376usize, 5376usize)] {
         let (w_kn, w_nk_u32) = build_test_f16_weights(n, k);
@@ -338,17 +367,43 @@ pub fn run_npu_bench(
 
             let fmt_w = |w: Option<f64>| w.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}"));
             let label = format!("{m}x{n}x{k}");
+            json_rows.push(serde_json::json!({
+                "shape": label,
+                "m": m,
+                "n": n,
+                "k": k,
+                "gpu_tflops": gpu_tflops,
+                "npu_tflops": (npu_tflops > 0.0).then_some(npu_tflops),
+                "concurrent_tflops": (npu_tflops > 0.0).then_some(conc_tflops),
+                "speedup": (npu_tflops > 0.0).then_some(speedup),
+                "contention": (npu_tflops > 0.0).then_some(contention),
+                "gpu_watts": gpu_w,
+                "npu_watts": npu_w,
+                "concurrent_watts": conc_w,
+            }));
             if npu_tflops > 0.0 {
                 let p_str = format!("{}/{}/{}", fmt_w(gpu_w), fmt_w(npu_w), fmt_w(conc_w));
-                println!(
+                say!(
+                    json,
                     "{label:<16} | {:>11.3} | {:>11.3} | {:>14.3} | {:>7.2}x | {:>9.2}x | {:>18}",
-                    gpu_tflops, npu_tflops, conc_tflops, speedup, contention, p_str,
+                    gpu_tflops,
+                    npu_tflops,
+                    conc_tflops,
+                    speedup,
+                    contention,
+                    p_str,
                 );
             } else {
                 let p_str = format!("{}/-/-", fmt_w(gpu_w));
-                println!(
+                say!(
+                    json,
                     "{label:<16} | {:>11.3} | {:>11} | {:>14} | {:>8} | {:>10} | {:>18}",
-                    gpu_tflops, "n/a", "n/a", "n/a", "n/a", p_str,
+                    gpu_tflops,
+                    "n/a",
+                    "n/a",
+                    "n/a",
+                    "n/a",
+                    p_str,
                 );
             }
         }
@@ -388,7 +443,8 @@ pub fn run_npu_bench(
                 let d_handoff = after.handoff_us.saturating_sub(before.handoff_us);
                 let d_exec = after.exec_us.saturating_sub(before.exec_us);
                 let d_unpack = after.unpack_us.saturating_sub(before.unpack_us);
-                println!(
+                say!(
+                    json,
                     "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] {zc_tf:.3} TF/s ({:.2} ms/op) | ops={d_ops} avg_us: pack={} handoff={} exec={} unpack={}",
                     zc_s * 1000.0,
                     d_pack / d_ops.max(1),
@@ -421,7 +477,8 @@ pub fn run_npu_bench(
                     }
                     let conc_s = t_c0.elapsed().as_secs_f64() / n_iters as f64;
                     let conc_tf = ((2.0 * z_flops) / conc_s.max(1e-9)) / 1e12;
-                    println!(
+                    say!(
+                        json,
                         "GPU||ZeroCopy-NPU : [{zm}x{zn}x{zk}] {conc_tf:.3} TF/s ({:.2} ms/pair)",
                         conc_s * 1000.0,
                     );
@@ -434,7 +491,8 @@ pub fn run_npu_bench(
                     }
                 }
             } else {
-                println!(
+                say!(
+                    json,
                     "Zero-copy GPU->NPU: [{zm}x{zn}x{zk}] unavailable on this backend (result={warm:?})"
                 );
             }
@@ -442,7 +500,8 @@ pub fn run_npu_bench(
     }
 
     let final_stats = session.stats();
-    println!(
+    say!(
+        json,
         "\nNPU stage stats  : zero_copy_ops={} quant_ops={} fused_ffn_ops={} cpu_moe_ops={} | pack_us={} handoff_us={} exec_us={} unpack_us={}",
         final_stats.zero_copy_ops,
         final_stats.quant_ops,
@@ -454,6 +513,7 @@ pub fn run_npu_bench(
         final_stats.unpack_us,
     );
 
+    let mut cal_path_out: Option<String> = None;
     if save_calibration {
         let cache_dir = stack
             .npu
@@ -474,7 +534,9 @@ pub fn run_npu_bench(
             concurrent_contention_eta: cal_eta,
         };
         cal.save_to_file(&cal_path)?;
-        println!(
+        cal_path_out = Some(cal_path.display().to_string());
+        say!(
+            json,
             "\nSaved NPU calibration to {} (gpu={:.1} GFLOP/s/{:.1}W, npu={:.1} GFLOP/s/{:.1}W, eta={:.2}, min_batch={})",
             cal_path.display(),
             cal.gpu_prefill_gflops,
@@ -486,5 +548,27 @@ pub fn run_npu_bench(
         );
     }
 
-    Ok(())
+    Ok(serde_json::json!({
+        "available": probed.available,
+        "vendor": format!("{:?}", probed.vendor),
+        "backend": format!("{:?}", probed.backend),
+        "device_name": probed.device_name,
+        "arch_id": probed.arch_id,
+        "estimated_tops": probed.estimated_tops,
+        "zero_copy": format!("{:?}", probed.zero_copy),
+        "profile": session.effective_power_profile().as_str(),
+        "f16_gemm": session.supports_f16_gemm(),
+        "rows": json_rows,
+        "stage_stats": {
+            "zero_copy_ops": final_stats.zero_copy_ops,
+            "quant_ops": final_stats.quant_ops,
+            "fused_ffn_ops": final_stats.fused_ffn_ops,
+            "cpu_moe_ops": final_stats.cpu_moe_ops,
+            "pack_us": final_stats.pack_us,
+            "handoff_us": final_stats.handoff_us,
+            "exec_us": final_stats.exec_us,
+            "unpack_us": final_stats.unpack_us,
+        },
+        "calibration_path": cal_path_out,
+    }))
 }

@@ -114,8 +114,27 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
     assert!(matches!(
         Cli::try_parse_from(["dubu", "models", "pull", "qwen3-0.6b"])?.command,
         Some(Commands::Models {
-            action: Some(setup_cmd::ModelsAction::Pull(_))
+            action: Some(setup::ModelsAction::Pull(_)),
+            ..
         })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "chat", "qwen3-0.6b"])?.command,
+        Some(Commands::Chat {
+            model: Some(ref m),
+            ..
+        }) if m == "qwen3-0.6b"
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "completions", "bash"])?.command,
+        Some(Commands::Completions { .. })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "models", "--uncensored", "--fit"])?.command,
+        Some(Commands::Models {
+            ref filters,
+            action: None,
+        }) if filters.uncensored && filters.fit
     ));
     #[cfg(feature = "cluster")]
     assert!(matches!(
@@ -133,19 +152,22 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
     assert!(matches!(
         Cli::try_parse_from(["dubu", "models", "verify", "--media-root", "./media"])?.command,
         Some(Commands::Models {
-            action: Some(setup_cmd::ModelsAction::Verify { .. })
+            action: Some(setup::ModelsAction::Verify { .. }),
+            ..
         })
     ));
     assert!(matches!(
         Cli::try_parse_from(["dubu", "models", "list", "--media"])?.command,
         Some(Commands::Models {
-            action: Some(setup_cmd::ModelsAction::List { media: true, .. })
-        })
+            action: Some(setup::ModelsAction::List { ref filters }),
+            ..
+        }) if filters.media
     ));
     assert!(matches!(
         Cli::try_parse_from(["dubu", "models", "verify"])?.command,
         Some(Commands::Models {
-            action: Some(setup_cmd::ModelsAction::Verify { .. })
+            action: Some(setup::ModelsAction::Verify { .. }),
+            ..
         })
     ));
     #[cfg(feature = "bench")]
@@ -220,6 +242,13 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
         })
     ));
     assert!(matches!(
+        Cli::try_parse_from(["dubu", "doctor", "--fix"])?.command,
+        Some(Commands::Doctor {
+            fix: Some(args::DoctorFixArg::Auto),
+            ..
+        })
+    ));
+    assert!(matches!(
         Cli::try_parse_from(["dubu", "doctor", "--fix", "wddm", "--percent", "85"])?.command,
         Some(Commands::Doctor {
             fix: Some(args::DoctorFixArg::Wddm),
@@ -229,6 +258,12 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
     ));
     #[cfg(feature = "cluster")]
     {
+        assert!(matches!(
+            Cli::try_parse_from(["dubu", "cluster", "status"])?.command,
+            Some(Commands::Cluster {
+                action: ClusterAction::Status { .. }
+            })
+        ));
         assert!(matches!(
             Cli::try_parse_from(["dubu", "cluster", "init", "--no-tls"])?.command,
             Some(Commands::Cluster {
@@ -269,7 +304,6 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
         "repack",
         "worker",
         "completion",
-        "chat",
         "profile",
         "admin",
     ] {
@@ -373,7 +407,7 @@ fn set_overrides_and_cluster_conversion_work() -> Result<()> {
     cfg.validate()?;
     assert_eq!(cfg.npu.preferred_vendor, Some(NpuVendor::QualcommHexagon));
     assert_eq!(cfg.cluster.profile.as_deref(), Some("200gb-2node"));
-    let dist = info_cmd::dist_config_from_cluster(&cfg.cluster)?;
+    let dist = info::dist_config_from_cluster(&cfg.cluster)?;
     assert_eq!(dist.transport, TransportKind::Usb4Ip);
     Ok(())
 }
@@ -404,7 +438,7 @@ fn quantize_size_and_output_defaults_work() -> Result<()> {
 fn cli_has_exact_command_count_and_no_legacy_flags() {
     let cmd = Cli::command();
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
-    let expected = 7
+    let expected = 9
         + usize::from(cfg!(feature = "serve"))
         + usize::from(cfg!(feature = "quantize"))
         + usize::from(cfg!(feature = "bench"))
@@ -416,9 +450,10 @@ fn cli_has_exact_command_count_and_no_legacy_flags() {
     );
     assert!(names.contains(&"server"));
     assert!(names.contains(&"models"));
+    assert!(names.contains(&"chat"));
+    assert!(names.contains(&"completions"));
     assert!(!names.contains(&"admin"));
     assert!(!names.contains(&"profile"));
-    assert!(!names.contains(&"chat"));
 }
 
 #[test]

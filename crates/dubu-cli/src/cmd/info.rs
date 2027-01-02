@@ -969,7 +969,10 @@ pub(crate) async fn cmd_doctor(
                 }
                 Ok(())
             }
-            DoctorFixArg::Deps => {
+            DoctorFixArg::Auto | DoctorFixArg::Deps => {
+                if fix_kind == DoctorFixArg::Auto && !json {
+                    println!("Applying safe automatic host & runtime dependency fixes...");
+                }
                 let rep = dubu_npu::npu::apply_stack_dep_fixes(false)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if json {

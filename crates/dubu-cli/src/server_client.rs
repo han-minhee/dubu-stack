@@ -34,7 +34,7 @@ pub(crate) fn configured_client(
     config: Option<&std::path::Path>,
     sets: &[String],
 ) -> Result<(String, ServerClient)> {
-    let cfg = crate::info_cmd::profile_config(config, sets)?;
+    let cfg = crate::cmd::info::profile_config(config, sets)?;
     let host = match cfg.server.host.as_str() {
         "0.0.0.0" => "127.0.0.1".to_owned(),
         "::" => "[::1]".to_owned(),

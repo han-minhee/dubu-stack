@@ -16,7 +16,7 @@ use dubu_server::auth::read_secret_file;
 use dubu_server::media::{MediaConfig, MediaService};
 use dubu_server::{CatalogModel, ModelRole, ServerDefaults, ServerState};
 
-use crate::run_cmd::run_if_worker_rank;
+use crate::cmd::run::run_if_worker_rank;
 
 #[cfg(feature = "cluster")]
 pub(crate) async fn gateway(
@@ -24,7 +24,7 @@ pub(crate) async fn gateway(
     config: Option<&std::path::Path>,
     sets: &[String],
 ) -> Result<()> {
-    let stack = crate::info_cmd::profile_config(config, sets)?;
+    let stack = crate::cmd::info::profile_config(config, sets)?;
     if stack.server.tls_cert.is_some() {
         bail!("gateway mode requires external TLS termination");
     }
@@ -414,6 +414,9 @@ pub(crate) async fn cmd_serve(
         stack.server.tls_cert.is_none(),
         "direct serving requires external TLS termination"
     );
+    let backend_label = format!("{} ({})", dev.profile.name, dev.profile.backend_name);
+    let kv_label = format!("{kv_dt:?}").to_ascii_lowercase();
+    let reasoning_on = server_defaults.reasoning;
     let base_state = if let Some(catalog) = catalog {
         let specs: Vec<CatalogModel> = serde_json::from_reader(std::fs::File::open(&catalog)?)
             .with_context(|| format!("read server catalog {}", catalog.display()))?;
@@ -542,6 +545,47 @@ pub(crate) async fn cmd_serve(
     };
 
     let (state, media_service) = wire_server_integrations(base_state, &stack, enable_media)?;
+    let display_host = match host.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "[::1]",
+        h => h,
+    };
+    let endpoint = format!("http://{display_host}:{port}");
+    let topo = dubu_core::core::MemoryTopology::detect();
+    let budget = dubu_core::core::MemoryBudget::for_topology(&topo);
+    let total_gib = topo.total_reported_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let alloc_gib = budget.allocatable_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let ratio = if total_gib > 0.0 {
+        alloc_gib / total_gib
+    } else {
+        0.0
+    };
+    eprintln!(
+        "{}\n{}",
+        crate::output::bold("DUBU server ready"),
+        crate::output::render_fields(&[
+            ("Endpoint", endpoint.clone()),
+            ("Backend", format!("{backend_label} · kv={kv_label}")),
+            (
+                "Memory",
+                crate::output::render_progress_bar(
+                    ratio,
+                    18,
+                    &format!("{alloc_gib:.1}/{total_gib:.1} GiB usable"),
+                ),
+            ),
+            (
+                "Mode",
+                format!(
+                    "reasoning={} · media={} · ssd.offload={}",
+                    if reasoning_on { "on" } else { "off" },
+                    if enable_media { "on" } else { "off" },
+                    stack.ssd.mode.as_str()
+                ),
+            ),
+            ("Next", format!("dubu chat --url {endpoint}")),
+        ])
+    );
     let res = dubu_server::serve(Arc::new(state), &format!("{host}:{port}")).await;
     #[cfg(feature = "media")]
     if let Some(svc) = media_service {

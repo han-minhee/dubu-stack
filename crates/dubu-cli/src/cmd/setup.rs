@@ -103,21 +103,42 @@ pub struct PullArgs {
     pub from_hub: bool,
 }
 
+#[derive(Args, Clone, Debug, Default)]
+pub struct ModelMatrixFilters {
+    /// Show only uncensored / abliterated models
+    #[arg(long, default_value_t = false)]
+    pub uncensored: bool,
+    /// Show only standard (non-uncensored) models
+    #[arg(long, default_value_t = false)]
+    pub standard: bool,
+    /// Show only models that fit in UMA or stream from SSD on this host
+    #[arg(long, default_value_t = false)]
+    pub fit: bool,
+    /// Show locked media models (image/video/tts/stt) from catalog/media/models.json
+    #[arg(long, default_value_t = false)]
+    pub media: bool,
+    /// Show only locally installed or loaded models
+    #[arg(long, default_value_t = false)]
+    pub installed: bool,
+    /// Include all known catalog models alongside installed ones
+    #[arg(long, default_value_t = false)]
+    pub all: bool,
+    /// Filter by size tier substring (e.g. 20gb, 28gb, 100gb)
+    #[arg(long)]
+    pub tier: Option<String>,
+    /// Filter by modality (`image`, `video`, `tts`, `stt`, `generation`, `embedding`)
+    #[arg(long)]
+    pub modality: Option<String>,
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum ModelsAction {
     /// Download and verify a model from Hugging Face or the catalog
     Pull(PullArgs),
-    /// List locally installed models (pass --all for catalog LLMs or --media for media lock)
+    /// Matrix view of models (standard/uncensored/media, tiers, fit badges, hints)
     List {
-        /// Include known catalog models alongside installed ones
-        #[arg(long, default_value_t = false)]
-        all: bool,
-        /// List locked media models instead of LLMs
-        #[arg(long, default_value_t = false)]
-        media: bool,
-        /// Filter media list by modality (`image`, `video`, `tts`, `stt`)
-        #[arg(long)]
-        modality: Option<String>,
+        #[command(flatten)]
+        filters: ModelMatrixFilters,
     },
     /// Rank catalog models by memory fit and estimated speed on this machine
     Fit {
@@ -276,7 +297,7 @@ pub fn run_appliance_init(
     sets: &[String],
     json: bool,
 ) -> Result<()> {
-    let hub_cfg = crate::info_cmd::profile_config(config, sets)?.hub;
+    let hub_cfg = crate::cmd::info::profile_config(config, sets)?.hub;
     let hub = HubConfig::from_env(
         Some(&hub_cfg.repo),
         Some(&hub_cfg.revision),
@@ -348,7 +369,7 @@ pub fn run_init(
     config: Option<PathBuf>,
     sets: &[String],
 ) -> Result<()> {
-    let hub_cfg = crate::info_cmd::profile_config(config.as_deref(), sets)?.hub;
+    let hub_cfg = crate::cmd::info::profile_config(config.as_deref(), sets)?.hub;
     let hub = HubConfig::from_env(
         Some(&hub_cfg.repo),
         Some(&hub_cfg.revision),
@@ -550,7 +571,7 @@ pub fn run_pull(
     if let Some(ref p) = config {
         paths.config_path = p.clone();
     }
-    let hub_cfg = crate::info_cmd::profile_config(config.as_deref(), sets)?.hub;
+    let hub_cfg = crate::cmd::info::profile_config(config.as_deref(), sets)?.hub;
     let hub = HubConfig::from_env(
         Some(&hub_cfg.repo),
         Some(&hub_cfg.revision),
@@ -595,6 +616,7 @@ pub fn run_pull(
 }
 
 pub async fn run_models(
+    top_filters: ModelMatrixFilters,
     action: Option<ModelsAction>,
     backend_arg: &str,
     url_override: Option<&str>,
@@ -606,9 +628,7 @@ pub async fn run_models(
 ) -> Result<()> {
     let paths = Paths::resolve();
     match action.unwrap_or(ModelsAction::List {
-        all: false,
-        media: false,
-        modality: None,
+        filters: top_filters,
     }) {
         ModelsAction::Pull(args) => {
             let config_owned = config_path.map(Path::to_path_buf);
@@ -626,127 +646,124 @@ pub async fn run_models(
             })
             .await?
         }
-        ModelsAction::List {
-            all,
-            media,
-            modality,
-        } => {
-            if media {
-                let lock_data = dubu_core::core::media_lock::load_lock(std::path::Path::new(
-                    dubu_core::core::media_lock::DEFAULT_LOCK_PATH,
-                ))?;
-                let mut items: Vec<_> = lock_data
-                    .models
-                    .iter()
-                    .filter(|(_, entry)| {
-                        modality
-                            .as_deref()
-                            .is_none_or(|m| entry.modality_str() == m)
-                    })
-                    .map(|(id, entry)| {
-                        serde_json::json!({
-                            "id": id,
-                            "modality": entry.modality_str(),
-                            "license": entry.license,
-                            "files": entry.files.len(),
-                            "loras": entry.loras.len(),
-                        })
-                    })
-                    .collect();
-                items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&items)?);
-                } else {
-                    for item in items {
-                        println!(
-                            "{:<28} {:<8} files={} loras={}",
-                            item["id"].as_str().unwrap_or(""),
-                            item["modality"].as_str().unwrap_or(""),
-                            item["files"],
-                            item["loras"],
-                        );
+        ModelsAction::List { filters } => {
+            use crate::cmd::models_matrix::{
+                MatrixFilter, ModelMatrixRow, ModelVariant, build_llm_rows, build_media_rows,
+                format_tiers,
+            };
+
+            let show_catalog = filters.all
+                || filters.uncensored
+                || filters.standard
+                || filters.fit
+                || filters.tier.is_some()
+                || filters.modality.is_some()
+                || !filters.installed && !filters.media;
+            let matrix_filter = MatrixFilter {
+                uncensored: filters.uncensored,
+                standard: filters.standard,
+                fit_only: filters.fit,
+                media: filters.media,
+                installed: filters.installed,
+                tier: filters.tier,
+                modality: filters.modality,
+                include_catalog: show_catalog,
+            };
+
+            let mut rows: Vec<ModelMatrixRow> = Vec::new();
+            let mut reg = ModelRegistry::default();
+            if !filters.media {
+                reg = ModelRegistry::load(&paths.registry_path)?;
+                let hw = fit::probe_hardware_snapshot(backend_arg);
+                let live_status = match configured_client(url_override, config_path, sets) {
+                    Ok((_, client)) => client.fetch_status().await,
+                    Err(err) => {
+                        crate::server_client::LiveServerStatus::offline("", Some(err.to_string()))
                     }
-                }
-                return Ok(());
-            }
-            let reg = ModelRegistry::load(&paths.registry_path)?;
-            let hw = fit::probe_hardware_snapshot(backend_arg);
-            let live_status = match configured_client(url_override, config_path, sets) {
-                Ok((_, client)) => client.fetch_status().await,
-                Err(err) => {
-                    crate::server_client::LiveServerStatus::offline("", Some(err.to_string()))
-                }
-            };
-            let entries = if all {
-                fit::discover_entries(config_path, catalog_dir).await?
-            } else {
-                Vec::new()
-            };
-            let assessments =
-                fit::assess_catalog_entries(&hw, &entries, &live_status.models, false);
-            let filtered: Vec<_> = if all {
-                assessments
-            } else {
-                assessments
-                    .into_iter()
-                    .filter(|m| m.installed || m.loaded)
-                    .collect()
-            };
-            if json {
-                if all {
-                    println!("{}", serde_json::to_string_pretty(&filtered)?);
+                };
+                let entries = if show_catalog {
+                    fit::discover_entries(config_path, catalog_dir).await?
                 } else {
+                    Vec::new()
+                };
+                let assessments =
+                    fit::assess_catalog_entries(&hw, &entries, &live_status.models, false);
+                rows.extend(build_llm_rows(&assessments, catalog_dir));
+            }
+            if filters.media || filters.all {
+                let lock_path = catalog_dir
+                    .map(|d| d.join("media/models.json"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| {
+                        PathBuf::from(dubu_core::core::media_lock::DEFAULT_LOCK_PATH)
+                    });
+                rows.extend(build_media_rows(&lock_path));
+            }
+            rows.retain(|r| matrix_filter.matches(r));
+
+            if json {
+                if filters.installed
+                    && !filters.all
+                    && !filters.media
+                    && !filters.uncensored
+                    && !filters.fit
+                {
                     println!("{}", serde_json::to_string_pretty(&reg)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
                 }
                 return Ok(());
             }
-            if filtered.is_empty() {
-                println!("No models installed in {}.", paths.model_dir.display());
+            if rows.is_empty() {
+                println!("No models match the selected filters.");
                 println!("Try:");
-                println!("  dubu models fit");
+                println!("  dubu models --fit");
+                println!("  dubu models --uncensored");
+                println!("  dubu models --media");
                 println!("  dubu pull {DEFAULT_STARTER_MODEL}");
-                println!("  dubu models list --all");
                 return Ok(());
             }
             let cols = [
-                TableColumn::new("MODEL ID", |m: &fit::ModelAssessment| {
+                TableColumn::new("MODEL", |m: &ModelMatrixRow| {
                     if m.recommended {
                         format!("{} *", m.id)
                     } else {
                         m.id.clone()
                     }
                 }),
-                TableColumn::new("SIZE", |m: &fit::ModelAssessment| {
-                    m.size_gib
-                        .map(|g| format!("{g:.1} GiB"))
-                        .unwrap_or_else(|| "—".to_owned())
-                }),
-                TableColumn::new("FIT", |m: &fit::ModelAssessment| match &m.verdict {
-                    FitVerdict::FitsInUma => output::status_badge(BadgeLevel::Ok, "Fits in UMA"),
-                    FitVerdict::StreamsFromSsd { .. } => {
-                        output::status_badge(BadgeLevel::Warn, "SSD stream")
+                TableColumn::new("TYPE", |m: &ModelMatrixRow| match m.variant {
+                    ModelVariant::Standard => output::dim(m.variant.label()),
+                    ModelVariant::Uncensored => {
+                        output::status_badge(BadgeLevel::Warn, m.variant.label())
                     }
-                    FitVerdict::DoesNotFit { .. } => {
-                        output::status_badge(BadgeLevel::Error, "Too large")
-                    }
+                    ModelVariant::Media => output::cyan(m.variant.label()),
                 }),
-                TableColumn::new("EST. SPEED", |m: &fit::ModelAssessment| {
-                    output::format_speed(m.est_decode_tok_s)
-                }),
-                TableColumn::new("STATE", |m: &fit::ModelAssessment| {
-                    if m.loaded {
-                        output::status_badge(BadgeLevel::Ok, "loaded")
-                    } else if m.installed {
-                        "installed".to_owned()
+                TableColumn::new("TIERS", |m: &ModelMatrixRow| format_tiers(&m.tiers)),
+                TableColumn::new("FIT", |m: &ModelMatrixRow| {
+                    if m.variant == ModelVariant::Media {
+                        output::cyan("MEDIA")
                     } else {
-                        output::dim("catalog")
+                        match &m.fit_verdict {
+                            FitVerdict::FitsInUma => output::status_badge(BadgeLevel::Ok, "UMA"),
+                            FitVerdict::StreamsFromSsd { .. } => {
+                                output::status_badge(BadgeLevel::Warn, "SSD")
+                            }
+                            FitVerdict::DoesNotFit { .. } => {
+                                output::status_badge(BadgeLevel::Error, "TOO BIG")
+                            }
+                        }
                     }
                 }),
-                TableColumn::new("SOURCE", |m: &fit::ModelAssessment| m.source.clone()),
+                TableColumn::new("STATUS", |m: &ModelMatrixRow| match m.status.as_str() {
+                    "loaded" => output::status_badge(BadgeLevel::Ok, "loaded"),
+                    "installed" => output::green("installed"),
+                    _ => output::dim("hub"),
+                }),
+                TableColumn::new("HINT", |m: &ModelMatrixRow| m.hint.clone()),
             ];
             print!(
                 "{}",
-                output::render_table(&filtered, &cols, output::terminal_width())
+                output::render_table(&rows, &cols, output::terminal_width())
             );
             Ok(())
         }
@@ -1122,21 +1139,24 @@ mod tests {
                 action: Some(ModelsAction::Rm {
                     keep_files: true,
                     ..
-                })
+                }),
+                ..
             })
         ));
         let fit = Cli::try_parse_from(["dubu", "models", "fit", "--limit", "5"])?;
         assert!(matches!(
             fit.command,
             Some(Commands::Models {
-                action: Some(ModelsAction::Fit { limit: 5 })
+                action: Some(ModelsAction::Fit { limit: 5 }),
+                ..
             })
         ));
         let show = Cli::try_parse_from(["dubu", "models", "show", "qwen3-0.6b", "--path"])?;
         assert!(matches!(
             show.command,
             Some(Commands::Models {
-                action: Some(ModelsAction::Show { path: true, .. })
+                action: Some(ModelsAction::Show { path: true, .. }),
+                ..
             })
         ));
         let bare = Cli::try_parse_from(["dubu"])?;

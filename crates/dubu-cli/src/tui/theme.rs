@@ -1,5 +1,4 @@
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Borders};
 
 pub(crate) const ACCENT: Color = Color::Cyan;
@@ -25,7 +24,7 @@ pub(crate) fn value() -> Style {
 }
 
 pub(crate) fn border() -> Style {
-    Style::default().fg(Color::Rgb(68, 80, 92))
+    Style::default().fg(MUTED)
 }
 
 pub(crate) fn border_focused() -> Style {
@@ -33,7 +32,7 @@ pub(crate) fn border_focused() -> Style {
 }
 
 pub(crate) fn divider() -> Style {
-    Style::default().fg(Color::Rgb(50, 60, 70))
+    Style::default().fg(Color::Rgb(62, 74, 86))
 }
 
 pub(crate) fn tab_active() -> Style {
@@ -44,7 +43,7 @@ pub(crate) fn tab_active() -> Style {
 }
 
 pub(crate) fn tab_inactive() -> Style {
-    Style::default().fg(Color::Rgb(150, 162, 174))
+    Style::default().fg(TEXT)
 }
 
 pub(crate) fn pill_active() -> Style {
@@ -60,8 +59,8 @@ pub(crate) fn pill_inactive() -> Style {
 
 pub(crate) fn row_selected() -> Style {
     Style::default()
-        .fg(TEXT)
         .bg(SURFACE_SEL)
+        .fg(TEXT)
         .add_modifier(Modifier::BOLD)
 }
 
@@ -89,11 +88,21 @@ pub(crate) fn reasoning() -> Style {
     Style::default().fg(MUTED).add_modifier(Modifier::ITALIC)
 }
 
+pub(crate) fn meter_color(ratio: f64) -> Color {
+    if ratio >= 0.90 {
+        ERROR
+    } else if ratio >= 0.72 {
+        WARN
+    } else {
+        OK
+    }
+}
+
 pub(crate) fn rounded_block<'a>(heading: impl Into<String>, focused: bool) -> Block<'a> {
-    let style = if focused { border_focused() } else { border() };
     Block::default()
-        .title(Span::styled(heading.into(), title()))
+        .title(heading.into())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(style)
+        .border_style(if focused { border_focused() } else { border() })
+        .title_style(if focused { title() } else { label() })
 }

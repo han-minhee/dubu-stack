@@ -6,23 +6,31 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use dubu_engine::engine::{LoraDtype, LoraExecMode, LoraLoadSpec};
 
 #[cfg(all(feature = "bench", feature = "diffusion"))]
-use crate::bench_media_cmd;
+use crate::cmd::bench_media;
 #[cfg(feature = "bench")]
-use crate::eval;
-use crate::{admin_cmd, output, setup_cmd};
+use crate::cmd::eval;
+use crate::cmd::{admin, setup};
+use crate::output;
 
 const AFTER_HELP: &str = "\
-Quick start:
-  dubu                        Open the interactive Ops TUI (in a terminal)
-  dubu init --pull            Initialize dubu.toml and download qwen3-0.6b
-  dubu pull qwen3-0.6b        Download a catalog or Hugging Face model
-  dubu serve                  Start headless OpenAI-compatible server on 127.0.0.1:13828
-  dubu run \"Hello!\"           Run one-shot inference (pass -i for interactive REPL)
-  dubu models                 List installed models (also: pull, fit, show, rm, verify)
-  dubu server status          Control live server (load, unload, sleep, wake, loras, kv)
-  dubu doctor                 Show server status, hardware readiness, and workspace
-  dubu config show            Inspect effective layered dubu.toml configuration
-  dubu config completions bash
+Workflow:
+  dubu                        Auto-detect hardware & open interactive TUI (TTY)
+  dubu chat [model]           Streamlined interactive streaming chat REPL
+  dubu run \"Hello!\"           One-shot generation (or pass -i for REPL)
+  dubu serve [model]          Headless OpenAI-compatible server (127.0.0.1:13828)
+
+Models & Optimization:
+  dubu models                 Matrix view (--uncensored, --fit, --media, --installed)
+  dubu pull <model>           Download & verify a catalog or Hugging Face model
+  dubu quantize <in> --size   Quantize/shard GGUF or safetensors into .dubu
+  dubu bench <suite>          Run LLM, media, hardware, cluster, or matrix benches
+
+Operations & Diagnostics:
+  dubu cluster status         Inspect USB4 links, topology, and live nodes
+  dubu server status          Control live server (load/unload/sleep/wake/kv)
+  dubu doctor [--fix]         Check hardware/runtime readiness and apply fixes
+  dubu config show            Inspect or edit layered dubu.toml settings
+  dubu completions bash       Generate shell completions (bash/zsh/fish/powershell)
 ";
 
 #[derive(Parser)]
@@ -193,6 +201,7 @@ pub(crate) enum SnapshotKindArg {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum DoctorFixArg {
+    Auto,
     Wddm,
     Ttm,
     Npu,
@@ -210,7 +219,34 @@ pub(crate) enum BenchAction {
     /// Benchmark native diffusion DiT blocks with synthetic weights across models and formats
     #[cfg(feature = "diffusion")]
     #[command(visible_alias = "diffusion")]
-    Media(bench_media_cmd::BenchMediaArgs),
+    Media(bench_media::BenchMediaArgs),
+    /// Benchmark distributed USB4/RDMA transport or topology simulation
+    Cluster {
+        /// Number of timed iterations per cell
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        /// Also run deterministic multi-node topology simulation ablations
+        #[arg(long, default_value_t = false)]
+        sim: bool,
+        /// Deterministic simulation seed
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Run a unified multi-suite benchmark matrix (hardware, llm, media, cluster)
+    Matrix {
+        /// Comma-separated suites: hardware, media, cluster, llm
+        #[arg(long, default_value = "hardware")]
+        suites: String,
+        /// Optional comma-separated LLM model paths/IDs for the `llm` suite
+        #[arg(long)]
+        models: Option<String>,
+        /// Number of timed iterations for synthetic/cluster microbenchmarks
+        #[arg(long, default_value_t = 20)]
+        iters: usize,
+        /// Write combined JSON report to this path
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
     /// Run synthetic UMA, NPU, quant-lab, RDMA, or topology simulation microbenchmarks
     Hardware {
         /// Benchmark suite to execute
@@ -376,13 +412,19 @@ pub(crate) enum ConfigAction {
 #[cfg(feature = "cluster")]
 #[derive(Subcommand, Debug)]
 pub(crate) enum ClusterAction {
+    /// Inspect cluster config, USB4/Thunderbolt links, and live server/gateway status
+    Status {
+        /// Explicit local USB4/Thunderbolt IPv4 override
+        #[arg(long)]
+        usb4_addr: Option<String>,
+    },
     /// Route requests across inference servers listed in a JSON inventory
     Gateway {
         /// Path to nodes JSON inventory file
         nodes: PathBuf,
     },
     /// Bootstrap a Linux Docker Compose appliance workspace
-    Init(setup_cmd::ApplianceInitArgs),
+    Init(setup::ApplianceInitArgs),
     /// Run a lockstep distributed worker node (rank > 0) using `[cluster]` config
     Worker {
         /// Local sharded model path (.dubu or GGUF)
@@ -416,12 +458,25 @@ pub(crate) enum ClusterAction {
 
 #[derive(Subcommand)]
 pub(crate) enum Commands {
-    /// Initialize local dubu.toml workspace (use `dubu cluster init` for appliance setup)
-    Init(setup_cmd::InitArgs),
-    /// Download and verify a GGUF or .dubu model from Hugging Face or the catalog
-    Pull(setup_cmd::PullArgs),
+    /// Interactive streaming chat REPL against a running server
+    #[command(display_order = 1)]
+    Chat {
+        /// Optional model ID or alias (defaults to active server model)
+        model: Option<String>,
+        /// Maximum tokens per assistant turn
+        #[arg(short = 'n', long, default_value_t = 512)]
+        max_tokens: usize,
+        /// Sampling temperature (0.0 = greedy)
+        #[arg(short = 't', long)]
+        temperature: Option<f32>,
+        /// Optional initial system or user prompt
+        #[arg(short = 'p', long)]
+        prompt: Option<String>,
+        #[command(flatten)]
+        power: PowerUserArgs,
+    },
     /// Generate text once from a model, or pass `-i` for an interactive streaming REPL
-    #[command(after_help = RUN_AFTER_HELP)]
+    #[command(display_order = 2, after_help = RUN_AFTER_HELP)]
     Run {
         /// Optional positional `[PROMPT]` or `[MODEL] [PROMPT]` shorthand
         #[arg(value_name = "ARG")]
@@ -457,7 +512,7 @@ pub(crate) enum Commands {
     },
     /// Start the headless OpenAI-compatible HTTP server (zero-arg = Router Mode)
     #[cfg(feature = "serve")]
-    #[command(after_help = SERVE_AFTER_HELP)]
+    #[command(display_order = 3, after_help = SERVE_AFTER_HELP)]
     Serve {
         /// Optional local model path or installed model ID (omit for Router Mode)
         model: Option<String>,
@@ -497,8 +552,23 @@ pub(crate) enum Commands {
         #[command(flatten)]
         lora: LoraCliArgs,
     },
+    /// Matrix view of models (standard/uncensored/media), fit rankings, and catalog ops
+    #[command(display_order = 4)]
+    Models {
+        #[command(flatten)]
+        filters: setup::ModelMatrixFilters,
+        #[command(subcommand)]
+        action: Option<setup::ModelsAction>,
+    },
+    /// Download and verify a GGUF or .dubu model from Hugging Face or the catalog
+    #[command(display_order = 5)]
+    Pull(setup::PullArgs),
+    /// Initialize local dubu.toml workspace (use `dubu cluster init` for appliance setup)
+    #[command(display_order = 6)]
+    Init(setup::InitArgs),
     /// Quantize and shard a GGUF or HF safetensors model into .dubu files
     #[cfg(feature = "quantize")]
+    #[command(display_order = 7)]
     Quantize {
         /// Input GGUF file or Hugging Face safetensors directory
         input: PathBuf,
@@ -573,26 +643,31 @@ pub(crate) enum Commands {
         #[arg(long, help_heading = "Advanced")]
         lora: Option<PathBuf>,
     },
-    /// Manage installed models, fit rankings, catalog bundles, and artifact verification
-    Models {
-        #[command(subcommand)]
-        action: Option<setup_cmd::ModelsAction>,
-    },
     /// Run performance, quantization, layer, hardware, simulation, and LoRA benchmarks
     #[cfg(feature = "bench")]
+    #[command(display_order = 8)]
     Bench {
         #[command(subcommand)]
         action: Box<BenchAction>,
     },
-    /// Inspect, validate, or edit dubu.toml configuration and generate completions
-    Config {
+    /// Bootstrap appliances, run distributed workers, inspect USB4/nodes, or Compose stacks
+    #[cfg(feature = "cluster")]
+    #[command(display_order = 9)]
+    Cluster {
         #[command(subcommand)]
-        action: Option<ConfigAction>,
+        action: ClusterAction,
+    },
+    /// Manage a live server's models, load/unload, sleep/wake, LoRAs, and KV cache
+    #[command(display_order = 10)]
+    Server {
+        #[command(subcommand)]
+        action: admin::AdminAction,
     },
     /// Show live server status, workspace summary, and GPU/RAM/NPU/USB4 readiness
+    #[command(display_order = 11)]
     Doctor {
-        /// Apply host fix (`wddm` on Windows, `ttm` on Linux, `npu`, or `deps` for all stack deps)
-        #[arg(long, value_enum)]
+        /// Apply host fix (`auto` when flag is passed without value, or `wddm`, `ttm`, `npu`, `deps`)
+        #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "auto")]
         fix: Option<DoctorFixArg>,
         /// Target WDDM shared-memory commit percentage of physical RAM (50..=95)
         #[arg(long)]
@@ -610,15 +685,17 @@ pub(crate) enum Commands {
         #[arg(long)]
         topology: Option<PathBuf>,
     },
-    /// Manage a live server's models, load/unload, sleep/wake, LoRAs, and KV cache
-    Server {
+    /// Inspect, validate, or edit dubu.toml configuration and generate completions
+    #[command(display_order = 12)]
+    Config {
         #[command(subcommand)]
-        action: admin_cmd::AdminAction,
+        action: Option<ConfigAction>,
     },
-    /// Bootstrap appliances, run distributed workers, or manage Compose stacks
-    #[cfg(feature = "cluster")]
-    Cluster {
-        #[command(subcommand)]
-        action: ClusterAction,
+    /// Generate shell completion scripts (bash, zsh, fish, powershell)
+    #[command(display_order = 13)]
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
 }

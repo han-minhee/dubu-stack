@@ -2,13 +2,18 @@
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PaletteAction {
-    SwitchStatus,
+    SwitchOverview,
     SwitchModels,
-    SwitchConsole,
-    SwitchSystem,
+    SwitchChat,
+    SwitchCluster,
+    SwitchLogs,
+    OpenSettings,
     Refresh,
     PullModel,
     ToggleServer,
+    BenchSelected,
+    QuantizeHint,
+    ToggleReasoning,
     SleepLoaded,
     WakeLoaded,
     OpenHelp,
@@ -24,27 +29,37 @@ pub(crate) struct PaletteItem {
 
 pub(crate) const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
-        label: "Go to Status",
+        label: "Go to Overview & Telemetry",
         hint: "1",
-        action: PaletteAction::SwitchStatus,
+        action: PaletteAction::SwitchOverview,
     },
     PaletteItem {
-        label: "Go to Models",
+        label: "Go to Models matrix",
         hint: "2",
         action: PaletteAction::SwitchModels,
     },
     PaletteItem {
-        label: "Go to Console",
+        label: "Go to Chat REPL",
         hint: "3",
-        action: PaletteAction::SwitchConsole,
+        action: PaletteAction::SwitchChat,
     },
     PaletteItem {
-        label: "Go to System",
+        label: "Go to Cluster & USB4",
         hint: "4",
-        action: PaletteAction::SwitchSystem,
+        action: PaletteAction::SwitchCluster,
     },
     PaletteItem {
-        label: "Refresh server status",
+        label: "Go to Logs & Console",
+        hint: "5",
+        action: PaletteAction::SwitchLogs,
+    },
+    PaletteItem {
+        label: "Open Quick Settings",
+        hint: "S",
+        action: PaletteAction::OpenSettings,
+    },
+    PaletteItem {
+        label: "Refresh telemetry & server status",
         hint: "r",
         action: PaletteAction::Refresh,
     },
@@ -57,6 +72,21 @@ pub(crate) const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Start or stop local server",
         hint: "s",
         action: PaletteAction::ToggleServer,
+    },
+    PaletteItem {
+        label: "Benchmark selected model",
+        hint: "b",
+        action: PaletteAction::BenchSelected,
+    },
+    PaletteItem {
+        label: "Show quantize command for model",
+        hint: "Q",
+        action: PaletteAction::QuantizeHint,
+    },
+    PaletteItem {
+        label: "Cycle chat reasoning mode",
+        hint: "t",
+        action: PaletteAction::ToggleReasoning,
     },
     PaletteItem {
         label: "Sleep loaded model",
@@ -162,13 +192,16 @@ mod tests {
                 .any(|i| i.action == PaletteAction::SleepLoaded)
         );
 
-        p.query = "console".to_owned();
-        assert_eq!(p.selected_action(), Some(PaletteAction::SwitchConsole));
+        p.query = "cluster".to_owned();
+        assert_eq!(p.selected_action(), Some(PaletteAction::SwitchCluster));
+
+        p.query = "logs".to_owned();
+        assert_eq!(p.selected_action(), Some(PaletteAction::SwitchLogs));
 
         p.query.clear();
         p.move_down();
         assert_eq!(p.selected_action(), Some(PaletteAction::SwitchModels));
         p.move_up();
-        assert_eq!(p.selected_action(), Some(PaletteAction::SwitchStatus));
+        assert_eq!(p.selected_action(), Some(PaletteAction::SwitchOverview));
     }
 }

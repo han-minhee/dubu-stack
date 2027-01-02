@@ -58,23 +58,42 @@ If a download fails, re-run the same command to resume (servers without range su
 ## Quick commands
 
 ```sh
-dubu                                            # interactive Ops TUI (Ctrl+K palette)
-dubu doctor                                     # hardware, runtime, and server check
-dubu doctor --fix deps                          # raise limits & install verified runtimes
-dubu doctor --fix npu                           # install verified NPU runtimes
-dubu init --setup-npu                           # headless setup with NPU runtimes
+dubu                                            # zero-config auto-detect & 5-tab Ops TUI (Ctrl+K palette)
+dubu chat [model]                               # streamlined interactive streaming chat REPL
+dubu run "Hello!"                               # one-shot prompt (pass -i for REPL)
+dubu serve [model]                              # headless OpenAI-compatible server on 127.0.0.1:13828
+dubu models                                     # matrix view: std/uncensored/media, tiers, fit, status
+dubu models --uncensored --fit                  # filter uncensored models fitting on this host
+dubu models --media                             # list locked image/video/tts/stt media models
+dubu models --installed                         # show only locally installed or loaded models
 dubu models fit                                 # rank models by UMA/SSD fit
 dubu models pull unsloth/gemma-4-31B-it-GGUF --quant Q4_K_M
 dubu pull dubu-stack/gemma-4-31b-it-DUBU --quant 20gb
 dubu models show gemma-4-31b                    # placement and memory breakdown
-dubu serve                                      # headless Router Mode on 127.0.0.1:13828
+dubu quantize model.gguf --size 20gb            # quantize/shard into .dubu (supports --recipe dynamic-hq)
+dubu bench hardware                             # synthetic UMA/NPU/quant-lab microbenchmarks
+dubu bench media                                # native diffusion DiT benchmark runner
+dubu bench cluster                              # distributed USB4/RDMA transport benchmark
+dubu bench matrix --suites hardware,media       # unified multi-suite benchmark runner
+dubu cluster status                             # inspect cluster role, USB4 links, and live gateway
 dubu server status                              # inspect/control live server (load/unload/sleep/wake)
-dubu run -i                                     # lightweight streaming REPL against running server
-dubu run "Hello!"                               # one-shot prompt
-dubu config completions powershell              # bash, zsh, fish, powershell
+dubu doctor                                     # hardware, runtime, and server check
+dubu doctor --fix                               # apply safe automatic host/runtime dependency fixes
+dubu doctor --fix deps                          # raise limits & install verified runtimes
+dubu doctor --fix npu                           # install verified NPU runtimes
+dubu init --setup-npu                           # headless setup with NPU runtimes
+dubu completions bash                           # bash, zsh, fish, powershell (also: dubu config completions)
 ```
 
-Global flags: `--json` (machine-readable output; errors go to stderr as JSON), `-c/--config <path>`, and repeatable `-s/--set section.key=value`.
+Global flags: `--json` (machine-readable output; errors go to stderr as JSON with actionable `hint` when known), `-c/--config <path>`, `--backend <name>`, `--url <url>`, `--catalog-dir <dir>`, `-q/--quiet`, `-v/--verbose`, and repeatable `-s/--set section.key=value`.
+
+Interactive TUI tabs (`dubu` in a TTY):
+- `1 Overview`: live GPU/NPU/CPU/RAM/thermal/W/USB4 telemetry gauges, trend sparkline, spotlight model, server status
+- `2 Models`: filterable matrix (`All`, `Installed`, `Fits`, `Uncensored`, `Standard`, `Media`) with one-key pull (`p`/`P`), load/chat (`Enter`/`l`), unload (`u`), bench (`b`), quantize command hint (`Q`), delete (`d`)
+- `3 Chat`: streaming REPL with reasoning toggle (`t`), hide/show (`h`), model switcher (`m`), live tok/s & KV meter
+- `4 Cluster`: role/rank/TP/PP topology, USB4/Thunderbolt link table, live gateway slots
+- `5 Logs`: filterable timestamped ring buffer (`f` filter, `x` clear, `j/k` scroll)
+- Overlays: `Ctrl+K` fuzzy command palette, `S` Quick Settings modal, `?` keyboard shortcut help
 
 Manual test download: fetch [Qwen3-0.6B-Q8_0.gguf](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf) (SHA-256 `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`), then:
 

@@ -18,6 +18,7 @@ pub struct HardwareBenchRequest {
     pub quant_lab: bool,
     pub save_calibration: bool,
     pub iters: usize,
+    pub json: bool,
 }
 
 struct SyntheticBenchCalibration {
@@ -29,15 +30,39 @@ struct SyntheticBenchCalibration {
     best_gemv_rpp: u32,
 }
 
+macro_rules! say {
+    ($quiet:expr, $($arg:tt)*) => {
+        if !$quiet {
+            println!($($arg)*);
+        }
+    };
+}
+
 pub fn run_hardware_bench(
     dev: &Device,
     stack: &DubuConfig,
     npu_probe: &NpuCapability,
     req: &HardwareBenchRequest,
 ) -> Result<()> {
+    let mut json_root = serde_json::Map::new();
+    json_root.insert("adapter".to_owned(), serde_json::json!(dev.profile.name));
+    json_root.insert(
+        "backend".to_owned(),
+        serde_json::json!(dev.profile.backend_name),
+    );
+    json_root.insert("iters".to_owned(), serde_json::json!(req.iters));
+
     if req.run_npu {
-        npu::run_npu_bench(dev, stack, npu_probe, req.save_calibration, req.iters)?;
-        if req.synthetic || req.quant_lab {
+        let npu_json = npu::run_npu_bench_with_json(
+            dev,
+            stack,
+            npu_probe,
+            req.save_calibration,
+            req.iters,
+            req.json,
+        )?;
+        json_root.insert("npu".to_owned(), npu_json);
+        if !req.json && (req.synthetic || req.quant_lab) {
             println!();
         }
     }
@@ -45,7 +70,8 @@ pub fn run_hardware_bench(
         quant_lab::run_quant_lab(dev, req.iters)?;
     }
     if req.synthetic {
-        let meas = run_synthetic_bench_measured(dev, req.iters)?;
+        let meas = run_synthetic_bench_measured(dev, req.iters, req.json)?;
+        let mut cal_path_out: Option<String> = None;
         if req.save_calibration {
             let mem_topo = dubu_core::core::MemoryTopology::detect();
             let plan = dev.compute_plan(mem_topo.total_reported_bytes.max(16 << 30));
@@ -77,23 +103,50 @@ pub fn run_hardware_bench(
                 accelerators: existing.as_ref().and_then(|c| c.accelerators.clone()),
             };
             let path = cal.save_cached()?;
-            println!(
+            cal_path_out = Some(path.display().to_string());
+            say!(
+                req.json,
                 "Saved hardware calibration (v{}) to {}",
                 cal.schema_version,
                 path.display()
             );
         }
+        json_root.insert(
+            "synthetic".to_owned(),
+            serde_json::json!({
+                "stream_read_gbs": meas.read_gbs,
+                "stream_copy_gbs": meas.copy_gbs,
+                "measured_tflops_fp16": meas.measured_tflops_fp16,
+                "measured_tflops_int8": meas.measured_tflops_int8,
+                "best_k_split": meas.best_k_split,
+                "best_gemv_rpp": meas.best_gemv_rpp,
+                "calibration_path": cal_path_out,
+            }),
+        );
+    }
+    if req.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::Value::Object(json_root))?
+        );
     }
     Ok(())
 }
 
 pub fn run_synthetic_bench(dev: &Device, iters: usize) -> Result<(f64, f64)> {
-    let meas = run_synthetic_bench_measured(dev, iters)?;
+    let meas = run_synthetic_bench_measured(dev, iters, false)?;
     Ok((meas.read_gbs, meas.copy_gbs))
 }
 
-fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticBenchCalibration> {
-    println!("=== UMA Roofline Microbenchmarks (iters={iters}) ===");
+fn run_synthetic_bench_measured(
+    dev: &Device,
+    iters: usize,
+    quiet: bool,
+) -> Result<SyntheticBenchCalibration> {
+    say!(
+        quiet,
+        "=== UMA Roofline Microbenchmarks (iters={iters}) ==="
+    );
     let peak_bw = dev.profile.estimated_bandwidth_gbs;
     let mut measured_tflops_fp16: Option<f64> = None;
     let mut measured_tflops_int8: Option<f64> = None;
@@ -128,7 +181,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         let copy_ms = t_c.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
         let copy_gbs = ((stream_bytes * 2) as f64 / (copy_ms / 1000.0)) / 1e9;
 
-        println!(
+        say!(
+            quiet,
             "STREAM 128MiB (>LLC)         | Read: {read_ms:6.3} ms ({read_gbs:6.1} GB/s, {:.1}% peak) | Copy: {copy_ms:6.3} ms ({copy_gbs:6.1} GB/s, {:.1}% peak)",
             (read_gbs / peak_bw) * 100.0,
             (copy_gbs / peak_bw) * 100.0,
@@ -217,7 +271,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         let soa2_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
         let soa2_gbs = (soa_bytes / (soa2_ms / 1000.0)) / 1e9;
 
-        println!(
+        say!(
+            quiet,
             "{label:<28} | Direct Q4_K: {direct_ms:6.3} ms ({direct_gbs:6.1} GB/s) | SoA k=1: {soa1_ms:6.3} ms ({soa1_gbs:6.1} GB/s, {:.1}% peak, {:.2}x) | SoA k=2: {soa2_ms:6.3} ms ({soa2_gbs:6.1} GB/s)",
             (soa1_gbs / peak_bw) * 100.0,
             direct_ms / soa1_ms
@@ -237,7 +292,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
             let rp_ms = t_rp.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
             let rp_gbs = (soa_bytes / (rp_ms / 1000.0)) / 1e9;
             best_gemv_rpp = if rp_ms < soa1_ms * 0.98 { 2 } else { 1 };
-            println!(
+            say!(
+                quiet,
                 "GEMV Q4_K Row-Pair [4096x4096]| {rp_ms:6.3} ms ({rp_gbs:6.1} GB/s, {:.1}% peak, {:.2}x vs Direct)",
                 (rp_gbs / peak_bw) * 100.0,
                 direct_ms / rp_ms
@@ -298,7 +354,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
                     / (gemm_ms / 1000.0))
                     / 1e12;
                 measured_tflops_int8 = Some(measured_tflops_int8.map_or(tflops, |v| v.max(tflops)));
-                println!(
+                say!(
+                    quiet,
                     "Prefill GEMM Q4_K SoA B=64   | {gemm_ms:6.3} ms ({tflops:.2} eff TFLOPS, dp4a+q8_1)"
                 );
             } else {
@@ -319,7 +376,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
                     gemm::Q4kPrefillDp4aMode::Dp4a => " (dp4a unavailable)",
                     gemm::Q4kPrefillDp4aMode::F32Exact => " (nib f32 exact)",
                 };
-                println!(
+                say!(
+                    quiet,
                     "Prefill GEMM Q4_K SoA B=64   | {gemm_ms:6.3} ms ({tflops:.2} eff TFLOPS){suffix}"
                 );
             }
@@ -371,7 +429,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         let ms = t.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
         let bytes = ((rep8.qs.len() + rep8.scales.len()) * 4 + cols * 4 + rows * 4) as f64;
         let gbs = (bytes / (ms / 1000.0)) / 1e9;
-        println!(
+        say!(
+            quiet,
             "GEMV Q8_0 SoA [4096x4096]    | {ms:6.3} ms ({gbs:6.1} GB/s, {:.1}% peak)",
             (gbs / peak_bw) * 100.0
         );
@@ -391,7 +450,7 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         }
         dev.sync()?;
         let ms = t.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-        println!("Fused Add+RMSNorm [1x4096]   | {ms:6.3} ms");
+        say!(quiet, "Fused Add+RMSNorm [1x4096]   | {ms:6.3} ms");
 
         let g = dev.empty_f32(14336);
         let u = dev.empty_f32(14336);
@@ -404,7 +463,7 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         }
         dev.sync()?;
         let ms2 = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
-        println!("Fused SwiGLU [1x14336]       | {ms2:6.3} ms");
+        say!(quiet, "Fused SwiGLU [1x14336]       | {ms2:6.3} ms");
     }
 
     // 4. FlashAttention Decode ctx=2048 (F16 vs Q8_0 KV)
@@ -472,7 +531,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
             let ms = t.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
             let kv_bytes = (2 * ctx_len * n_kv_heads * stride_u32 * 4) as f64;
             let gbs = (kv_bytes / (ms / 1000.0)) / 1e9;
-            println!(
+            say!(
+                quiet,
                 "FlashAttn Decode ctx={ctx_len} {} | {ms:6.3} ms ({gbs:6.1} GB/s)",
                 if kv_q8 { "Q8  " } else { "F16 " }
             );
@@ -513,7 +573,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         dev.sync()?;
         let situ_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
 
-        println!(
+        say!(
+            quiet,
             "Frontier Acts [1x14336]      | GeGLU: {geglu_ms:6.3} ms | SwiGLU-OAI: {oai_ms:6.3} ms | SiTU: {situ_ms:6.3} ms"
         );
     }
@@ -581,7 +642,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         dev.sync()?;
         let mhc_ms = t2.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
 
-        println!(
+        say!(
+            quiet,
             "Frontier Recurrent & mHC     | DeltaNet: {dn_ms:6.3} ms | ShortConv: {sc_ms:6.3} ms | Sinkhorn mHC: {mhc_ms:6.3} ms"
         );
     }
@@ -663,7 +725,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
         dev.sync()?;
         let idx_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
 
-        println!(
+        say!(
+            quiet,
             "SparseAttn & Indexer         | SparseAttn k={top_k}: {sparse_ms:6.3} ms | QSA Indexer ({n_pools} pools): {idx_ms:6.3} ms"
         );
         // Also measure U_PROG24_full [12288x6144] B=128 (shared/dense/attn prefill proxy)
@@ -710,7 +773,8 @@ fn run_synthetic_bench_measured(dev: &Device, iters: usize) -> Result<SyntheticB
             measured_tflops_fp16 =
                 Some(measured_tflops_fp16.map_or(tp_tflops, |v| v.max(tp_tflops)));
         }
-        println!(
+        say!(
+            quiet,
             "  dq4_full [12288x6144] B=128 | {tp_ms:6.3} ms | eff_bw={:6.1} GB/s ({:5.1} tok/s eq)",
             (tp_bytes / (tp_ms / 1000.0)) / 1e9,
             128.0 / (tp_ms / 1000.0)

@@ -242,13 +242,71 @@ pub(crate) fn render_section(title: &str, fields: &[(&str, String)]) -> String {
     format!("{}\n{}", cyan(&bold(title)), render_fields(fields))
 }
 
+pub(crate) fn render_progress_bar(ratio: f64, width: usize, label: &str) -> String {
+    let clamped = if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let w = width.max(6);
+    let filled = (clamped * w as f64).round() as usize;
+    let filled = filled.min(w);
+    let empty = w.saturating_sub(filled);
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
+    let colored = if clamped >= 0.90 {
+        red(&bar)
+    } else if clamped >= 0.72 {
+        yellow(&bar)
+    } else {
+        cyan(&bar)
+    };
+    if label.is_empty() {
+        colored
+    } else {
+        format!("{colored} {label}")
+    }
+}
+
+pub(crate) fn actionable_error_hint(err: &anyhow::Error) -> Option<&'static str> {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("connection refused")
+        || msg.contains("failed to connect")
+        || msg.contains("server is unreachable")
+    {
+        Some("Start a local server with `dubu serve` (or pass `--url http://<host>:<port>`).")
+    } else if msg.contains("model not found")
+        || msg.contains("no model installed")
+        || msg.contains("not registered")
+    {
+        Some("Run `dubu models --fit` to pick a fitting model, then `dubu pull <model>`.")
+    } else if msg.contains("out of memory") || msg.contains("does not fit") || msg.contains("oom") {
+        Some(
+            "Try a smaller size tier (`dubu models --fit`), lower `--ctx`, or `-s ssd.offload=always`.",
+        )
+    } else if msg.contains("unknown backend") || msg.contains("unsupported backend") {
+        Some("Use `--backend auto` or check available devices with `dubu doctor`.")
+    } else if msg.contains("unauthorized") || msg.contains("401") || msg.contains("api key") {
+        Some(
+            "Set `DUBU_API_KEY` / `DUBU_ADMIN_KEY` (or configure `server.api_key_file` in dubu.toml).",
+        )
+    } else if msg.contains("permission denied") && msg.contains("kfd") {
+        Some("Add your user to the `render`/`video` groups, then re-login or run `dubu doctor`.")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn render_json_error(err: &anyhow::Error, code: &str) -> String {
-    let doc = json!({
-        "error": {
-            "message": format!("{err:#}"),
-            "code": code,
-        }
+    let mut error_obj = json!({
+        "message": format!("{err:#}"),
+        "code": code,
     });
+    if let Some(hint) = actionable_error_hint(err)
+        && let Some(map) = error_obj.as_object_mut()
+    {
+        map.insert("hint".to_owned(), json!(hint));
+    }
+    let doc = json!({ "error": error_obj });
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| {
         format!(
             "{{\"error\":{{\"message\":\"{}\",\"code\":\"{code}\"}}}}",
@@ -286,7 +344,7 @@ mod tests {
         assert!(!wide.contains('|'));
         assert!(!wide.contains("---"));
 
-        let narrow = render_table(&rows, &cols, 10);
+        let narrow = strip_ansi(&render_table(&rows, &cols, 10));
         assert!(narrow.contains("  MODEL ID"));
         assert!(narrow.contains("  SIZE"));
         assert!(narrow.contains("\n\n"));

@@ -1,38 +1,54 @@
+use std::collections::VecDeque;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use dubu_core::core::{DubuConfig, SsdOffloadMode};
+use dubu_core::core::{ClusterStackConfig, DubuConfig, SsdOffloadMode};
+use dubu_dist::dist::net::Usb4Interface;
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
+use crate::cmd::models_matrix::{ModelVariant, is_uncensored};
 use crate::fit::{FitVerdict, HardwareSnapshot, ModelAssessment};
 use crate::server_client::{ChatStreamEvent, ChatTurn, LiveServerStatus, format_turn_stats};
 use crate::tui::palette::{PaletteAction, PaletteState};
+use crate::tui::telemetry::HostTelemetry;
+
+const LOG_CAP: usize = 500;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Tab {
-    Home,
+    Overview,
     Models,
     Chat,
-    System,
+    Cluster,
+    Logs,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 4] = [Tab::Home, Tab::Models, Tab::Chat, Tab::System];
+    pub(crate) const ALL: [Tab; 5] = [
+        Tab::Overview,
+        Tab::Models,
+        Tab::Chat,
+        Tab::Cluster,
+        Tab::Logs,
+    ];
 
     pub(crate) fn index(self) -> usize {
         match self {
-            Tab::Home => 0,
+            Tab::Overview => 0,
             Tab::Models => 1,
             Tab::Chat => 2,
-            Tab::System => 3,
+            Tab::Cluster => 3,
+            Tab::Logs => 4,
         }
     }
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Tab::Home => "Status",
+            Tab::Overview => "Overview",
             Tab::Models => "Models",
-            Tab::Chat => "Console",
-            Tab::System => "System",
+            Tab::Chat => "Chat",
+            Tab::Cluster => "Cluster",
+            Tab::Logs => "Logs",
         }
     }
 
@@ -55,7 +71,7 @@ impl Tab {
             if col >= x && col < x + w {
                 return Some(tab);
             }
-            x = x.saturating_add(w + 1); // 1-column spacer between tabs
+            x = x.saturating_add(w + 1);
         }
         None
     }
@@ -66,24 +82,24 @@ pub(crate) enum ModelFilter {
     All,
     Installed,
     Fits,
-    Catalog,
+    Uncensored,
+    Standard,
+    Media,
 }
 
 impl ModelFilter {
-    pub(crate) const ALL: [ModelFilter; 4] = [
+    pub(crate) const ALL: [ModelFilter; 6] = [
         ModelFilter::All,
         ModelFilter::Installed,
         ModelFilter::Fits,
-        ModelFilter::Catalog,
+        ModelFilter::Uncensored,
+        ModelFilter::Standard,
+        ModelFilter::Media,
     ];
 
     pub(crate) fn cycle(self) -> Self {
-        match self {
-            ModelFilter::All => ModelFilter::Installed,
-            ModelFilter::Installed => ModelFilter::Fits,
-            ModelFilter::Fits => ModelFilter::Catalog,
-            ModelFilter::Catalog => ModelFilter::All,
-        }
+        let idx = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -91,7 +107,77 @@ impl ModelFilter {
             ModelFilter::All => "All",
             ModelFilter::Installed => "Installed",
             ModelFilter::Fits => "Fits",
-            ModelFilter::Catalog => "Catalog",
+            ModelFilter::Uncensored => "Uncensored",
+            ModelFilter::Standard => "Standard",
+            ModelFilter::Media => "Media",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LogEntry {
+    pub tick: u64,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LogFilter {
+    All,
+    Info,
+    Issues,
+}
+
+impl LogFilter {
+    pub(crate) fn cycle(self) -> Self {
+        match self {
+            LogFilter::All => LogFilter::Info,
+            LogFilter::Info => LogFilter::Issues,
+            LogFilter::Issues => LogFilter::All,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            LogFilter::All => "All",
+            LogFilter::Info => "Info",
+            LogFilter::Issues => "Warn/Err",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClusterSnapshot {
+    pub mode: String,
+    pub transport: String,
+    pub rank: usize,
+    pub world_size: usize,
+    pub profile: Option<String>,
+    pub bootstrap: String,
+    pub wire_dtype: String,
+    pub layer_split: Option<Vec<usize>>,
+    pub usb4_links: Vec<Usb4Interface>,
+}
+
+impl ClusterSnapshot {
+    pub(crate) fn from_config(cfg: &ClusterStackConfig, usb4_links: Vec<Usb4Interface>) -> Self {
+        Self {
+            mode: cfg.mode.clone(),
+            transport: cfg.transport.clone(),
+            rank: cfg.rank,
+            world_size: cfg.world_size,
+            profile: cfg.profile.clone(),
+            bootstrap: cfg.bootstrap.clone(),
+            wire_dtype: cfg.wire_dtype.clone(),
+            layer_split: cfg.layer_split.clone(),
+            usb4_links,
         }
     }
 }
@@ -103,6 +189,7 @@ pub(crate) enum InputMode {
     ChatInput,
     ConfirmDelete(String),
     PullCustom,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +334,7 @@ pub(crate) enum Action {
     UnloadModel(String),
     SleepModel(String),
     WakeModel(String),
+    BenchModel(String),
     StartLocalServer(String),
     StopLocalServer,
     UpdateSetting {
@@ -270,6 +358,21 @@ pub(crate) enum ModelPrimaryAction {
     Pull,
 }
 
+pub(crate) fn model_variant(m: &ModelAssessment) -> ModelVariant {
+    if m.kind == "image"
+        || m.kind == "video"
+        || m.kind == "tts"
+        || m.kind == "stt"
+        || m.kind == "media"
+    {
+        ModelVariant::Media
+    } else if is_uncensored(&m.id, &m.source) {
+        ModelVariant::Uncensored
+    } else {
+        ModelVariant::Standard
+    }
+}
+
 pub(crate) struct AppState {
     pub tab: Tab,
     pub running: bool,
@@ -277,6 +380,8 @@ pub(crate) struct AppState {
     pub palette: Option<PaletteState>,
     pub input_mode: InputMode,
     pub hardware: HardwareSnapshot,
+    pub telemetry: HostTelemetry,
+    pub cluster: ClusterSnapshot,
     pub server: LiveServerStatus,
     pub catalog_label: String,
     pub models: Vec<ModelAssessment>,
@@ -295,16 +400,17 @@ pub(crate) struct AppState {
     pub show_reasoning: bool,
     pub last_chat_stats: Option<String>,
     pub chat_scroll_from_bottom: u16,
-    pub system_scroll: u16,
+    pub logs: VecDeque<LogEntry>,
+    pub log_filter: LogFilter,
+    pub log_scroll: u16,
     pub help_scroll: u16,
     pub settings: Vec<SettingItem>,
     pub selected_setting: usize,
     pub pulling_model: Option<String>,
+    pub benching_model: Option<String>,
     pub managed_server_pid: Option<u32>,
-    pub system_sections: Vec<(String, Vec<(String, String)>)>,
     pub toast: Option<Toast>,
     pub tick: u64,
-    /// Cached row rects for mouse hit-testing on Models filter bar & tables.
     pub models_table_area: Rect,
     pub models_filter_area: Rect,
     pub home_table_area: Rect,
@@ -322,7 +428,7 @@ impl AppState {
         server: LiveServerStatus,
         catalog_label: String,
         models: Vec<ModelAssessment>,
-        system_sections: Vec<(String, Vec<(String, String)>)>,
+        cluster: ClusterSnapshot,
         settings: Vec<SettingItem>,
     ) -> Self {
         let chat_model = server
@@ -331,13 +437,15 @@ impl AppState {
             .find(|m| m.state == "loaded")
             .or_else(|| server.models.first())
             .map(|m| m.id.clone());
-        Self {
-            tab: Tab::Home,
+        let mut state = Self {
+            tab: Tab::Overview,
             running: true,
             show_help: false,
             palette: None,
             input_mode: InputMode::Normal,
             hardware,
+            telemetry: HostTelemetry::default(),
+            cluster,
             server,
             catalog_label,
             models,
@@ -356,19 +464,51 @@ impl AppState {
             show_reasoning: true,
             last_chat_stats: None,
             chat_scroll_from_bottom: 0,
-            system_scroll: 0,
+            logs: VecDeque::new(),
+            log_filter: LogFilter::All,
+            log_scroll: 0,
             help_scroll: 0,
             settings,
             selected_setting: 0,
             pulling_model: None,
+            benching_model: None,
             managed_server_pid: None,
-            system_sections,
             toast: None,
             tick: 0,
             models_table_area: Rect::default(),
             models_filter_area: Rect::default(),
             home_table_area: Rect::default(),
+        };
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "Initialized on {} ({}, {:.1} GiB usable)",
+                state.hardware.adapter, state.hardware.backend, state.hardware.allocatable_gib
+            ),
+        );
+        state
+    }
+
+    pub(crate) fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        if self.logs.len() >= LOG_CAP {
+            self.logs.pop_front();
         }
+        self.logs.push_back(LogEntry {
+            tick: self.tick,
+            level,
+            message: message.into(),
+        });
+    }
+
+    pub(crate) fn filtered_logs(&self) -> Vec<&LogEntry> {
+        self.logs
+            .iter()
+            .filter(|e| match self.log_filter {
+                LogFilter::All => true,
+                LogFilter::Info => e.level == LogLevel::Info,
+                LogFilter::Issues => matches!(e.level, LogLevel::Warn | LogLevel::Error),
+            })
+            .collect()
     }
 
     pub(crate) fn ssd_offload_label(&self) -> &str {
@@ -378,10 +518,31 @@ impl AppState {
             .map_or("auto", |s| s.value.as_str())
     }
 
+    pub(crate) fn kv_cache_usage(&self) -> Option<(u64, u64)> {
+        self.server
+            .models
+            .iter()
+            .find(|m| Some(&m.id) == self.chat_model.as_ref())
+            .or_else(|| self.server.models.first())
+            .and_then(|m| match (m.kv_used_blocks, m.kv_max_blocks) {
+                (Some(u), Some(max)) if max > 0 => Some((u, max)),
+                _ => None,
+            })
+    }
+
     pub(crate) fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        let message = msg.into();
         let ttl = if is_error { 32 } else { 16 };
+        self.push_log(
+            if is_error {
+                LogLevel::Error
+            } else {
+                LogLevel::Info
+            },
+            message.clone(),
+        );
         self.toast = Some(Toast {
-            message: msg.into(),
+            message,
             is_error,
             expires_at_tick: self.tick.saturating_add(ttl),
         });
@@ -400,7 +561,10 @@ impl AppState {
         self.tab = tab;
         if tab == Tab::Chat {
             self.input_mode = InputMode::ChatInput;
-        } else if matches!(self.input_mode, InputMode::ChatInput | InputMode::Search) {
+        } else if matches!(
+            self.input_mode,
+            InputMode::ChatInput | InputMode::Search | InputMode::Settings
+        ) {
             self.input_mode = InputMode::Normal;
         }
         self.clear_info_toast();
@@ -441,16 +605,22 @@ impl AppState {
         let query = self.search_query.trim().to_ascii_lowercase();
         self.models
             .iter()
-            .filter(|m| match self.model_filter {
-                ModelFilter::All => true,
-                ModelFilter::Installed => m.installed || m.loaded,
-                ModelFilter::Fits => !matches!(m.verdict, FitVerdict::DoesNotFit { .. }),
-                ModelFilter::Catalog => !m.installed,
+            .filter(|m| {
+                let variant = model_variant(m);
+                match self.model_filter {
+                    ModelFilter::All => true,
+                    ModelFilter::Installed => m.installed || m.loaded,
+                    ModelFilter::Fits => !matches!(m.verdict, FitVerdict::DoesNotFit { .. }),
+                    ModelFilter::Uncensored => variant == ModelVariant::Uncensored,
+                    ModelFilter::Standard => variant == ModelVariant::Standard,
+                    ModelFilter::Media => variant == ModelVariant::Media,
+                }
             })
             .filter(|m| {
                 query.is_empty()
                     || m.id.to_ascii_lowercase().contains(&query)
                     || m.source.to_ascii_lowercase().contains(&query)
+                    || m.kind.to_ascii_lowercase().contains(&query)
             })
             .collect()
     }
@@ -494,6 +664,21 @@ impl AppState {
     }
 
     pub(crate) fn apply_server_status(&mut self, status: LiveServerStatus) {
+        let prev_reachable = self.server.reachable;
+        if status.reachable != prev_reachable {
+            self.push_log(
+                if status.reachable {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                },
+                if status.reachable {
+                    format!("Server online at {}", status.url)
+                } else {
+                    format!("Server offline ({})", status.url)
+                },
+            );
+        }
         for m in &mut self.models {
             m.loaded = status
                 .models
@@ -559,6 +744,7 @@ impl AppState {
                 self.chat_stream_start_tick = None;
                 let summary = format_turn_stats(tokens, elapsed_ms, usage.as_ref());
                 self.last_chat_stats = Some(summary.clone());
+                self.push_log(LogLevel::Info, format!("Chat turn done: {summary}"));
                 if let Some(last) = self.chat_messages.last_mut()
                     && last.role == "assistant"
                 {
@@ -646,6 +832,16 @@ impl AppState {
         self.set_toast(format!("Thinking: {label}"), false);
     }
 
+    fn notify_quantize_hint(&mut self) {
+        if let Some(m) = self.selected_model_assessment() {
+            let tier = &self.hardware.size_tier;
+            let cmd = format!("dubu quantize {} --size {tier} --recipe dynamic-hq", m.id);
+            self.set_toast(format!("Run: {cmd}"), false);
+        } else {
+            self.set_toast("Select a model first", true);
+        }
+    }
+
     fn handle_chat_slash(&mut self, cmd: &str) -> bool {
         let mut parts = cmd.split_whitespace();
         match parts.next().unwrap_or("") {
@@ -698,7 +894,7 @@ impl AppState {
     }
 
     pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent, _area: Rect) -> Option<Action> {
-        if self.palette.is_some() {
+        if self.palette.is_some() || self.input_mode == InputMode::Settings {
             return None;
         }
         if self.show_help {
@@ -757,7 +953,7 @@ impl AppState {
                 }
             }
             MouseEventKind::Down(MouseButton::Left)
-                if self.tab == Tab::Home
+                if self.tab == Tab::Overview
                     && self.home_table_area.height > 3
                     && mouse.row >= self.home_table_area.y + 2
                     && mouse.row < self.home_table_area.y + self.home_table_area.height - 1
@@ -770,7 +966,7 @@ impl AppState {
                 }
             }
             MouseEventKind::ScrollUp => match self.tab {
-                Tab::Home => {
+                Tab::Overview => {
                     self.home_selected = self.home_selected.saturating_sub(1);
                 }
                 Tab::Models => {
@@ -779,12 +975,13 @@ impl AppState {
                 Tab::Chat => {
                     self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_add(2);
                 }
-                Tab::System => {
-                    self.selected_setting = self.selected_setting.saturating_sub(1);
+                Tab::Cluster => {}
+                Tab::Logs => {
+                    self.log_scroll = self.log_scroll.saturating_add(2);
                 }
             },
             MouseEventKind::ScrollDown => match self.tab {
-                Tab::Home => {
+                Tab::Overview => {
                     if !self.models.is_empty() {
                         self.home_selected = (self.home_selected + 1).min(self.models.len() - 1);
                     }
@@ -798,11 +995,9 @@ impl AppState {
                 Tab::Chat => {
                     self.chat_scroll_from_bottom = self.chat_scroll_from_bottom.saturating_sub(2);
                 }
-                Tab::System => {
-                    if !self.settings.is_empty() {
-                        self.selected_setting =
-                            (self.selected_setting + 1).min(self.settings.len() - 1);
-                    }
+                Tab::Cluster => {}
+                Tab::Logs => {
+                    self.log_scroll = self.log_scroll.saturating_sub(2);
                 }
             },
             _ => {}
@@ -811,7 +1006,6 @@ impl AppState {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
-        // Always allow Ctrl+C to cancel stream or quit cleanly.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if self.chat_streaming {
                 self.chat_streaming = false;
@@ -822,7 +1016,6 @@ impl AppState {
             return Some(Action::Quit);
         }
 
-        // Always allow Ctrl+K to toggle the command palette.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
             if self.palette.is_some() {
                 self.palette = None;
@@ -835,9 +1028,7 @@ impl AppState {
 
         if let Some(mut palette) = self.palette.take() {
             match key.code {
-                KeyCode::Esc => {
-                    return None;
-                }
+                KeyCode::Esc => return None,
                 KeyCode::Up => {
                     palette.move_up();
                     self.palette = Some(palette);
@@ -888,25 +1079,26 @@ impl AppState {
             return None;
         }
 
-        // Allow Alt+1..4 / F1..F4 tab jumping even inside ChatInput or Search.
         if !matches!(
             self.input_mode,
             InputMode::ConfirmDelete(_) | InputMode::PullCustom
         ) {
             let alt_tab = if key.modifiers.contains(KeyModifiers::ALT) {
                 match key.code {
-                    KeyCode::Char('1') => Some(Tab::Home),
+                    KeyCode::Char('1') => Some(Tab::Overview),
                     KeyCode::Char('2') => Some(Tab::Models),
                     KeyCode::Char('3') => Some(Tab::Chat),
-                    KeyCode::Char('4') => Some(Tab::System),
+                    KeyCode::Char('4') => Some(Tab::Cluster),
+                    KeyCode::Char('5') => Some(Tab::Logs),
                     _ => None,
                 }
             } else {
                 match key.code {
-                    KeyCode::F(1) => Some(Tab::Home),
+                    KeyCode::F(1) => Some(Tab::Overview),
                     KeyCode::F(2) => Some(Tab::Models),
                     KeyCode::F(3) => Some(Tab::Chat),
-                    KeyCode::F(4) => Some(Tab::System),
+                    KeyCode::F(4) => Some(Tab::Cluster),
+                    KeyCode::F(5) => Some(Tab::Logs),
                     _ => None,
                 }
             };
@@ -917,6 +1109,35 @@ impl AppState {
         }
 
         match self.input_mode.clone() {
+            InputMode::Settings => match key.code {
+                KeyCode::Esc | KeyCode::Char('S') | KeyCode::Char('q') => {
+                    self.input_mode = InputMode::Normal;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !self.settings.is_empty() {
+                        self.selected_setting =
+                            (self.selected_setting + 1).min(self.settings.len() - 1);
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.selected_setting = self.selected_setting.saturating_sub(1);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(item) = self.settings.get_mut(self.selected_setting) {
+                        let key = item.key.to_owned();
+                        let value = item.step(true);
+                        return Some(Action::UpdateSetting { key, value });
+                    }
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    if let Some(item) = self.settings.get_mut(self.selected_setting) {
+                        let key = item.key.to_owned();
+                        let value = item.step(false);
+                        return Some(Action::UpdateSetting { key, value });
+                    }
+                }
+                _ => {}
+            },
             InputMode::ConfirmDelete(id) => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.input_mode = InputMode::Normal;
@@ -1078,7 +1299,6 @@ impl AppState {
                 _ => {}
             },
             InputMode::Normal => {
-                // Global keys
                 match key.code {
                     KeyCode::Char('q') => {
                         self.running = false;
@@ -1089,8 +1309,12 @@ impl AppState {
                         self.help_scroll = 0;
                         return None;
                     }
+                    KeyCode::Char('S') => {
+                        self.input_mode = InputMode::Settings;
+                        return None;
+                    }
                     KeyCode::Char('1') => {
-                        self.switch_tab(Tab::Home);
+                        self.switch_tab(Tab::Overview);
                         return None;
                     }
                     KeyCode::Char('2') => {
@@ -1102,7 +1326,11 @@ impl AppState {
                         return None;
                     }
                     KeyCode::Char('4') => {
-                        self.switch_tab(Tab::System);
+                        self.switch_tab(Tab::Cluster);
+                        return None;
+                    }
+                    KeyCode::Char('5') => {
+                        self.switch_tab(Tab::Logs);
                         return None;
                     }
                     KeyCode::Tab => {
@@ -1117,9 +1345,8 @@ impl AppState {
                     _ => {}
                 }
 
-                // Tab-specific keys
                 match self.tab {
-                    Tab::Home => match key.code {
+                    Tab::Overview => match key.code {
                         KeyCode::Up | KeyCode::Char('k') => {
                             self.home_selected = self.home_selected.saturating_sub(1);
                         }
@@ -1129,9 +1356,7 @@ impl AppState {
                                     (self.home_selected + 1).min(self.models.len() - 1);
                             }
                         }
-                        KeyCode::Enter => {
-                            return self.trigger_home_primary();
-                        }
+                        KeyCode::Enter => return self.trigger_home_primary(),
                         KeyCode::Char('p') => {
                             if let Some(m) = self
                                 .models
@@ -1141,15 +1366,9 @@ impl AppState {
                                 return Some(Action::PullModel(m.id.clone()));
                             }
                         }
-                        KeyCode::Char('s') => {
-                            return self.trigger_start_or_stop_server();
-                        }
-                        KeyCode::Char('c') => {
-                            self.switch_tab(Tab::Chat);
-                        }
-                        KeyCode::Char('m') => {
-                            self.switch_tab(Tab::Models);
-                        }
+                        KeyCode::Char('s') => return self.trigger_start_or_stop_server(),
+                        KeyCode::Char('c') => self.switch_tab(Tab::Chat),
+                        KeyCode::Char('m') => self.switch_tab(Tab::Models),
                         _ => {}
                     },
                     Tab::Models => match key.code {
@@ -1186,6 +1405,12 @@ impl AppState {
                                 return Some(Action::PullModel(m.id.clone()));
                             }
                         }
+                        KeyCode::Char('b') => {
+                            if let Some(m) = self.selected_model_assessment() {
+                                return Some(Action::BenchModel(m.id.clone()));
+                            }
+                        }
+                        KeyCode::Char('Q') => self.notify_quantize_hint(),
                         KeyCode::Char('d') | KeyCode::Delete => {
                             if let Some(m) = self.selected_model_assessment()
                                 && m.installed
@@ -1206,21 +1431,15 @@ impl AppState {
                                 return Some(Action::UnloadModel(m.id.clone()));
                             }
                         }
-                        KeyCode::Char('s') => {
-                            return self.trigger_start_or_stop_server();
-                        }
+                        KeyCode::Char('s') => return self.trigger_start_or_stop_server(),
                         _ => {}
                     },
                     Tab::Chat => match key.code {
                         KeyCode::Char('i') | KeyCode::Enter => {
                             self.input_mode = InputMode::ChatInput;
                         }
-                        KeyCode::Char('m') => {
-                            self.cycle_chat_model();
-                        }
-                        KeyCode::Char('t') => {
-                            self.cycle_reasoning_mode();
-                        }
+                        KeyCode::Char('m') => self.cycle_chat_model(),
+                        KeyCode::Char('t') => self.cycle_reasoning_mode(),
                         KeyCode::Char('h') => {
                             self.show_reasoning = !self.show_reasoning;
                             self.set_toast(
@@ -1232,9 +1451,7 @@ impl AppState {
                                 false,
                             );
                         }
-                        KeyCode::Char('s') => {
-                            return self.trigger_start_or_stop_server();
-                        }
+                        KeyCode::Char('s') => return self.trigger_start_or_stop_server(),
                         KeyCode::Char('x') => {
                             self.chat_messages.clear();
                             self.chat_scroll_from_bottom = 0;
@@ -1268,44 +1485,35 @@ impl AppState {
                         }
                         _ => {}
                     },
-                    Tab::System => match key.code {
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            if !self.settings.is_empty() {
-                                self.selected_setting =
-                                    (self.selected_setting + 1).min(self.settings.len() - 1);
-                            }
-                            self.system_scroll = self.system_scroll.saturating_add(1);
+                    Tab::Cluster => {
+                        if key.code == KeyCode::Char('s') {
+                            return self.trigger_start_or_stop_server();
+                        }
+                    }
+                    Tab::Logs => match key.code {
+                        KeyCode::Char('f') => {
+                            self.log_filter = self.log_filter.cycle();
+                            self.log_scroll = 0;
+                        }
+                        KeyCode::Char('x') => {
+                            self.logs.clear();
+                            self.log_scroll = 0;
+                            self.set_toast("Logs cleared", false);
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            self.selected_setting = self.selected_setting.saturating_sub(1);
-                            self.system_scroll = self.system_scroll.saturating_sub(1);
+                            self.log_scroll = self.log_scroll.saturating_add(1);
                         }
-                        KeyCode::Enter
-                        | KeyCode::Char(' ')
-                        | KeyCode::Right
-                        | KeyCode::Char('l') => {
-                            if let Some(item) = self.settings.get_mut(self.selected_setting) {
-                                let key = item.key.to_owned();
-                                let value = item.step(true);
-                                return Some(Action::UpdateSetting { key, value });
-                            }
-                        }
-                        KeyCode::Left => {
-                            if let Some(item) = self.settings.get_mut(self.selected_setting) {
-                                let key = item.key.to_owned();
-                                let value = item.step(false);
-                                return Some(Action::UpdateSetting { key, value });
-                            }
-                        }
-                        KeyCode::PageDown => {
-                            self.system_scroll = self.system_scroll.saturating_add(8);
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            self.log_scroll = self.log_scroll.saturating_sub(1);
                         }
                         KeyCode::PageUp => {
-                            self.system_scroll = self.system_scroll.saturating_sub(8);
+                            self.log_scroll = self.log_scroll.saturating_add(8);
                         }
-                        KeyCode::Home | KeyCode::Char('g') => {
-                            self.system_scroll = 0;
-                            self.selected_setting = 0;
+                        KeyCode::PageDown => {
+                            self.log_scroll = self.log_scroll.saturating_sub(8);
+                        }
+                        KeyCode::End | KeyCode::Char('G') => {
+                            self.log_scroll = 0;
                         }
                         _ => {}
                     },
@@ -1317,20 +1525,28 @@ impl AppState {
 
     fn run_palette_action(&mut self, action: PaletteAction) -> Option<Action> {
         match action {
-            PaletteAction::SwitchStatus => {
-                self.switch_tab(Tab::Home);
+            PaletteAction::SwitchOverview => {
+                self.switch_tab(Tab::Overview);
                 None
             }
             PaletteAction::SwitchModels => {
                 self.switch_tab(Tab::Models);
                 None
             }
-            PaletteAction::SwitchConsole => {
+            PaletteAction::SwitchChat => {
                 self.switch_tab(Tab::Chat);
                 None
             }
-            PaletteAction::SwitchSystem => {
-                self.switch_tab(Tab::System);
+            PaletteAction::SwitchCluster => {
+                self.switch_tab(Tab::Cluster);
+                None
+            }
+            PaletteAction::SwitchLogs => {
+                self.switch_tab(Tab::Logs);
+                None
+            }
+            PaletteAction::OpenSettings => {
+                self.input_mode = InputMode::Settings;
                 None
             }
             PaletteAction::Refresh => Some(Action::Refresh),
@@ -1355,6 +1571,25 @@ impl AppState {
                         .unwrap_or_else(|| "qwen3-0.6b".to_owned());
                     Some(Action::StartLocalServer(target))
                 }
+            }
+            PaletteAction::BenchSelected => {
+                if let Some(m) = self
+                    .selected_model_assessment()
+                    .or_else(|| self.recommended_model())
+                {
+                    Some(Action::BenchModel(m.id.clone()))
+                } else {
+                    self.set_toast("No model available to benchmark", true);
+                    None
+                }
+            }
+            PaletteAction::QuantizeHint => {
+                self.notify_quantize_hint();
+                None
+            }
+            PaletteAction::ToggleReasoning => {
+                self.cycle_reasoning_mode();
+                None
             }
             PaletteAction::SleepLoaded => {
                 if let Some(m) = self.server.models.iter().find(|m| m.state == "loaded") {

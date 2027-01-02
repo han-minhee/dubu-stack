@@ -1,22 +1,19 @@
 //! Command-line interface and interactive TUI for the DUBU inference stack.
 
-mod admin_cmd;
 mod args;
-#[cfg(all(feature = "bench", feature = "diffusion"))]
-mod bench_media_cmd;
-#[cfg(feature = "bench")]
-mod eval;
+mod cmd;
 mod fit;
-mod info_cmd;
 mod onboarding;
 mod output;
-mod run_cmd;
-#[cfg(feature = "serve")]
-mod serve_cmd;
 mod server_client;
-mod setup_cmd;
 #[cfg(feature = "tui")]
 mod tui;
+
+#[cfg(all(feature = "bench", feature = "diffusion"))]
+use crate::cmd::bench_media;
+#[cfg(feature = "bench")]
+use crate::cmd::eval;
+use crate::cmd::{admin, info, run, serve, setup};
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -268,8 +265,8 @@ use args::ClusterAction;
 #[cfg(feature = "bench")]
 use args::{BenchAction, HardwareSuiteArg, SnapshotKindArg};
 use args::{Cli, Commands, ConfigAction};
-pub(crate) use info_cmd::resolve_stack_config;
-pub(crate) use run_cmd::run_if_worker_rank;
+pub(crate) use cmd::info::resolve_stack_config;
+pub(crate) use cmd::run::run_if_worker_rank;
 
 #[cfg(feature = "quantize")]
 pub(crate) fn resolve_quantize_tp(
@@ -361,6 +358,9 @@ fn main() {
             eprintln!("{}", output::render_json_error(&err, "command_failed"));
         } else {
             eprintln!("Error: {err:#}");
+            if let Some(hint) = output::actionable_error_hint(&err) {
+                eprintln!("Hint: {hint}");
+            }
         }
         std::process::exit(1);
     }
@@ -394,7 +394,7 @@ async fn async_main() -> std::result::Result<(), (anyhow::Error, bool)> {
 
 async fn dispatch(cli: Cli) -> Result<()> {
     let backend_pref =
-        info_cmd::peek_backend_preference(cli.config.as_deref(), &cli.sets, cli.backend.as_deref());
+        info::peek_backend_preference(cli.config.as_deref(), &cli.sets, cli.backend.as_deref());
     let Some(command) = cli.command else {
         #[cfg(feature = "tui")]
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
@@ -403,7 +403,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| dubu_catalog::catalog::Paths::resolve().config_path);
             let first = onboarding::first_run_tui(&cfg_path).await?;
-            let eff_backend = info_cmd::peek_backend_preference(
+            let eff_backend = info::peek_backend_preference(
                 cli.config.as_deref(),
                 &cli.sets,
                 cli.backend.as_deref(),
@@ -420,19 +420,135 @@ async fn dispatch(cli: Cli) -> Result<()> {
             )
             .await;
         }
-        Cli::command().print_help()?;
-        println!();
+        // Non-TTY zero-config summary: detect hardware and best fitting models.
+        let hw = fit::probe_hardware_snapshot(&backend_pref);
+        let entries = fit::discover_entries(cli.config.as_deref(), cli.catalog_dir.as_deref())
+            .await
+            .unwrap_or_default();
+        let top_fit: Vec<_> = fit::assess_catalog_entries(&hw, &entries, &[], true)
+            .into_iter()
+            .filter(|m| !matches!(m.verdict, fit::FitVerdict::DoesNotFit { .. }))
+            .take(5)
+            .collect();
+        if cli.json {
+            let doc = serde_json::json!({
+                "hardware": hw,
+                "best_fit_models": top_fit,
+            });
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+            return Ok(());
+        }
+        let ratio = if hw.total_ram_gib > 0.0 {
+            hw.allocatable_gib / hw.total_ram_gib
+        } else {
+            0.0
+        };
+        print!(
+            "{}",
+            output::render_section(
+                "DUBU (auto-detected)",
+                &[
+                    ("Device", format!("{} ({})", hw.adapter, hw.backend)),
+                    (
+                        "Memory",
+                        output::render_progress_bar(
+                            ratio,
+                            18,
+                            &format!(
+                                "{:.1}/{:.1} GiB usable ({})",
+                                hw.allocatable_gib, hw.total_ram_gib, hw.size_tier
+                            ),
+                        ),
+                    ),
+                    (
+                        "NPU",
+                        if hw.npu_ready {
+                            format!("{} ({:.0} TOPS)", hw.npu_device, hw.npu_tops)
+                        } else {
+                            "none (GPU fallback)".to_owned()
+                        },
+                    ),
+                ],
+            )
+        );
+        if !top_fit.is_empty() {
+            println!("\nBest fitting models:");
+            for m in &top_fit {
+                let speed = output::format_speed(m.est_decode_tok_s);
+                println!("  {:<32} {:<10} {}", m.id, m.placement_label, speed);
+            }
+        }
+        println!(
+            "\nRun `dubu --help` for commands, `dubu chat` for REPL, or open in a TTY for the Ops TUI."
+        );
         return Ok(());
     };
 
     match command {
+        Commands::Chat {
+            model,
+            max_tokens,
+            temperature,
+            prompt,
+            power,
+        } => {
+            let positional = model.into_iter().collect::<Vec<_>>();
+            let mut power = power;
+            if let Some(p) = prompt {
+                // Single-turn shorthand when -p is passed to `dubu chat`.
+                let (m, text) = setup::resolve_run_target(
+                    positional.first().map(PathBuf::from),
+                    Some(p),
+                    Vec::new(),
+                )?;
+                let dev = init_device(&backend_pref)?;
+                let (stack, _, _) = resolve_stack_config(
+                    &dev,
+                    cli.config.as_deref(),
+                    &cli.sets,
+                    cli.backend.as_deref(),
+                )?;
+                let kv_dt =
+                    info::resolve_kv_dtype(None, &stack.engine.kv_dtype, dev.profile.prefer_q8_kv)?;
+                let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
+                let repack_soa = stack.engine.repack_soa;
+                return run::cmd_run(
+                    dev,
+                    m,
+                    &text,
+                    max_tokens,
+                    temperature,
+                    &stack,
+                    kv_dt,
+                    repack_soa,
+                    stack.engine.speculative.clone(),
+                    dist_cfg,
+                    Vec::new(),
+                    &power,
+                    cli.json,
+                    cli.quiet,
+                );
+            }
+            power.keep_alive = power.keep_alive.or(None);
+            run::cmd_run_interactive(
+                cli.url.as_deref(),
+                cli.config.as_deref(),
+                &cli.sets,
+                None,
+                positional,
+                max_tokens,
+                temperature,
+                &power,
+            )
+            .await
+        }
         Commands::Init(args) => {
             let json = cli.json;
             let quiet = cli.quiet;
             let backend = backend_pref.clone();
             let sets = cli.sets.clone();
             tokio::task::spawn_blocking(move || {
-                setup_cmd::run_init(args, &backend, json, quiet, cli.config, &sets)
+                setup::run_init(args, &backend, json, quiet, cli.config, &sets)
             })
             .await?
         }
@@ -442,7 +558,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let catalog_dir = cli.catalog_dir;
             let sets = cli.sets.clone();
             tokio::task::spawn_blocking(move || {
-                setup_cmd::run_pull(args, cli.config, &sets, catalog_dir, json, quiet)
+                setup::run_pull(args, cli.config, &sets, catalog_dir, json, quiet)
             })
             .await?
         }
@@ -460,7 +576,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             lora,
         } => {
             if interactive {
-                return run_cmd::cmd_run_interactive(
+                return run::cmd_run_interactive(
                     cli.url.as_deref(),
                     cli.config.as_deref(),
                     &cli.sets,
@@ -472,7 +588,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 )
                 .await;
             }
-            let (model, prompt) = setup_cmd::resolve_run_target(model, prompt, args)?;
+            let (model, prompt) = setup::resolve_run_target(model, prompt, args)?;
             let dev = init_device(&backend_pref)?;
             let (mut stack, _, _) = resolve_stack_config(
                 &dev,
@@ -487,14 +603,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.engine.recipe = r;
             }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(
+            let kv_dt = info::resolve_kv_dtype(
                 kv_dtype.as_deref(),
                 &stack.engine.kv_dtype,
                 dev.profile.prefer_q8_kv,
             )?;
-            let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+            let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
             let repack_soa = stack.engine.repack_soa;
-            run_cmd::cmd_run(
+            run::cmd_run(
                 dev,
                 model,
                 &prompt,
@@ -550,12 +666,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 stack.server.port = p;
             }
             stack.validate()?;
-            let kv_dt = info_cmd::resolve_kv_dtype(
+            let kv_dt = info::resolve_kv_dtype(
                 kv_dtype.as_deref(),
                 &stack.engine.kv_dtype,
                 dev.profile.prefer_q8_kv,
             )?;
-            let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+            let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
             let reasoning = reasoning
                 || stack.server.reasoning
                 || std::env::var("DUBU_REASONING")
@@ -572,7 +688,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let bind_host = stack.server.host.clone();
             let bind_port = stack.server.port;
             let repack_soa = stack.engine.repack_soa;
-            serve_cmd::cmd_serve(
+            serve::cmd_serve(
                 dev,
                 stack,
                 npu_probe,
@@ -662,8 +778,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 auto_cal,
             )
         }
-        Commands::Models { action } => {
-            setup_cmd::run_models(
+        Commands::Models { filters, action } => {
+            setup::run_models(
+                filters,
                 action,
                 &backend_pref,
                 cli.url.as_deref(),
@@ -725,24 +842,24 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     cfg.validate()?;
                     (cfg, prov)
                 };
-                info_cmd::cmd_config_show(dev.as_ref(), &stack, &prov, all, cli.json)
+                info::cmd_config_show(dev.as_ref(), &stack, &prov, all, cli.json)
             }
-            ConfigAction::Keys { filter } => info_cmd::cmd_config_keys(filter.as_deref(), cli.json),
+            ConfigAction::Keys { filter } => info::cmd_config_keys(filter.as_deref(), cli.json),
             ConfigAction::Recipes => {
                 let dev = BackendPreference::parse(&backend_pref)
                     .and_then(Device::init)
                     .ok();
-                let stack = info_cmd::profile_config(cli.config.as_deref(), &cli.sets)?;
-                info_cmd::cmd_config_recipes(dev.as_ref(), &stack, cli.json)
+                let stack = info::profile_config(cli.config.as_deref(), &cli.sets)?;
+                info::cmd_config_recipes(dev.as_ref(), &stack, cli.json)
             }
             ConfigAction::Set { pairs } => {
-                info_cmd::cmd_config_set(cli.config.as_deref(), &pairs, cli.json)
+                info::cmd_config_set(cli.config.as_deref(), &pairs, cli.json)
             }
             ConfigAction::Unset { keys } => {
-                info_cmd::cmd_config_unset(cli.config.as_deref(), &keys, cli.json)
+                info::cmd_config_unset(cli.config.as_deref(), &keys, cli.json)
             }
             ConfigAction::Validate { path } => {
-                info_cmd::cmd_config_validate(path.as_deref().or(cli.config.as_deref()), cli.json)
+                info::cmd_config_validate(path.as_deref().or(cli.config.as_deref()), cli.json)
             }
             ConfigAction::Completions { shell } => {
                 let mut cmd = Cli::command();
@@ -750,6 +867,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "dubu", &mut std::io::stdout());
+            Ok(())
+        }
         Commands::Doctor {
             fix,
             percent,
@@ -762,7 +884,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 .and_then(Device::init)
                 .ok();
             let npu = dubu_npu::npu::probe_npu();
-            info_cmd::cmd_doctor(
+            info::cmd_doctor(
                 dev.as_ref(),
                 Some(&npu),
                 cli.url.as_deref(),
@@ -780,7 +902,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             .await
         }
         Commands::Server { action } => {
-            admin_cmd::run_admin(
+            admin::run_admin(
                 action,
                 cli.url.as_deref(),
                 cli.config.as_deref(),
@@ -791,15 +913,25 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         #[cfg(feature = "cluster")]
         Commands::Cluster { action } => match action {
+            ClusterAction::Status { usb4_addr } => {
+                cmd::cluster::cmd_cluster_status(
+                    cli.url.as_deref(),
+                    cli.config.as_deref(),
+                    &cli.sets,
+                    usb4_addr.as_deref(),
+                    cli.json,
+                )
+                .await
+            }
             ClusterAction::Gateway { nodes } => {
-                serve_cmd::gateway(&nodes, cli.config.as_deref(), &cli.sets).await
+                serve::gateway(&nodes, cli.config.as_deref(), &cli.sets).await
             }
             ClusterAction::Init(args) => {
                 let json = cli.json;
                 let config = cli.config;
                 let sets = cli.sets.clone();
                 tokio::task::spawn_blocking(move || {
-                    setup_cmd::run_appliance_init(args, config.as_deref(), &sets, json)
+                    setup::run_appliance_init(args, config.as_deref(), &sets, json)
                 })
                 .await?
             }
@@ -819,14 +951,14 @@ async fn dispatch(cli: Cli) -> Result<()> {
                     stack.engine.ctx = c;
                 }
                 stack.validate()?;
-                let kv_dt = info_cmd::resolve_kv_dtype(
+                let kv_dt = info::resolve_kv_dtype(
                     kv_dtype.as_deref(),
                     &stack.engine.kv_dtype,
                     dev.profile.prefer_q8_kv,
                 )?;
-                let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+                let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
                 let repack_soa = stack.engine.repack_soa;
-                serve_cmd::cmd_worker(dev, model, &stack, kv_dt, repack_soa, dist_cfg)
+                serve::cmd_worker(dev, model, &stack, kv_dt, repack_soa, dist_cfg)
             }
             ClusterAction::Appliance {
                 dubu_bin,
@@ -887,7 +1019,152 @@ async fn dispatch_bench(
             eval::cmd_layers(*args, backend_pref, config_path, sets, backend_override)
         }
         #[cfg(feature = "diffusion")]
-        BenchAction::Media(args) => bench_media_cmd::cmd_bench_media(args, backend_pref, json),
+        BenchAction::Media(args) => bench_media::cmd_bench_media(args, backend_pref, json),
+        BenchAction::Cluster { iters, sim, seed } => {
+            if sim {
+                dubu_bench::bench::micro::run_sim_ablations(seed, json)?;
+            }
+            let dev = init_device(backend_pref)?;
+            let (stack, _, _) = resolve_stack_config(&dev, config_path, sets, backend_override)?;
+            let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
+            dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg)
+        }
+        BenchAction::Matrix {
+            suites,
+            models,
+            iters,
+            output,
+        } => {
+            let mut results = Vec::new();
+            let suite_list: Vec<&str> = suites
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let total = suite_list.len().max(1);
+            for (idx, suite) in suite_list.iter().enumerate() {
+                if !json {
+                    eprintln!(
+                        "{}",
+                        output::render_progress_bar(
+                            idx as f64 / total as f64,
+                            18,
+                            &format!("[{}/{}] suite={suite}", idx + 1, total),
+                        )
+                    );
+                }
+                let status = match suite.to_ascii_lowercase().as_str() {
+                    "hardware" | "hw" => {
+                        let dev = init_device(backend_pref)?;
+                        let (stack, _, npu_probe) =
+                            resolve_stack_config(&dev, config_path, sets, backend_override)?;
+                        dubu_bench::bench::micro::run_hardware_bench(
+                            &dev,
+                            &stack,
+                            &npu_probe,
+                            &dubu_bench::bench::micro::HardwareBenchRequest {
+                                synthetic: true,
+                                run_npu: true,
+                                quant_lab: false,
+                                save_calibration: false,
+                                iters,
+                                json,
+                            },
+                        )
+                        .map(|_| "ok")
+                    }
+                    "cluster" | "rdma" => {
+                        let dev = init_device(backend_pref)?;
+                        let (stack, _, _) =
+                            resolve_stack_config(&dev, config_path, sets, backend_override)?;
+                        let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
+                        dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg).map(|_| "ok")
+                    }
+                    #[cfg(feature = "diffusion")]
+                    "media" | "diffusion" => bench_media::cmd_bench_media(
+                        bench_media::BenchMediaArgs {
+                            models: "flux3-klein,krea2-turbo".to_owned(),
+                            formats: "bf16,int8".to_owned(),
+                            resolution: 512,
+                            txt_len: 256,
+                            steps: 2,
+                            warmup: 1,
+                            teacache: false,
+                            max_weight_gib: None,
+                            output: None,
+                        },
+                        backend_pref,
+                        json,
+                    )
+                    .map(|_| "ok"),
+                    "llm" => {
+                        let list: Vec<String> = models
+                            .as_deref()
+                            .unwrap_or("")
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        if list.is_empty() {
+                            Err(anyhow::anyhow!("llm suite requires --models <path1,path2>"))
+                        } else {
+                            let mut ok = Ok("ok");
+                            for m in list {
+                                let args = eval::EvalRunArgs::quick_for_model(PathBuf::from(m));
+                                if let Err(err) = eval::cmd_run_eval(
+                                    args,
+                                    backend_pref,
+                                    config_path,
+                                    sets,
+                                    backend_override,
+                                ) {
+                                    ok = Err(err);
+                                    break;
+                                }
+                            }
+                            ok
+                        }
+                    }
+                    other => Err(anyhow::anyhow!(
+                        "unknown matrix suite '{other}' (use hardware, media, cluster, llm)"
+                    )),
+                };
+                results.push(serde_json::json!({
+                    "suite": suite,
+                    "status": match &status {
+                        Ok(s) => s.to_string(),
+                        Err(_) => "error".to_owned(),
+                    },
+                    "error": status.err().map(|e| format!("{e:#}")),
+                }));
+            }
+            let report = serde_json::json!({
+                "suites": results,
+            });
+            let text = serde_json::to_string_pretty(&report)?;
+            if let Some(ref path) = output {
+                std::fs::write(path, &text)?;
+            }
+            if json {
+                println!("{text}");
+            } else {
+                eprintln!(
+                    "{}",
+                    output::render_progress_bar(1.0, 18, "matrix complete")
+                );
+                for r in results {
+                    let s = r["suite"].as_str().unwrap_or("?");
+                    let st = r["status"].as_str().unwrap_or("?");
+                    if st == "ok" {
+                        println!("  [ok] {s}");
+                    } else {
+                        println!("  [err] {s}: {}", r["error"].as_str().unwrap_or("failed"));
+                    }
+                }
+            }
+            Ok(())
+        }
         BenchAction::Hardware {
             suite,
             iters,
@@ -900,7 +1177,7 @@ async fn dispatch_bench(
             let dev = init_device(backend_pref)?;
             let (stack, _, npu_probe) =
                 resolve_stack_config(&dev, config_path, sets, backend_override)?;
-            let dist_cfg = info_cmd::dist_config_from_cluster(&stack.cluster)?;
+            let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
             if matches!(suite, HardwareSuiteArg::Rdma) {
                 return dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg);
             }
@@ -923,6 +1200,7 @@ async fn dispatch_bench(
                     quant_lab: all || matches!(suite, HardwareSuiteArg::QuantLab),
                     save_calibration,
                     iters,
+                    json,
                 },
             )?;
             if all {
@@ -947,7 +1225,7 @@ async fn dispatch_bench(
             seed,
             format,
         } => {
-            let model = setup_cmd::resolve_model_input(&model);
+            let model = setup::resolve_model_input(&model);
             match (lora, synth) {
                 (None, Some(output)) => dubu_bench::bench::micro::generate_synthetic_lora(
                     &dubu_bench::bench::micro::SynthLoraRequest {
@@ -970,7 +1248,7 @@ async fn dispatch_bench(
                         stack.engine.ctx = c;
                     }
                     stack.validate()?;
-                    let kv_dt = info_cmd::resolve_kv_dtype(
+                    let kv_dt = info::resolve_kv_dtype(
                         kv_dtype.as_deref(),
                         &stack.engine.kv_dtype,
                         dev.profile.prefer_q8_kv,

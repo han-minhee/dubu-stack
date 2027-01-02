@@ -27,7 +27,7 @@ use dubu_engine::engine::{Engine, EngineConfig};
 use dubu_kernels::kernels::{BackendPreference, Device};
 use dubu_models::models::LoadOptions;
 
-use crate::{info_cmd, setup_cmd};
+use crate::cmd::{info as info_cmd, setup as setup_cmd};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum BenchPresetArg {
@@ -197,6 +197,68 @@ pub struct EvalRunArgs {
     pub ruler_seed: u64,
     #[arg(long, default_value_t = false, help_heading = "RULER")]
     pub skip_ruler: bool,
+}
+
+impl EvalRunArgs {
+    pub(crate) fn quick_for_model(model: PathBuf) -> Self {
+        Self {
+            model: Some(model),
+            preset: BenchPresetArg::Quick,
+            tiers: None,
+            label: None,
+            output: None,
+            markdown: None,
+            ctx: None,
+            kv_dtype: None,
+            recipe: None,
+            max_batch: None,
+            skip_model_hash: true,
+            endpoint: None,
+            model_id: "default".to_owned(),
+            api_key: None,
+            endpoint_kind: "openai".to_owned(),
+            profile: false,
+            batch_decode: 1,
+            prompt_len: None,
+            gen_len: None,
+            ctx_sweep: "512,2048,8192".to_owned(),
+            decode_tokens: 64,
+            concurrency: "1".to_owned(),
+            repeats: 2,
+            slo_ttft_ms: 500.0,
+            slo_itl_p95_ms: 50.0,
+            slo_tpot_ms: 40.0,
+            scope: "full".to_owned(),
+            layers: "all".to_owned(),
+            load_layers: None,
+            profile_layers: false,
+            kv_positions: "0,512,2048".to_owned(),
+            batch_sizes: "1".to_owned(),
+            layer_iters: 20,
+            include_embed: false,
+            no_embed: false,
+            include_head: false,
+            no_head: false,
+            save_acts: None,
+            ref_acts: None,
+            corpora: None,
+            chunks: 4,
+            chunk_size: 512,
+            stride: 256,
+            ref_logits: None,
+            save_logits: None,
+            logits_mode: "topk".to_owned(),
+            logits_topk: 64,
+            greedy_tokens: 32,
+            ingest_lm_eval: None,
+            ingest_evalplus: None,
+            ingest_livecodebench: None,
+            ruler_lengths: "512,2048,8192".to_owned(),
+            ruler_depths: "10,50,90".to_owned(),
+            ruler_seed: 2026,
+            skip_ruler: false,
+        }
+    }
 }
 
 #[derive(Args)]

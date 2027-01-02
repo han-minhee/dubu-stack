@@ -122,8 +122,8 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
     } else {
         None
     };
-    let backend = crate::info_cmd::peek_backend_preference(Some(path), &[], None);
-    let (adapter, active, mut cfg) = crate::setup_cmd::probe_stack_best_effort(&backend, &topo);
+    let backend = crate::cmd::info::peek_backend_preference(Some(path), &[], None);
+    let (adapter, active, mut cfg) = crate::cmd::setup::probe_stack_best_effort(&backend, &topo);
     if let Some(patch) = saved {
         cfg.merge_partial(patch, None);
     }
