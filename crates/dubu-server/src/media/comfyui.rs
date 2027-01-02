@@ -302,6 +302,26 @@ impl ComfyClient {
             .await;
     }
 
+    /// Submit a raw ComfyUI workflow graph to `POST /prompt` without blocking for render completion.
+    pub async fn submit_prompt(
+        &self,
+        prompt_id: &str,
+        graph: &Value,
+        client_id: Option<&str>,
+    ) -> Result<Value, MediaError> {
+        let mut body = json!({
+            "prompt_id": prompt_id,
+            "prompt": graph,
+        });
+        if let Some(cid) = client_id
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("client_id".to_owned(), json!(cid));
+        }
+        self.json_post("/prompt", &body, Duration::from_secs(30))
+            .await
+    }
+
     pub async fn render_media<F>(
         &self,
         prompt_id: &str,
