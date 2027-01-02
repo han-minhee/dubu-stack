@@ -132,14 +132,24 @@ impl Engine {
                     recent_tokens: recent_toks,
                 }
             }
-            KvCompactionMode::AttentionMatching => KvCompactionPolicy::AttentionMatching {
+            KvCompactionMode::AttentionMatching
+            | KvCompactionMode::ShadowKv
+            | KvCompactionMode::DeltaKv => KvCompactionPolicy::AttentionMatching {
                 sink_tokens: sink_toks,
                 recent_tokens: recent_toks,
                 budget_tokens: target_tokens,
             },
         };
-        let compact_policy_code: u8 =
-            u8::from(params.kv_compaction.mode == KvCompactionMode::AttentionMatching);
+        let compact_policy_code: u8 = u8::from(matches!(
+            params.kv_compaction.mode,
+            KvCompactionMode::AttentionMatching
+                | KvCompactionMode::ShadowKv
+                | KvCompactionMode::DeltaKv
+        ));
+        let kv_compress_session = crate::engine::kv_compress::KvCompressSession::for_params(
+            &params.kv_compaction,
+            self.model.config.head_dim,
+        );
         let rope_shift_spec = self.kv_rope_shift_spec();
         let mut scratch = self
             .scratch
@@ -455,6 +465,8 @@ impl Engine {
                 } else {
                     None
                 };
+            let mut hybrid_sam = using_ngram_spec
+                .then(|| crate::spec::HybridSpecDrafter::new(MAX_SPEC_VERIFY_K - 1));
             // Every speculative verify source below shares `forward_verify_last_k`
             // and its single-pass verify attention, so one shared context gate covers
             // direct ngram, MTP, self-draft, and NPU/draft-engine verification.
@@ -666,15 +678,20 @@ impl Engine {
                                         .unwrap_or_default()
                                 } else if let Some(ng) = using_ngram_spec
                                     .then(|| {
-                                        if adaptive_controller.is_some() {
-                                            ngram_draft_smart_capped(
-                                                &all_tokens,
-                                                max_draft,
-                                                MAX_SPEC_VERIFY_K - 1,
-                                            )
-                                        } else {
-                                            ngram_draft_smart(&all_tokens, max_draft)
-                                        }
+                                        let sam_prop = hybrid_sam
+                                            .as_mut()
+                                            .and_then(|s| s.propose(&all_tokens, max_draft));
+                                        sam_prop.or_else(|| {
+                                            if adaptive_controller.is_some() {
+                                                ngram_draft_smart_capped(
+                                                    &all_tokens,
+                                                    max_draft,
+                                                    MAX_SPEC_VERIFY_K - 1,
+                                                )
+                                            } else {
+                                                ngram_draft_smart(&all_tokens, max_draft)
+                                            }
+                                        })
                                     })
                                     .flatten()
                                 {
@@ -856,6 +873,9 @@ impl Engine {
                                     match verify_res {
                                         Ok((accepted, bonus_tok)) => {
                                             draft_accepted += accepted;
+                                            if let Some(sam) = hybrid_sam.as_mut() {
+                                                sam.record_outcome(draft.len(), accepted);
+                                            }
                                             if let Some(ctl) = adaptive_controller.as_mut() {
                                                 let prev_k = ctl.current_k();
                                                 ctl.observe(
@@ -1115,6 +1135,10 @@ impl Engine {
                     allreduce_calls: comm_stats.allreduce_calls,
                     kv_compactions,
                     kv_tokens_evicted,
+                    kv_compression_ratio: kv_compress_session.as_ref().map(|s| {
+                        s.compression_ratio()
+                            .unwrap_or_else(|| s.estimated_ratio(prompt_len + generated.len()))
+                    }),
                     npu: Some(self.npu.stats()),
                 },
             ))

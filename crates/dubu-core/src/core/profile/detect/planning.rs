@@ -162,6 +162,27 @@ impl DeviceProfile {
             MmaKind::None
         };
         let supports_gpu_graph = matches!(self.backend_name.as_str(), "rocm-hip" | "cuda");
+        // Strictly distinguish datacenter Blackwell (`sm_100`/`103`/`107`: tcgen05 + TMEM)
+        // from consumer Blackwell (`sm_120`/`121`: mma.sync NVFP4/MXFP4 without tcgen05/TMEM).
+        let supports_tcgen05 = matches!(
+            self.arch_gen,
+            Some(ArchGen::NvidiaSm(sm)) if (100..120).contains(&sm) || sm >= 130
+        );
+        let tmem_bytes_per_sm = if supports_tcgen05 { 512 * 1024 } else { 0 };
+        let supports_nvfp4_mma = matches!(
+            self.arch_gen,
+            Some(ArchGen::NvidiaSm(sm)) if sm >= 100
+        );
+        let supports_mxfp4_mma = supports_nvfp4_mma
+            || matches!(self.arch_gen, Some(ArchGen::AmdGfx(g)) if (950..1000).contains(&g));
+        let supports_native_fp8_wmma = matches!(
+            self.arch_gen,
+            Some(ArchGen::NvidiaSm(sm)) if sm >= 89
+        ) || matches!(
+            self.arch_gen,
+            Some(ArchGen::AmdGfx(g)) if g >= 1200 || (940..1000).contains(&g)
+        );
+        let supports_coop_tensor_fp4 = supports_metal4_tensor_ops;
         HardwareCapabilities {
             plane_dim: self.plane_dim,
             max_shared_memory_size: self.max_shared_mem_bytes,
@@ -176,6 +197,12 @@ impl DeviceProfile {
             supports_f16: self.supports_f16,
             supports_dp4a: supports_native_dp4a,
             supports_gpu_graph,
+            supports_nvfp4_mma,
+            supports_mxfp4_mma,
+            supports_native_fp8_wmma,
+            supports_tcgen05,
+            tmem_bytes_per_sm,
+            supports_coop_tensor_fp4,
         }
     }
 

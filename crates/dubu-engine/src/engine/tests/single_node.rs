@@ -1058,6 +1058,7 @@ fn kv_compaction_allows_oversized_prompt_and_long_decode_without_leaks() {
                         recent_tokens: 16,
                         target_tokens: 40,
                         trigger_tokens: 56,
+                        ..Default::default()
                     },
                     ..GenerateParams::default()
                 },

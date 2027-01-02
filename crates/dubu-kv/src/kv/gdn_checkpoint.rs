@@ -27,6 +27,8 @@ pub const GDN_ROW_SCALE_BYTES: usize = 4;
 /// Fixed metadata header size consumed by `sha256_digest`: format tag + three `u64` dims + payload
 /// length = `1 + 8 + 8 + 8 + 8 = 33` bytes.
 pub const GDN_STATE_HEADER_BYTES: usize = 33;
+/// OS/NVMe Direct I/O page alignment (matches `SHARD_SSD_ALIGN`) for host-resident NSD session paging.
+pub const GDN_PAGE_ALIGN_BYTES: usize = 4096;
 
 /// Default snapshot interval in tokens.
 pub const DEFAULT_SNAPSHOT_INTERVAL_TOKENS: u64 = 4096;
@@ -296,6 +298,11 @@ impl QuantizedGdnState {
     /// Exact stored byte size: payload bytes plus one `f32` scale per row.
     pub fn byte_size(&self) -> usize {
         self.payload.len() + self.scales.len() * GDN_ROW_SCALE_BYTES
+    }
+
+    /// 4 KiB page-aligned footprint (`GDN_PAGE_ALIGN_BYTES`) for host-resident NSD session paging.
+    pub fn page_aligned_byte_len(&self) -> usize {
+        self.byte_size().next_multiple_of(GDN_PAGE_ALIGN_BYTES)
     }
 
     /// SHA-256 digest over shape metadata, quantized payload, and row scales.

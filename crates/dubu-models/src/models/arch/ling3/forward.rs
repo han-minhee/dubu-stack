@@ -3,6 +3,7 @@ use crate::models::arch::dist_ops::tp_allreduce_add_rms_norm_inplace;
 use crate::models::arch::{add_inplace, copy_slice, tp_allreduce_f32_inplace};
 use crate::models::config::{ModelConfig, Result};
 use crate::models::dist::DistContext;
+use crate::models::lora::LoraRuntimeContext;
 use crate::models::scope::{LayerOpBreakdown, ScopedRunControl};
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use dubu_kernels::kernels::{Device, GpuBuffer, norm};
@@ -40,6 +41,7 @@ pub fn gpu_forward_ling3_into_scratch_dist(
         None,
         1,
         None,
+        None,
     )
 }
 
@@ -74,6 +76,7 @@ pub fn gpu_forward_ling3_verify_last_k_into_scratch_dist(
         dist,
         None,
         verify_k,
+        None,
         None,
     )
 }
@@ -110,6 +113,7 @@ pub fn gpu_forward_ling3_into_scratch_dist_npu(
         None,
         1,
         npu,
+        None,
     )
 }
 
@@ -144,6 +148,7 @@ pub fn gpu_forward_ling3_scoped(
         dist,
         Some(scoped),
         1,
+        None,
         None,
     )
 }
@@ -181,6 +186,45 @@ pub fn gpu_forward_ling3_scoped_npu(
         Some(scoped),
         1,
         npu,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gpu_forward_ling3_scoped_with_lora_npu(
+    dev: &Device,
+    cfg: &ModelConfig,
+    weights: &Ling3Weights,
+    token_embd: &WeightMatrix,
+    output_norm: &GpuBuffer,
+    output_head: &WeightMatrix,
+    tokens: &[u32],
+    kv: &mut PagedKvCache,
+    seq: &mut SequenceKv,
+    start_pos: usize,
+    scratch: &mut ExecutionScratch,
+    dist: Option<&DistContext>,
+    scoped: &mut ScopedRunControl<'_>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    npu: Option<&dubu_npu::npu::NpuSession>,
+) -> Result<()> {
+    gpu_forward_ling3_core(
+        dev,
+        cfg,
+        weights,
+        token_embd,
+        output_norm,
+        output_head,
+        tokens,
+        kv,
+        seq,
+        start_pos,
+        scratch,
+        dist,
+        Some(scoped),
+        1,
+        npu,
+        lora,
     )
 }
 
@@ -201,6 +245,7 @@ fn gpu_forward_ling3_core(
     mut scoped: Option<&mut ScopedRunControl<'_>>,
     verify_k: usize,
     npu: Option<&dubu_npu::npu::NpuSession>,
+    lora: Option<LoraRuntimeContext<'_>>,
 ) -> Result<()> {
     let batch = tokens.len();
     let npu_prefill = npu.filter(|n| {
@@ -321,6 +366,8 @@ fn gpu_forward_ling3_core(
                     batch,
                     can_graph,
                     scratch,
+                    lora,
+                    scoped.as_deref_mut(),
                 )?;
             }
             Ling3AttnWeights::Csa(csa_w) => {
@@ -336,6 +383,8 @@ fn gpu_forward_ling3_core(
                     start_pos,
                     batch,
                     scratch,
+                    lora,
+                    scoped.as_deref_mut(),
                 )?;
             }
         }
@@ -369,6 +418,8 @@ fn gpu_forward_ling3_core(
             can_graph,
             scratch,
             npu_prefill,
+            lora,
+            scoped.as_deref_mut(),
         )?;
 
         // Fuse FFN TP2 RDMA AllReduce + Residual Add + next layer Attn RMSNorm (or final output_norm).

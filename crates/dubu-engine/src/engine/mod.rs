@@ -14,6 +14,7 @@ mod batcher;
 mod generate;
 mod helpers;
 mod inspect;
+mod kv_compress;
 mod lifecycle;
 mod pooling;
 pub mod runtime;
@@ -27,7 +28,8 @@ pub use crate::grammar::{
     GrammarError, GrammarSession, GrammarSpec, StructuralTagRule, VocabMaskIndex,
 };
 pub use crate::spec::{
-    GlobalSuffixTree, RejectionResult, SpeculativeRejectionSampler, SuffixConfig, SuffixStats,
+    GlobalSuffixTree, HybridSpecDrafter, RejectionResult, SpeculativeRejectionSampler,
+    SuffixConfig, SuffixStats,
 };
 pub use batcher::{
     BatcherConfig, BatcherScheduleOptions, BatcherStats, ContinuousBatcher, LatencyHistogram,
@@ -36,6 +38,7 @@ pub use batcher::{
 pub use dubu_models::models::{
     LoraAdapter, LoraDtype, LoraExecMode, LoraRegistry, LoraRuntimeContext, LoraTargetPreset,
 };
+pub use kv_compress::{KvCompressSession, new_gdn_checkpoint_ring};
 pub use lifecycle::EngineBuilder;
 pub use pooling::{
     EmbeddingOptions, PoolingMode, RerankResult, cosine_similarity, pool_hidden_rows,

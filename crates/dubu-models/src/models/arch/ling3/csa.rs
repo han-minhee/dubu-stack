@@ -1,6 +1,8 @@
 use super::*;
 use crate::models::arch::{copy_slice, extract_strided_cols, scatter_strided_cols};
 use crate::models::config::{ModelConfig, Result};
+use crate::models::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
+use crate::models::scope::ScopedRunControl;
 use crate::models::scratch::{ExecutionScratch, WeightMatrix};
 use dubu_kernels::kernels::{
     Device, activation, attention, attention::AttnConfig, indexer, norm, rope, rope::RopeConfig,
@@ -117,6 +119,8 @@ pub(super) fn gpu_forward_ling3_csa(
     pos_start: usize,
     batch: usize,
     scratch: &mut ExecutionScratch,
+    lora: Option<LoraRuntimeContext<'_>>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let l3 = &cfg.frontier.ling3;
     let h = cfg.hidden_size;
@@ -487,5 +491,21 @@ pub(super) fn gpu_forward_ling3_csa(
     );
     let attn_out = scratch.attn_out.clone();
     ling3_linear(dev, scratch, &csa.wo, &attn_out, o_out, batch, use_q8);
+    let wo_key = format!("blk.{kv_layer}.attn_output.weight");
+    if has_lora_target(lora, &wo_key) {
+        apply_lora_2d(
+            dev,
+            lora,
+            &wo_key,
+            &attn_out,
+            o_out,
+            &scratch.lora_h,
+            batch,
+            h,
+        );
+    }
+    if let Some(sc) = scoped.as_deref_mut() {
+        sc.record_last_row_io(dev, wo_key, &attn_out, local_nh * v_dim, o_out, h, batch)?;
+    }
     Ok(())
 }

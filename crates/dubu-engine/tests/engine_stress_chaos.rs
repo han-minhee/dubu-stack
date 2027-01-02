@@ -894,6 +894,7 @@ fn kv_compaction_sustained_over_context_stress() {
                 recent_tokens: 16,
                 target_tokens: 40,
                 trigger_tokens: 56,
+                ..Default::default()
             },
             ..GenerateParams::default()
         };

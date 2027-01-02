@@ -16,6 +16,7 @@ pub use forward::gpu_forward_ling3_into_scratch_dist;
 pub use forward::gpu_forward_ling3_into_scratch_dist_npu;
 pub use forward::gpu_forward_ling3_scoped;
 pub use forward::gpu_forward_ling3_scoped_npu;
+pub use forward::gpu_forward_ling3_scoped_with_lora_npu;
 pub use forward::gpu_forward_ling3_verify_last_k_into_scratch_dist;
 pub use loader::load_ling3_weights_shard;
 pub use loader::load_ling3_weights_with_dist;

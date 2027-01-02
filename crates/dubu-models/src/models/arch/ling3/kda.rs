@@ -1,5 +1,7 @@
 use super::*;
 use crate::models::config::{ModelConfig, Result};
+use crate::models::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
+use crate::models::scope::ScopedRunControl;
 use crate::models::scratch::ExecutionScratch;
 use dubu_kernels::kernels::{Device, GpuBuffer, deltanet, norm};
 use dubu_kv::kv::SequenceKv;
@@ -42,6 +44,8 @@ pub(super) fn gpu_forward_ling3_kda(
     batch: usize,
     can_graph: bool,
     scratch: &mut ExecutionScratch,
+    lora: Option<LoraRuntimeContext<'_>>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let l3 = &cfg.frontier.ling3;
     let h = cfg.hidden_size;
@@ -74,7 +78,10 @@ pub(super) fn gpu_forward_ling3_kda(
     let ssm_state = seq.ssm_states.get(&layer_idx).unwrap().clone();
     let use_q8 = ling3_use_q8_blocksum(h);
 
-    let run_kda = |scratch: &mut ExecutionScratch| -> Result<()> {
+    let capture_io = scoped.as_deref().is_some_and(|s| s.opts.capture_module_io);
+    let wo_hooked =
+        has_lora_target(lora, &format!("blk.{layer_idx}.attn_output.weight")) || capture_io;
+    let mut run_kda = |scratch: &mut ExecutionScratch| -> Result<()> {
         let q_buf = scratch.q.clone();
         let k_buf = scratch.k.clone();
         let v_buf = scratch.v.clone();
@@ -170,10 +177,17 @@ pub(super) fn gpu_forward_ling3_kda(
             eps,
         );
         ling3_linear(dev, scratch, &kda.wo, &q_buf, o_out, batch, use_q8);
+        let wo_key = format!("blk.{layer_idx}.attn_output.weight");
+        if has_lora_target(lora, &wo_key) {
+            apply_lora_2d(dev, lora, &wo_key, &q_buf, o_out, &scratch.lora_h, batch, h);
+        }
+        if let Some(sc) = scoped.as_deref_mut() {
+            sc.record_last_row_io(dev, wo_key, &q_buf, ch, o_out, h, batch)?;
+        }
         Ok(())
     };
 
-    if can_graph && batch == 1 {
+    if can_graph && batch == 1 && !wo_hooked {
         seq.sync_gpu_graph_gen(scratch.byte_len());
         let gkey = 0x20000usize | layer_idx;
         let _ = crate::models::arch::graph::run_or_capture_gpu_graph_no_seq(

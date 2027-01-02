@@ -189,6 +189,24 @@ pub struct HardwareCapabilities {
     pub supports_dp4a: bool,
     #[serde(default)]
     pub supports_gpu_graph: bool,
+    /// Native FP4 `NVFP4` (`E2M1`, group=16, `E4M3` block scale) MMA (`sm_100+`, `sm_120+`, Rubin).
+    #[serde(default)]
+    pub supports_nvfp4_mma: bool,
+    /// Native `MXFP4` (`E2M1`, group=32, `E8M0` block scale) MMA/MFMA (`sm_100+`, `sm_120+`, CDNA4 `gfx950+`).
+    #[serde(default)]
+    pub supports_mxfp4_mma: bool,
+    /// Native FP8 WMMA/MMA throughput path (`gfx1200+`, `sm_89+`; false on RDNA3/3.5 `gfx11xx`).
+    #[serde(default)]
+    pub supports_native_fp8_wmma: bool,
+    /// Datacenter Blackwell `tcgen05` asynchronous MMA (`sm_100`/`103`/`107`; false on `sm_120` consumer).
+    #[serde(default)]
+    pub supports_tcgen05: bool,
+    /// Tensor memory (TMEM) bytes per SM (`512 KiB` on `sm_100`-class; `0` elsewhere).
+    #[serde(default)]
+    pub tmem_bytes_per_sm: usize,
+    /// Cooperative tensor FP4 support (Apple M5+ Metal 4 Neural Accelerators).
+    #[serde(default)]
+    pub supports_coop_tensor_fp4: bool,
 }
 
 impl HardwareCapabilities {

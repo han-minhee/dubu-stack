@@ -220,6 +220,40 @@ impl TransformerModel {
                     }
                 }
             }
+            #[cfg(feature = "model-ling3")]
+            ModelWeightsVariant::Ling3(w) => {
+                let layer_offset = self
+                    .dist
+                    .as_ref()
+                    .filter(|d| d.is_pp())
+                    .map_or(0, |d| d.layer_range.start);
+                for (local_l, layer) in w.layers.iter().enumerate() {
+                    let l = layer_offset + local_l;
+                    let wo = match &layer.attn {
+                        crate::models::arch::ling3::Ling3AttnWeights::Kda(k) => &k.wo,
+                        crate::models::arch::ling3::Ling3AttnWeights::Csa(c) => &c.wo,
+                    };
+                    let wo_name = format!("blk.{l}.attn_output.weight");
+                    let wo_sharded = self.is_heretic_target_tp_col_sharded(&wo_name);
+                    push_target(&mut out, l, "attn.o_proj", wo_name, wo, wo_sharded);
+                    match &layer.ffn {
+                        crate::models::arch::ling3::Ling3FfnWeights::Dense { down, .. } => {
+                            let dn_name = format!("blk.{l}.ffn_down.weight");
+                            let dn_sharded = self.is_heretic_target_tp_col_sharded(&dn_name);
+                            push_target(&mut out, l, "mlp.down_proj", dn_name, down, dn_sharded);
+                        }
+                        crate::models::arch::ling3::Ling3FfnWeights::Moe {
+                            shexp_down: Some(sd),
+                            ..
+                        } => {
+                            let sh_name = format!("blk.{l}.ffn_down_shexp.weight");
+                            let sh_sharded = self.is_heretic_target_tp_col_sharded(&sh_name);
+                            push_target(&mut out, l, "mlp.down_proj", sh_name, sd, sh_sharded);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
         out
@@ -329,6 +363,37 @@ impl TransformerModel {
                         && tensor_name == format!("blk.{l}.ffn_down.weight")
                     {
                         return Some(dd);
+                    }
+                }
+            }
+            #[cfg(feature = "model-ling3")]
+            ModelWeightsVariant::Ling3(w) => {
+                let layer_offset = self
+                    .dist
+                    .as_ref()
+                    .filter(|d| d.is_pp())
+                    .map_or(0, |d| d.layer_range.start);
+                for (local_l, layer) in w.layers.iter().enumerate() {
+                    let l = layer_offset + local_l;
+                    if tensor_name == format!("blk.{l}.attn_output.weight") {
+                        return Some(match &layer.attn {
+                            crate::models::arch::ling3::Ling3AttnWeights::Kda(k) => &k.wo,
+                            crate::models::arch::ling3::Ling3AttnWeights::Csa(c) => &c.wo,
+                        });
+                    }
+                    match &layer.ffn {
+                        crate::models::arch::ling3::Ling3FfnWeights::Dense { down, .. }
+                            if tensor_name == format!("blk.{l}.ffn_down.weight") =>
+                        {
+                            return Some(down);
+                        }
+                        crate::models::arch::ling3::Ling3FfnWeights::Moe {
+                            shexp_down: Some(sd),
+                            ..
+                        } if tensor_name == format!("blk.{l}.ffn_down_shexp.weight") => {
+                            return Some(sd);
+                        }
+                        _ => {}
                     }
                 }
             }

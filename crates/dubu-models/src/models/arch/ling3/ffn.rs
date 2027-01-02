@@ -4,6 +4,8 @@ use crate::models::arch::{
     packed_moe_supports_b1_blocksum, try_moe_forward_b1_blocksum,
 };
 use crate::models::config::{ModelConfig, Result};
+use crate::models::lora::{LoraRuntimeContext, apply_lora_2d, has_lora_target};
+use crate::models::scope::ScopedRunControl;
 use crate::models::scratch::ExecutionScratch;
 use dubu_kernels::kernels::{Device, GpuBuffer, activation, moe, quant};
 use dubu_kv::kv::SequenceKv;
@@ -23,9 +25,17 @@ pub(super) fn gpu_forward_ling3_ffn(
     can_graph: bool,
     scratch: &mut ExecutionScratch,
     npu_prefill: Option<&dubu_npu::npu::NpuSession>,
+    lora: Option<LoraRuntimeContext<'_>>,
+    mut scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let h = cfg.hidden_size;
     let use_q8 = ling3_use_q8_blocksum(h);
+    let capture_io = scoped.as_deref().is_some_and(|s| s.opts.capture_module_io);
+    let dense_key = format!("blk.{layer_idx}.ffn_down.weight");
+    let shexp_key = format!("blk.{layer_idx}.ffn_down_shexp.weight");
+    let ffn_hooked =
+        has_lora_target(lora, &dense_key) || has_lora_target(lora, &shexp_key) || capture_io;
+    let can_graph = can_graph && !ffn_hooked;
     match ffn {
         Ling3FfnWeights::Dense { gate, up, down } => {
             let inter = gate.rows();
@@ -35,7 +45,7 @@ pub(super) fn gpu_forward_ling3_ffn(
             if batch > 1 {
                 scratch.ensure_mm_normed_fwht(dev, batch * h.max(inter));
             }
-            let run_dense = |scratch: &mut ExecutionScratch| -> Result<()> {
+            let mut run_dense = |scratch: &mut ExecutionScratch| -> Result<()> {
                 let g_buf = scratch.gate.clone();
                 let u_buf = scratch.up.clone();
                 if batch > 1
@@ -89,6 +99,29 @@ pub(super) fn gpu_forward_ling3_ffn(
                         ) {
                             ling3_linear(dev, scratch, down, &g_buf, o_out, batch, use_q8);
                         }
+                        if has_lora_target(lora, &dense_key) {
+                            apply_lora_2d(
+                                dev,
+                                lora,
+                                &dense_key,
+                                &g_buf,
+                                o_out,
+                                &scratch.lora_h,
+                                batch,
+                                h,
+                            );
+                        }
+                        if let Some(sc) = scoped.as_deref_mut() {
+                            sc.record_last_row_io(
+                                dev,
+                                dense_key.clone(),
+                                &g_buf,
+                                inter,
+                                o_out,
+                                h,
+                                batch,
+                            )?;
+                        }
                         return Ok(());
                     }
                 }
@@ -114,6 +147,21 @@ pub(super) fn gpu_forward_ling3_ffn(
                     activation::fused_swiglu(dev, &g_buf, &u_buf, &g_buf, batch * inter);
                 }
                 ling3_linear(dev, scratch, down, &g_buf, o_out, batch, use_q8);
+                if has_lora_target(lora, &dense_key) {
+                    apply_lora_2d(
+                        dev,
+                        lora,
+                        &dense_key,
+                        &g_buf,
+                        o_out,
+                        &scratch.lora_h,
+                        batch,
+                        h,
+                    );
+                }
+                if let Some(sc) = scoped.as_deref_mut() {
+                    sc.record_last_row_io(dev, dense_key.clone(), &g_buf, inter, o_out, h, batch)?;
+                }
                 Ok(())
             };
             if can_graph && batch == 1 {
@@ -183,7 +231,7 @@ pub(super) fn gpu_forward_ling3_ffn(
                 && normed_in.len.is_multiple_of(4)
                 && packed_moe_supports_b1_blocksum(dev, gate_exps, up_exps, down_exps);
 
-            let run_moe = |scratch: &mut ExecutionScratch| -> Result<()> {
+            let mut run_moe = |scratch: &mut ExecutionScratch| -> Result<()> {
                 if use_b1_prequant {
                     // Quantize `normed_in` (FWHT-32 + Q8_1 blocksum) ONCE and share across
                     // shared expert (gate/up) + routed MoE stage 1.
@@ -259,6 +307,29 @@ pub(super) fn gpu_forward_ling3_ffn(
                             &scratch.x_q8_sums_alt,
                             1,
                         );
+                        if has_lora_target(lora, &shexp_key) {
+                            apply_lora_2d(
+                                dev,
+                                lora,
+                                &shexp_key,
+                                &g_buf,
+                                &sh_out,
+                                &scratch.lora_h,
+                                1,
+                                h,
+                            );
+                        }
+                        if let Some(sc) = scoped.as_deref_mut() {
+                            sc.record_last_row_io(
+                                dev,
+                                shexp_key.clone(),
+                                &g_buf,
+                                sh_inter,
+                                &sh_out,
+                                h,
+                                1,
+                            )?;
+                        }
                         true
                     } else {
                         false
@@ -415,6 +486,29 @@ pub(super) fn gpu_forward_ling3_ffn(
                             false,
                         ) {
                             ling3_linear(dev, scratch, sd, &g_buf, &sh_out, batch, use_q8);
+                        }
+                        if has_lora_target(lora, &shexp_key) {
+                            apply_lora_2d(
+                                dev,
+                                lora,
+                                &shexp_key,
+                                &g_buf,
+                                &sh_out,
+                                &scratch.lora_h,
+                                batch,
+                                h,
+                            );
+                        }
+                        if let Some(sc) = scoped.as_deref_mut() {
+                            sc.record_last_row_io(
+                                dev,
+                                shexp_key.clone(),
+                                &g_buf,
+                                sh_inter,
+                                &sh_out,
+                                h,
+                                batch,
+                            )?;
                         }
                     }
                     true

@@ -472,7 +472,9 @@ fn try_compact_slot_for_pressure(
         .min(target.saturating_sub(sink).max(1))
         .max(1);
     let policy = match slot.params.kv_compaction.mode {
-        KvCompactionMode::AttentionMatching => KvCompactionPolicy::AttentionMatching {
+        KvCompactionMode::AttentionMatching
+        | KvCompactionMode::ShadowKv
+        | KvCompactionMode::DeltaKv => KvCompactionPolicy::AttentionMatching {
             sink_tokens: sink,
             recent_tokens: recent,
             budget_tokens: target,
@@ -864,7 +866,9 @@ pub(super) fn step_active_batch(
                     .min(target.saturating_sub(sink).max(1))
                     .max(1);
                 let policy = match active[i].params.kv_compaction.mode {
-                    KvCompactionMode::AttentionMatching => KvCompactionPolicy::AttentionMatching {
+                    KvCompactionMode::AttentionMatching
+                    | KvCompactionMode::ShadowKv
+                    | KvCompactionMode::DeltaKv => KvCompactionPolicy::AttentionMatching {
                         sink_tokens: sink,
                         recent_tokens: recent,
                         budget_tokens: target,

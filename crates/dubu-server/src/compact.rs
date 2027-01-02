@@ -242,6 +242,7 @@ pub(crate) async fn compact_context_handler(
                 recent_tokens: 32.min(max_ctx / 2).max(1),
                 target_tokens: ((max_ctx * 3) / 4).max(4),
                 trigger_tokens: max_ctx.saturating_sub(1).max(4),
+                ..Default::default()
             },
             ..GenerateParams::default()
         };

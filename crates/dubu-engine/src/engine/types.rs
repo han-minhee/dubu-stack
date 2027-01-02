@@ -40,6 +40,8 @@ pub enum KvCompactionMode {
     Off,
     SinkSliding,
     AttentionMatching,
+    ShadowKv,
+    DeltaKv,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +52,12 @@ pub struct KvCompactionParams {
     pub recent_tokens: usize,
     pub target_tokens: usize,
     pub trigger_tokens: usize,
+    /// Low-rank basis rank for `KvCompactionMode::ShadowKv` (`0` = `head_dim / 8`).
+    pub shadow_rank: usize,
+    /// Anchor interval for `KvCompactionMode::DeltaKv` (`0` = `8`).
+    pub delta_anchor_stride: usize,
+    /// Sparse V outlier retention fraction for `KvCompactionMode::ShadowKv` (`0.0` = `0.0025`).
+    pub outlier_fraction: f32,
 }
 
 impl Default for KvCompactionParams {
@@ -60,6 +68,9 @@ impl Default for KvCompactionParams {
             recent_tokens: 256,
             target_tokens: 0,
             trigger_tokens: 0,
+            shadow_rank: 0,
+            delta_anchor_stride: 0,
+            outlier_fraction: 0.0,
         }
     }
 }
@@ -158,6 +169,8 @@ pub struct GenerationStats {
     pub kv_compactions: usize,
     #[serde(default)]
     pub kv_tokens_evicted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_compression_ratio: Option<f64>,
     #[serde(default)]
     pub npu: Option<NpuRuntimeStats>,
 }

@@ -183,7 +183,7 @@ impl TransformerModel {
             }
             #[cfg(feature = "model-ling3")]
             ModelWeightsVariant::Ling3(w) => {
-                crate::models::arch::ling3::gpu_forward_ling3_scoped_npu(
+                crate::models::arch::ling3::gpu_forward_ling3_scoped_with_lora_npu(
                     &self.dev,
                     &self.config,
                     w,
@@ -197,6 +197,7 @@ impl TransformerModel {
                     scratch,
                     self.dist.as_ref(),
                     &mut ctrl,
+                    lora,
                     self.npu.as_deref(),
                 )?;
             }
