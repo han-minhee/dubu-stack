@@ -16,6 +16,8 @@ pub(in crate::quant) fn quantize_hf_ling3(
     imatrix: Option<&ImatrixTable>,
     hessians: Option<&HessianArchive>,
     writers: &mut [ShardWriter],
+    lora: Option<&BTreeMap<String, HostLoraPair>>,
+    lora_matched: &mut BTreeSet<String>,
 ) -> Result<()> {
     let tp = writers.len();
     let n_layers = config.n_layers;
@@ -183,8 +185,9 @@ pub(in crate::quant) fn quantize_hf_ling3(
                 ("attention.indexer.wk_gate", "indexer.attn_k_gate", None),
                 ("attention.indexer.weights_proj", "indexer.proj", None),
             ] {
-                let (r, c, w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
+                let (r, c, mut w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
                 let gname = format!("blk.{l}.{dst_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                 let dt = if dst_s == "attn_gate" {
                     DType::F32
                 } else {
@@ -265,8 +268,9 @@ pub(in crate::quant) fn quantize_hf_ling3(
                     if tp > 1 { Some(1u8) } else { None },
                 ),
             ] {
-                let (r, c, w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
+                let (r, c, mut w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
                 let gname = format!("blk.{l}.{dst_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                 write_sharded_2d(
                     writers,
                     &gname,
@@ -331,8 +335,9 @@ pub(in crate::quant) fn quantize_hf_ling3(
                     if tp > 1 { Some(1u8) } else { None },
                 ),
             ] {
-                let (r, c, w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
+                let (r, c, mut w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
                 let gname = format!("blk.{l}.{dst_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                 write_sharded_2d(
                     writers,
                     &gname,
@@ -387,8 +392,9 @@ pub(in crate::quant) fn quantize_hf_ling3(
                         if tp > 1 { Some(1u8) } else { None },
                     ),
                 ] {
-                    let (r, c, w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
+                    let (r, c, mut w) = st.load_linear_f32_direct(&format!("{lp}.{src_s}"))?;
                     let gname = format!("blk.{l}.{dst_s}.weight");
+                    maybe_fold_lora_2d(&gname, &mut w, r, c, lora, lora_matched)?;
                     write_sharded_2d(
                         writers,
                         &gname,

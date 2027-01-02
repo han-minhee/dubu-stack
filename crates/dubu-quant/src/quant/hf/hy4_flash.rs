@@ -22,6 +22,8 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
     writers: &mut [ShardWriter],
     output_dir: &Path,
     metadata_json: &Value,
+    lora: Option<&BTreeMap<String, HostLoraPair>>,
+    lora_matched: &mut BTreeSet<String>,
 ) -> Result<()> {
     let tp = writers.len();
     let n_layers = config.n_layers;
@@ -393,8 +395,9 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                 if tp > 1 { Some(0u8) } else { None },
             ),
         ] {
-            let (rows, cols, mat) = st.load_linear_f32_direct(&format!("{lp}.{hf_s}"))?;
+            let (rows, cols, mut mat) = st.load_linear_f32_direct(&format!("{lp}.{hf_s}"))?;
             let gname = format!("{bp}.{gg_s}.weight");
+            maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
             write_sharded_2d(
                 writers,
                 &gname,
@@ -576,8 +579,9 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     if tp > 1 { Some(1u8) } else { None },
                 ),
             ] {
-                let (rows, cols, mat) = st.load_linear_f32_direct(&format!("{lp}.{hf_s}"))?;
+                let (rows, cols, mut mat) = st.load_linear_f32_direct(&format!("{lp}.{hf_s}"))?;
                 let gname = format!("{bp}.{gg_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
                     writers,
                     &gname,
@@ -629,8 +633,9 @@ pub(in crate::quant) fn quantize_hf_hy4_flash(
                     if tp > 1 { Some(1u8) } else { None },
                 ),
             ] {
-                let (rows, cols, mat) = st.load_linear_f32_direct(&format!("{lp}.{hf_s}"))?;
+                let (rows, cols, mut mat) = st.load_linear_f32_direct(&format!("{lp}.{hf_s}"))?;
                 let gname = format!("{bp}.{gg_s}.weight");
+                maybe_fold_lora_2d(&gname, &mut mat, rows, cols, lora, lora_matched)?;
                 write_sharded_2d(
                     writers,
                     &gname,

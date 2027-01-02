@@ -27,8 +27,15 @@ mod hf;
 use hf::*;
 mod gguf;
 use gguf::*;
+pub mod fp4;
 mod iq3_s;
 pub mod media;
+
+pub use fp4::{
+    Fp4QuantStats, Fp4ScaleMode, f32_to_e8m0_round, f32_to_ue4m3_round, fwht_block_inplace,
+    measure_fp4_stats, mr_gptq_rotate_row_inplace, mr_gptq_unrotate_row_inplace,
+    quantize_mxfp4_mr_gptq_row, quantize_mxfp4_row, quantize_nvfp4_row,
+};
 
 pub use budget::{
     build_model_budget_plan, build_model_budget_plan_for_recipe,
@@ -430,9 +437,6 @@ pub fn run_quantize_with_calibration(
                 &metadata_json,
             )?;
         } else if config.arch == ModelArch::Ling3 {
-            if lora_pairs.is_some() {
-                bail!("--lora fold-in is not yet supported for Ling3 HF checkpoints");
-            }
             quantize_hf_ling3(
                 &mut st,
                 &config,
@@ -440,11 +444,10 @@ pub fn run_quantize_with_calibration(
                 imatrix.as_ref(),
                 hessians.as_ref(),
                 &mut writers,
+                lora_pairs.as_ref(),
+                &mut lora_matched,
             )?;
         } else if config.arch == ModelArch::Hy4Flash {
-            if lora_pairs.is_some() {
-                bail!("--lora fold-in is not yet supported for Hy4Flash HF checkpoints");
-            }
             quantize_hf_hy4_flash(
                 &mut st,
                 &config,
@@ -454,6 +457,8 @@ pub fn run_quantize_with_calibration(
                 &mut writers,
                 &args.output_dir,
                 &metadata_json,
+                lora_pairs.as_ref(),
+                &mut lora_matched,
             )?;
         } else {
             quantize_hf_model(
