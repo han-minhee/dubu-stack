@@ -49,7 +49,19 @@ overlapping `/30` subnets.
 
 Windows places gateway-less USB4 P2P adapters into the **Public** firewall profile.
 Either switch the adapter to `Private` or add CIDR-scoped rules for your `/30` subnets
-allowing TCP `19400` (NDv2 listener / `usb4-rdma`) and `42100` (bootstrap).
+(and `169.254.0.0/16` if single-cable link-local) allowing TCP `19400` (NDv2 listener /
+`usb4-rdma`), `42100` (bootstrap), and `49152-65535` (dynamic ephemeral data ports used
+by `usb4-ip` fallback).
+
+## OS Driver Availability (`GUID_DEVINTERFACE_RDMA`)
+
+`ndprov.dll` (`v0.1.1`) enumerates adapters exposing `GUID_DEVINTERFACE_RDMA`
+(`{F2E7CE00-5BD5-4E0C-B4A0-4A2D3FCCE7A3}`). On Windows 11 24H2 builds `26100.1742` and
+`26100.9457`, the inbox `USB4(TM) P2P Network Adapter` driver does not publish this
+device interface class, so `ndprov.dll` loads cleanly (`dll_loaded=true`) but reports
+`adapter_addresses=[]` (`available=false`, `ndadapterinfo.exe` returns `0xC0000141`).
+`--transport usb4` and `--transport auto` automatically fall back to `usb4-ip` over the
+same `/30` USB4 P2P links.
 
 ## Running Distributed Ranks
 

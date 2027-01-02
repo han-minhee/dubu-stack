@@ -690,8 +690,9 @@ impl DubuConfig {
             }
         }
         match self.cluster.transport.to_ascii_lowercase().as_str() {
-            "auto" | "hybrid" | "usb4" | "usb4-ip" | "usb4net" | "thunderbolt" | "tb-ip"
-            | "usb4-rdma" | "rdma" | "tcp" | "eth" | "ethernet" | "inproc" | "in-process" => {}
+            "auto" | "hybrid" | "usb4" | "nd2" | "windows-nd2" | "usb4-nd2" | "networkdirect"
+            | "usb4-ip" | "usb4net" | "thunderbolt" | "tb-ip" | "usb4-rdma" | "rdma" | "tcp"
+            | "eth" | "ethernet" | "inproc" | "in-process" => {}
             other => {
                 return Err(CoreError::CacheError(format!(
                     "cluster.transport '{other}' is not a valid transport"
