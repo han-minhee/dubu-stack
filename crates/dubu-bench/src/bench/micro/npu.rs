@@ -32,22 +32,36 @@ fn build_test_f16_weights(rows: usize, cols: usize) -> (Vec<u16>, Vec<u32>) {
     (w_kn, w_nk_u32)
 }
 
+macro_rules! diag {
+    ($to_stderr:expr, $($arg:tt)*) => {
+        if $to_stderr {
+            eprintln!($($arg)*);
+        } else {
+            println!($($arg)*);
+        }
+    };
+}
+
 #[cfg(target_os = "linux")]
-fn probe_amd_xdna_live() {
+fn probe_amd_xdna_live(to_stderr: bool) {
     use dubu_npu::npu::backend::amd_xdna::{AMDXDNA_BO_SHARE, linux_xdna::AmdXdnaDevice};
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::path::Path;
 
     let dev_path = Path::new("/dev/accel/accel0");
     if !dev_path.exists() {
-        println!("amdxdna UAPI     : /dev/accel/accel0 not present");
+        diag!(
+            to_stderr,
+            "amdxdna UAPI     : /dev/accel/accel0 not present"
+        );
         return;
     }
     match AmdXdnaDevice::open(dev_path) {
         Ok(xdna) => {
             match xdna.query_summary() {
                 Ok(s) => {
-                    println!(
+                    diag!(
+                        to_stderr,
                         "amdxdna UAPI     : AIE v{}.{} | {} cols x {} core rows | FW {}.{}.{}.{} | {} MHz max ({} MP-NPU MHz) | {} TOPS | max_tasks={}",
                         s.aie_version.0,
                         s.aie_version.1,
@@ -63,7 +77,7 @@ fn probe_amd_xdna_live() {
                         s.npu_task_max,
                     );
                 }
-                Err(e) => println!("amdxdna query    : failed ({e})"),
+                Err(e) => diag!(to_stderr, "amdxdna query    : failed ({e})"),
             }
             match xdna.create_bo(4096, AMDXDNA_BO_SHARE, 0) {
                 Ok((handle, _map_off, xdna_addr)) => {
@@ -77,19 +91,20 @@ fn probe_amd_xdna_live() {
                         Err(e) => format!("dma-buf export err: {e}"),
                     };
                     let _ = xdna.close_bo(handle);
-                    println!(
+                    diag!(
+                        to_stderr,
                         "amdxdna BO test  : create_bo(4KiB, SHMEM) handle={handle} xdna_addr=0x{xdna_addr:x} -> {dmabuf_msg}"
                     );
                 }
-                Err(e) => println!("amdxdna BO test  : failed ({e})"),
+                Err(e) => diag!(to_stderr, "amdxdna BO test  : failed ({e})"),
             }
         }
-        Err(e) => println!("amdxdna UAPI     : open failed ({e})"),
+        Err(e) => diag!(to_stderr, "amdxdna UAPI     : open failed ({e})"),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn probe_amd_xdna_live() {}
+fn probe_amd_xdna_live(_to_stderr: bool) {}
 
 macro_rules! say {
     ($quiet:expr, $($arg:tt)*) => {
@@ -166,7 +181,7 @@ pub(super) fn run_npu_bench_with_json(
         session.calibration_snapshot().npu_prefill_gflops,
         session.effective_power_profile().as_str(),
     );
-    probe_amd_xdna_live();
+    probe_amd_xdna_live(json);
 
     let n_iters = iters.clamp(3, 10);
 
