@@ -49,6 +49,15 @@ using __hip_internal::uint64_t;
 #define DUBU_HAS_MXFP4_MFMA DUBU_MFMA_CDNA4
 #define DUBU_HAS_MXFP6_MFMA DUBU_MFMA_CDNA4
 
+// LLVM/clang < 23 (ROCm 7.2.x) spills heavily when unrolling nested K-slice loops in
+// gemm_uprog24_128x128_bk64, gemm_rq_128x128_bk64_impl, and deltanet_wy_recur_c32_w32,
+// whereas clang >= 23 (ROCm 10.x) keeps 0 spills and benefits from unrolled pipelining.
+#if defined(__clang_major__) && __clang_major__ < 23
+#define DUBU_CLANG_PRE_23 1
+#else
+#define DUBU_CLANG_PRE_23 0
+#endif
+
 #define DUBU_HAS_WMMA (DUBU_WMMA_GFX11 || DUBU_WMMA_GFX12)
 
 // Threshold-gated lazy online-softmax rescale helper (FA-4 / SageAttention pattern):

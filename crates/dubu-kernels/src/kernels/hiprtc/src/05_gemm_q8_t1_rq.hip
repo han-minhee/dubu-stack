@@ -1947,12 +1947,20 @@ gemm_uprog24_128x128_bk64(
             if (next_s == num_super) next_s = 0;
             const bool has_next_super = (s_step + 1) < num_super;
 
+#if DUBU_CLANG_PRE_23
 #pragma clang loop unroll(disable)
+#else
+#pragma unroll
+#endif
             for (int sub = 0; sub < 4; ++sub) {
                 const bool need_next_a = (sub < 3) || has_next_super;
                 const int next_ka = (sub < 3) ? (k_base + (sub + 1) * BK) : (next_s << 8);
                 DUBU_T1_SETPRIO_HIGH();
+#if DUBU_CLANG_PRE_23
 #pragma clang loop unroll(disable)
+#else
+#pragma unroll
+#endif
                 for (int ks = 0; ks < BK; ks += 16) {
                     const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
                     const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
@@ -2061,7 +2069,11 @@ gemm_uprog24_128x128_bk64(
             }
 
             DUBU_T1_SETPRIO_HIGH();
+#if DUBU_CLANG_PRE_23
 #pragma clang loop unroll(disable)
+#else
+#pragma unroll
+#endif
             for (int ks = 0; ks < BK; ks += 16) {
                 const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
                 const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
@@ -2224,7 +2236,11 @@ static __device__ __forceinline__ void gemm_rq_128x128_bk64_impl(
         }
 
         DUBU_T1_SETPRIO_HIGH();
+#if DUBU_CLANG_PRE_23
 #pragma clang loop unroll(disable)
+#else
+#pragma unroll
+#endif
         for (int ks = 0; ks < BK; ks += 16) {
             const frag_t b0 = Ops::load_frag(&sB[br + 0][ks + k_sub]);
             const frag_t b1 = Ops::load_frag(&sB[br + 16][ks + k_sub]);
