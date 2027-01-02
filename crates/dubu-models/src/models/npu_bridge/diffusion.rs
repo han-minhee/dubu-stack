@@ -278,10 +278,20 @@ where
         return false;
     };
     let cal = session.calibration_snapshot();
+    let eta = if cal.concurrent_contention_eta.is_finite() && cal.concurrent_contention_eta > 0.0 {
+        cal.concurrent_contention_eta.clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+    let overlap_viable = cal.gpu_prefill_gflops > 0.0
+        && cal.npu_prefill_gflops > 0.0
+        && (1.0 / cal.gpu_prefill_gflops).max(1.0 / cal.npu_prefill_gflops) / eta * 1.04
+            <= 2.0 / cal.gpu_prefill_gflops;
     let eligible = session.supports_f16_gemm()
         && session.config.parallel_split
         && session.should_parallel_split_gemm(DType::F16, batch, rows_b, cols)
-        && cal.gpu_prefill_gflops >= cal.npu_prefill_gflops * 0.30;
+        && cal.gpu_prefill_gflops >= cal.npu_prefill_gflops * 0.30
+        && overlap_viable;
     if !eligible {
         run_a_on_gpu();
         return false;

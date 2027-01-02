@@ -131,3 +131,32 @@ fn compute_m_split_weights_slices_and_respects_alignment() {
     session.config.parallel_split = false;
     assert_eq!(session.compute_m_split(DType::Q8_0, 256, 4096, 4096), None);
 }
+
+#[test]
+fn compute_m_split_respects_contention_eta() {
+    let session = NpuSession::with_reference_executor(NpuOffloadConfig {
+        mode: NpuMode::Hybrid,
+        parallel_split: true,
+        prefill_min_batch: 64,
+        ..Default::default()
+    });
+    // Low measured overlap efficiency (e.g. ROCm+XDNA2 eta=0.35) must not split.
+    session.mutate_calibration(|c| {
+        c.gpu_prefill_gflops = 11_652.0;
+        c.npu_prefill_gflops = 10_985.0;
+        c.handoff_overhead_us = 20.0;
+        c.recommended_prefill_min_batch = 128;
+        c.concurrent_contention_eta = 0.35;
+    });
+    assert_eq!(session.compute_m_split(DType::F16, 512, 4096, 4096), None);
+
+    // High overlap efficiency keeps concurrent split active.
+    session.mutate_calibration(|c| {
+        c.concurrent_contention_eta = 0.85;
+    });
+    let (mg, mn) = session
+        .compute_m_split(DType::F16, 512, 4096, 4096)
+        .expect("high-eta overlap should split");
+    assert_eq!(mg + mn, 512);
+    assert!(mg > 0 && mn > 0);
+}

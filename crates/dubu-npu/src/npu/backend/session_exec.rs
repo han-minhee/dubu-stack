@@ -50,7 +50,13 @@ impl NpuSession {
         let t_gpu_slice_us = (flop_per_tok * (m_gpu as f64)) / (g_gf * 1.0e3);
         let t_npu_slice_us =
             cal.handoff_overhead_us + (flop_per_tok * (m_npu as f64)) / (n_gf * 1.0e3);
-        let t_split_us = t_gpu_slice_us.max(t_npu_slice_us);
+        let eta =
+            if cal.concurrent_contention_eta.is_finite() && cal.concurrent_contention_eta > 0.0 {
+                cal.concurrent_contention_eta.clamp(0.1, 1.0)
+            } else {
+                1.0
+            };
+        let t_split_us = t_gpu_slice_us.max(t_npu_slice_us) / eta;
         if self.config.mode == NpuMode::Prefill
             || t_split_us * self.config.effective_min_speedup_ratio() < t_gpu_only_us
         {

@@ -485,6 +485,12 @@ pub fn try_linear_npu(
     if !session.should_offload_prefill_gemm(check_dtype, batch, rows, cols) {
         return false;
     }
+    if session.config.mode != dubu_core::core::NpuMode::Prefill {
+        let cal = session.calibration_snapshot();
+        if cal.gpu_prefill_gflops > 0.0 && cal.npu_prefill_gflops < cal.gpu_prefill_gflops * 1.04 {
+            return false;
+        }
+    }
 
     if session.supports_f16_gemm() {
         let wkey = weight_cache_key(weight);
@@ -657,8 +663,14 @@ pub fn linear_pair_gpu_npu(
         } else {
             f64::INFINITY
         };
-        let overlap_beats_gpu =
-            t_gpu_pair_us > 0.0 && t_gpu_branch_us.max(t_npu_branch_us) * 1.04 <= t_gpu_pair_us;
+        let eta =
+            if cal.concurrent_contention_eta.is_finite() && cal.concurrent_contention_eta > 0.0 {
+                cal.concurrent_contention_eta.clamp(0.1, 1.0)
+            } else {
+                1.0
+            };
+        let t_overlap_us = t_gpu_branch_us.max(t_npu_branch_us) / eta;
+        let overlap_beats_gpu = t_gpu_pair_us > 0.0 && t_overlap_us * 1.04 <= t_gpu_pair_us;
         let gpu_competitive = session.config.parallel_split
             && session.should_parallel_split_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
             && cal.gpu_prefill_gflops >= cal.npu_prefill_gflops * 0.30
@@ -777,6 +789,9 @@ pub fn linear_pair_gpu_npu(
                 }
             }
         } else if session.should_offload_prefill_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
+            && (session.config.mode == dubu_core::core::NpuMode::Prefill
+                || cal.gpu_prefill_gflops <= 0.0
+                || cal.npu_prefill_gflops >= cal.gpu_prefill_gflops * 1.04)
             && w_a.rows() == w_b.rows()
             && w_a.cols() == w_b.cols()
             && w_a.expects_fwht_input() == w_b.expects_fwht_input()
