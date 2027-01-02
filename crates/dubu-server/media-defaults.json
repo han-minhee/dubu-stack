@@ -1523,6 +1523,7 @@
         "files": [
           {
             "role": "backbone",
+            "slot": "backbone.00001",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00001-of-00015.safetensors",
@@ -1532,6 +1533,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00002",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00002-of-00015.safetensors",
@@ -1541,6 +1543,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00003",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00003-of-00015.safetensors",
@@ -1550,6 +1553,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00004",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00004-of-00015.safetensors",
@@ -1559,6 +1563,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00005",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00005-of-00015.safetensors",
@@ -1568,6 +1573,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00006",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00006-of-00015.safetensors",
@@ -1577,6 +1583,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00007",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00007-of-00015.safetensors",
@@ -1586,6 +1593,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00008",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00008-of-00015.safetensors",
@@ -1595,6 +1603,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00009",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00009-of-00015.safetensors",
@@ -1604,6 +1613,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00010",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00010-of-00015.safetensors",
@@ -1613,6 +1623,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00011",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00011-of-00015.safetensors",
@@ -1622,6 +1633,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00012",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00012-of-00015.safetensors",
@@ -1631,6 +1643,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00013",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00013-of-00015.safetensors",
@@ -1640,6 +1653,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00014",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00014-of-00015.safetensors",
@@ -1649,6 +1663,7 @@
           },
           {
             "role": "backbone",
+            "slot": "backbone.00015",
             "repo": "fishaudio/drama-3",
             "revision": "9718202c34c295af2c12a665b715f2669797a2c3",
             "path": "model-00015-of-00015.safetensors",
