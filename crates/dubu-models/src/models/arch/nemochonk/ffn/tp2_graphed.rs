@@ -1,6 +1,8 @@
 use super::*;
 
 use super::{add_inplace, linear_blocksum, linear_normed_group, tp_allreduce_f32_inplace};
+#[cfg(all(feature = "hip", target_os = "linux"))]
+use crate::models::config::ModelError;
 use crate::models::config::{ModelConfig, Result};
 use crate::models::dist::DistContext;
 use crate::models::scratch::ExecutionScratch;
