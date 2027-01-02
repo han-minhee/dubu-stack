@@ -418,13 +418,42 @@ impl ModelConfig {
         let attn_params = h.saturating_mul(self.q_dim().max(self.hidden_size) as u64)
             + 2 * h.saturating_mul(self.kv_dim().max(1) as u64)
             + (self.q_dim().max(self.hidden_size) as u64).saturating_mul(h);
-        let ffn_params = if self.n_experts > 0 {
-            let exp_inter = if self.expert_intermediate_size > 0 {
-                self.expert_intermediate_size
+        let ffn_params = if self.arch == ModelArch::NemoChonk {
+            // NemoChonk uses 2-matrix (up + down, ReLU²) FFNs with per-layer dense/MoE widths
+            // and latent-space routed experts (`moe_latent_size` instead of `hidden_size`).
+            let nc = &self.frontier.nemochonk;
+            let n_exp = self.n_experts as u64;
+            let latent = if nc.moe_latent_size > 0 {
+                nc.moe_latent_size as u64
             } else {
-                self.intermediate_size
+                h
+            };
+            let n_layers = self.n_layers.max(1);
+            let mut total_ffn = 0u64;
+            for l in 0..n_layers {
+                let dense_inter = nc
+                    .layer_ffn_len
+                    .get(l)
+                    .copied()
+                    .unwrap_or(self.intermediate_size) as u64;
+                let exp_inter =
+                    nc.layer_expert_ffn_len
+                        .get(l)
+                        .copied()
+                        .unwrap_or(self.expert_intermediate_size) as u64;
+                let layer_dense = 2u64.saturating_mul(h).saturating_mul(dense_inter);
+                let layer_moe = if n_exp > 0 && exp_inter > 0 {
+                    n_exp
+                        .saturating_mul(2u64.saturating_mul(latent).saturating_mul(exp_inter))
+                        .saturating_add(2u64.saturating_mul(h).saturating_mul(latent))
+                } else {
+                    0
+                };
+                total_ffn = total_ffn.saturating_add(layer_dense.saturating_add(layer_moe));
             }
-            .max(1) as u64;
+            total_ffn.div_ceil(n_layers as u64)
+        } else if self.n_experts > 0 && self.expert_intermediate_size > 0 {
+            let exp_inter = self.expert_intermediate_size as u64;
             let n_exp = self.n_experts as u64;
             let dense_inter = if self.frontier.has_shared_expert {
                 self.frontier.shared_intermediate_size as u64
@@ -433,6 +462,8 @@ impl ModelConfig {
             };
             n_exp.saturating_mul(3 * h * exp_inter) + 3 * h * dense_inter
         } else {
+            // Never multiply dense `intermediate_size` by `n_experts` when
+            // `expert_intermediate_size == 0` (avoids ~10x overestimates on hybrid/MoE configs).
             let inter = self.intermediate_size.max(1) as u64;
             3 * h * inter
         };

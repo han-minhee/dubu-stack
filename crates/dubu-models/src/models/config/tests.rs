@@ -36,6 +36,61 @@ fn estimate_memory_for_pp_uses_expert_intermediate_for_moe() {
 }
 
 #[test]
+fn estimate_memory_for_pp_handles_nemochonk_latent_moe_and_zero_expert_inter() {
+    let mut cfg = ModelConfig {
+        arch: ModelArch::NemoChonk,
+        n_layers: 40,
+        hidden_size: 3072,
+        intermediate_size: 12288,
+        expert_intermediate_size: 0,
+        n_heads: 16,
+        n_kv_heads: 1,
+        head_dim: 256,
+        vocab_size: 131_072,
+        max_context_len: 16384,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        rope_neox: true,
+        n_experts: 512,
+        n_experts_used: 16,
+        tie_word_embeddings: false,
+        has_qkv_bias: false,
+        has_qk_norm: false,
+        frontier: FrontierConfig::default(),
+    };
+    cfg.frontier.nemochonk.moe_latent_size = 768;
+    cfg.frontier.nemochonk.layer_ffn_len = (0..40).map(|l| if l < 4 { 12288 } else { 0 }).collect();
+    cfg.frontier.nemochonk.layer_expert_ffn_len =
+        (0..40).map(|l| if l < 4 { 0 } else { 1536 }).collect();
+    let est = cfg.estimate_memory_for_pp(4096);
+    let total_gib = (est.embed_bytes as f64
+        + est.lm_head_bytes as f64
+        + (est.n_layers as f64) * ((est.per_layer_weight_bytes + est.kv_bytes_per_layer) as f64))
+        / (1024.0 * 1024.0 * 1024.0);
+    // Previously ~541.91 GiB because expert_intermediate_size == 0 fell back to 12288 * 512 * 3 * h.
+    assert!(
+        total_gib > 20.0 && total_gib < 100.0,
+        "NemoChonk-95B PP estimate should be in 20..100 GiB, got {total_gib:.2} GiB"
+    );
+
+    // Non-NemoChonk hybrid/MoE config with expert_intermediate_size == 0 must also not multiply
+    // dense intermediate_size by n_experts.
+    let mut hybrid = cfg;
+    hybrid.arch = ModelArch::Qwen4;
+    hybrid.expert_intermediate_size = 0;
+    let est_h = hybrid.estimate_memory_for_pp(4096);
+    let total_h_gib = (est_h.embed_bytes as f64
+        + est_h.lm_head_bytes as f64
+        + (est_h.n_layers as f64)
+            * ((est_h.per_layer_weight_bytes + est_h.kv_bytes_per_layer) as f64))
+        / (1024.0 * 1024.0 * 1024.0);
+    assert!(
+        total_h_gib < 20.0,
+        "MoE config with zero expert_intermediate_size must not explode, got {total_h_gib:.2} GiB"
+    );
+}
+
+#[test]
 fn nemochonk_i32_per_layer_metadata_arrays_parse_cleanly() {
     use dubu_core::gguf::{GgmlType, GgufFile, GgufWriter};
 
