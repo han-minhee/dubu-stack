@@ -62,6 +62,36 @@ pub struct CudaCapabilities {
     pub has_blackwell_plus: bool,
     /// Post-Blackwell future silicon (`sm_130+`, e.g. Rubin and subsequent generations).
     pub has_future_sm130_plus: bool,
+    /// Hardware NVFP4 (`E2M1`, 16-element `UE4M3` block scale) MMA (`sm_100+`, `sm_120+`, Rubin).
+    pub supports_nvfp4_mma: bool,
+    /// Hardware MXFP4 (`E2M1`, 32-element `E8M0` block scale) MMA (`sm_100+`, `sm_120+`, Rubin).
+    pub supports_mxfp4_mma: bool,
+    /// Datacenter Blackwell 5th-gen `tcgen05.mma` + TMEM (`sm_100`/`103`/`107` and `sm_130+`;
+    /// explicitly `false` on consumer/workstation GB20x/GB10 `sm_120`/`sm_121`).
+    pub supports_tcgen05: bool,
+    /// Per-SM Tensor Memory (TMEM) capacity in bytes (`512 KiB` on `tcgen05` parts, `0` otherwise).
+    pub tmem_bytes_per_sm: usize,
+}
+
+/// Preferred low-bit matrix format for a given CUDA SM generation and weight encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaLowBitFormat {
+    Fp16,
+    Bf16,
+    Fp8E4M3,
+    Mxfp4,
+    Nvfp4,
+}
+
+/// Preferred Blackwell+ FP4 execution path keeping datacenter `sm_100` distinct from `sm_120`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaFp4Path {
+    /// Datacenter `sm_100`/`sm_103`/`sm_107` / `sm_130+`: `tcgen05.mma` + `512 KiB` TMEM + 2-CTA.
+    Tcgen05Tmem,
+    /// Consumer/workstation `sm_120`/`sm_121`: warp-level `mma.sync` block-scaled FP4 (SageAttn3).
+    MmaSyncBlockScaled,
+    /// Pre-Blackwell (`< sm_100`): software dequant to FP8/BF16/FP16.
+    Unsupported,
 }
 
 /// Selected CUDA WMMA prefill tiling & pipeline configuration.
@@ -110,6 +140,11 @@ impl CudaCapabilities {
         has_cp_async: bool,
         has_bf16_wmma: bool,
     ) -> Self {
+        // Datacenter Blackwell (sm_100/103/107) and Rubin+ (sm_130+) expose tcgen05 + 512 KiB
+        // TMEM; consumer/workstation GB20x/GB10 (sm_120..129) expose NVFP4/MXFP4 via mma.sync
+        // with zero TMEM.
+        let is_datacenter_tcgen05 = (100..120).contains(&sm_version) || sm_version >= 130;
+        let has_blackwell_plus = sm_version >= 100;
         Self {
             sm_version,
             max_shared_mem_bytes,
@@ -119,8 +154,45 @@ impl CudaCapabilities {
             has_bf16_wmma: has_bf16_wmma && sm_version >= 80,
             has_fp8_tensor_core: sm_version >= 89,
             has_tma: sm_version >= 90,
-            has_blackwell_plus: sm_version >= 100,
+            has_blackwell_plus,
             has_future_sm130_plus: sm_version >= 130,
+            supports_nvfp4_mma: has_blackwell_plus,
+            supports_mxfp4_mma: has_blackwell_plus,
+            supports_tcgen05: is_datacenter_tcgen05,
+            tmem_bytes_per_sm: if is_datacenter_tcgen05 { 512 * 1024 } else { 0 },
+        }
+    }
+
+    /// Select the Blackwell+ FP4 execution path without collapsing `sm_100` and `sm_120`.
+    #[inline]
+    pub const fn fp4_path(&self) -> CudaFp4Path {
+        if self.supports_tcgen05 && self.tmem_bytes_per_sm > 0 {
+            CudaFp4Path::Tcgen05Tmem
+        } else if self.supports_nvfp4_mma || self.supports_mxfp4_mma {
+            CudaFp4Path::MmaSyncBlockScaled
+        } else {
+            CudaFp4Path::Unsupported
+        }
+    }
+
+    /// Choose the highest-throughput supported tensor format for the requested weight encoding.
+    #[inline]
+    pub const fn preferred_low_bit_format(
+        &self,
+        is_nvfp4: bool,
+        is_mxfp4: bool,
+        is_fp8: bool,
+    ) -> CudaLowBitFormat {
+        if is_nvfp4 && self.supports_nvfp4_mma {
+            CudaLowBitFormat::Nvfp4
+        } else if is_mxfp4 && self.supports_mxfp4_mma {
+            CudaLowBitFormat::Mxfp4
+        } else if is_fp8 && self.has_fp8_tensor_core {
+            CudaLowBitFormat::Fp8E4M3
+        } else if self.has_bf16_wmma {
+            CudaLowBitFormat::Bf16
+        } else {
+            CudaLowBitFormat::Fp16
         }
     }
 

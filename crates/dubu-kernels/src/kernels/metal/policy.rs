@@ -73,6 +73,19 @@ impl MetalHardwareTier {
         }
     }
 
+    /// Maximum depth-2 in-flight command buffers for `IogpuPacer` on this Apple Silicon tier.
+    #[inline]
+    pub const fn iogpu_max_in_flight(self) -> u8 {
+        2
+    }
+
+    /// True only when hardware per-core GPU Neural Accelerators (M5/M6+) are present,
+    /// distinguishing them from software Metal 4 support on M1–M4 running macOS 27.
+    #[inline]
+    pub const fn supports_mpp_neural_accelerator(self) -> bool {
+        self.is_metal4_neural()
+    }
+
     /// Minimum `64x64` output tile count required before promoting `64x32` (`4sg`, `14.5 KiB`,
     /// 2 TGs/core) to `64x64` (`4sg_bk32`, `10.0 KiB`, 3 TGs/core) so all GPU cores stay saturated.
     /// Live Apple M4 A/B places the exact crossover at `120` tiles (`4096x4096 M=64` `64` tiles
@@ -282,5 +295,107 @@ impl MetalConcurrentPolicy {
             periodic_sync_stride,
             working_set_pct,
         }
+    }
+}
+
+/// Capability descriptor for Apple Metal 4 MPP (`MTLTensor` / `mpp::tensor_ops`) readiness.
+///
+/// Explicitly separates Apple Silicon generation (M4 vs M5/M6+), software Metal 4 availability,
+/// hardware per-core Neural Accelerators, and cooperative FP4 readiness so `IogpuPacer` depth=2
+/// and `cmma8` fallbacks remain deterministic across macOS versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetalMppCapabilities {
+    /// Parsed Apple M-series generation (`4` for M4, `5` for M5, `0` if unknown).
+    pub apple_m_generation: u8,
+    /// Hardware Metal 4 tensor ops / per-core Neural Accelerators (M5/M6+).
+    pub has_metal4_tensor_ops: bool,
+    /// Future cooperative-tensor sub-byte FP4 support (`MTLTensor` block-scaled MX/NVFP4).
+    pub supports_cooperative_tensor_fp4: bool,
+    /// Recommended `IogpuPacer` max in-flight command buffers (always `2` for depth=2).
+    pub iogpu_max_in_flight: u8,
+    /// Resolved hardware tier.
+    pub tier: MetalHardwareTier,
+}
+
+/// Parse Apple Silicon M-series generation number from a device name (`"Apple M4"` -> `4`).
+pub fn parse_apple_m_generation(name: &str) -> u8 {
+    let bytes = name.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        let is_m = bytes[i] == b'M' || bytes[i] == b'm';
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if is_m && prev_ok && bytes[i + 1].is_ascii_digit() {
+            let mut val: u16 = 0;
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                val = val * 10 + (bytes[j] - b'0') as u16;
+                j += 1;
+            }
+            if val > 0 && val <= 99 {
+                return val as u8;
+            }
+        }
+    }
+    0
+}
+
+impl MetalMppCapabilities {
+    pub fn from_profile(profile: &DeviceProfile, supports_metal4_tensor_ops: bool) -> Self {
+        let tier = MetalHardwareTier::from_profile(profile, supports_metal4_tensor_ops);
+        let parsed = parse_apple_m_generation(&profile.name);
+        let apple_m_generation = if parsed > 0 {
+            parsed
+        } else if tier.is_metal4_neural() {
+            5
+        } else {
+            0
+        };
+        let has_metal4_tensor_ops = tier.supports_mpp_neural_accelerator();
+        Self {
+            apple_m_generation,
+            has_metal4_tensor_ops,
+            supports_cooperative_tensor_fp4: false,
+            iogpu_max_in_flight: tier.iogpu_max_in_flight(),
+            tier,
+        }
+    }
+
+    pub fn from_device(dev: &Device) -> Self {
+        Self::from_profile(&dev.profile, dev.supports_metal4_tensor_ops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_m_generation_and_metal4_mpp_flags_distinguish_m4_from_m5() {
+        assert_eq!(parse_apple_m_generation("Apple M4"), 4);
+        assert_eq!(parse_apple_m_generation("Apple M4 Max"), 4);
+        assert_eq!(parse_apple_m_generation("Apple M5 Ultra"), 5);
+        assert_eq!(parse_apple_m_generation("Apple M6 Pro"), 6);
+        assert_eq!(parse_apple_m_generation("Radeon 8060S"), 0);
+
+        let mut m4 = DeviceProfile::detect("Apple M4", "metal-native", 32, 32 * 1024, true, true);
+        m4.name = "Apple M4".to_owned();
+        let m4_mpp = MetalMppCapabilities::from_profile(&m4, false);
+        assert_eq!(m4_mpp.apple_m_generation, 4);
+        assert!(!m4_mpp.has_metal4_tensor_ops);
+        assert!(!m4_mpp.supports_cooperative_tensor_fp4);
+        assert_eq!(m4_mpp.iogpu_max_in_flight, 2);
+        assert_eq!(m4_mpp.tier, MetalHardwareTier::BaseProMax);
+
+        let mut m5u =
+            DeviceProfile::detect("Apple M5 Ultra", "metal-native", 32, 32 * 1024, true, true);
+        m5u.name = "Apple M5 Ultra".to_owned();
+        m5u.estimated_bandwidth_gbs = 1092.0;
+        let m5u_mpp = MetalMppCapabilities::from_profile(&m5u, true);
+        assert_eq!(m5u_mpp.apple_m_generation, 5);
+        assert!(m5u_mpp.has_metal4_tensor_ops);
+        assert_eq!(m5u_mpp.iogpu_max_in_flight, 2);
+        assert_eq!(
+            m5u_mpp.tier,
+            MetalHardwareTier::Metal4Neural { is_ultra: true }
+        );
     }
 }

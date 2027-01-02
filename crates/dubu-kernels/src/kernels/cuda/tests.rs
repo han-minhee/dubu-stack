@@ -87,12 +87,21 @@ fn cuda_sm_parser_and_capabilities_scale_through_blackwell_and_sm130_plus() {
     assert_eq!((h100_256.tile_m, h100_256.tile_k), (128, 64));
 
     // Blackwell DGX Spark GB10 (sm_121, UMA, 100 KiB SMEM): promotes 128x128 at batch=96 on wide rows.
+    // Crucially keeps tcgen05=false and tmem=0 (uses mma.sync NVFP4/MXFP4, NOT datacenter tcgen05).
     let gb10 = CudaCapabilities::from_sm(121, 101_376, true, true, true, true);
     assert!(gb10.has_blackwell_plus && !gb10.has_future_sm130_plus);
+    assert!(gb10.supports_nvfp4_mma && gb10.supports_mxfp4_mma);
+    assert!(!gb10.supports_tcgen05 && gb10.tmem_bytes_per_sm == 0);
+    assert_eq!(gb10.fp4_path(), CudaFp4Path::MmaSyncBlockScaled);
+    assert_eq!(
+        gb10.preferred_low_bit_format(true, false, false),
+        CudaLowBitFormat::Nvfp4
+    );
     let gb10_96 = gb10.select_wmma_tile(96, 4096, 4096, false);
     assert_eq!((gb10_96.tile_m, gb10_96.tile_k), (128, 64));
 
-    // Blackwell B200 (sm_100) & future Rubin+ (sm_130, sm_140): forward-compatible without allowlists.
+    // Blackwell B200/B300 (sm_100/103), GB20x (sm_120), & future Rubin+ (sm_130, sm_140):
+    // orthogonal datacenter tcgen05/TMEM vs workstation mma.sync FP4 without name allowlists.
     for sm in [100u32, 103, 120, 130, 140] {
         let cap = CudaCapabilities::from_sm(sm, 232_448, false, true, true, true);
         assert!(
@@ -100,13 +109,37 @@ fn cuda_sm_parser_and_capabilities_scale_through_blackwell_and_sm130_plus() {
                 && cap.has_bf16_wmma
                 && cap.has_fp8_tensor_core
                 && cap.has_blackwell_plus
+                && cap.supports_nvfp4_mma
+                && cap.supports_mxfp4_mma
         );
         assert_eq!(cap.has_future_sm130_plus, sm >= 130);
+        let expect_tcgen05 = sm != 120;
+        assert_eq!(cap.supports_tcgen05, expect_tcgen05, "sm={sm}");
+        assert_eq!(
+            cap.tmem_bytes_per_sm,
+            if expect_tcgen05 { 512 * 1024 } else { 0 },
+            "sm={sm}"
+        );
+        assert_eq!(
+            cap.fp4_path(),
+            if expect_tcgen05 {
+                CudaFp4Path::Tcgen05Tmem
+            } else {
+                CudaFp4Path::MmaSyncBlockScaled
+            }
+        );
         let cfg = cap.select_wmma_tile(256, 4096, 4096, true);
         assert!(cfg.use_cp_async && cfg.use_bf16 && cfg.tile_k == 64);
         assert!(cfg.smem_stride_elems % 8 == 0);
         assert!(cfg.smem_bytes <= cap.max_shared_mem_bytes);
     }
+    assert!(!h100.supports_nvfp4_mma && !h100.supports_mxfp4_mma && !h100.supports_tcgen05);
+    assert_eq!(h100.tmem_bytes_per_sm, 0);
+    assert_eq!(h100.fp4_path(), CudaFp4Path::Unsupported);
+    assert_eq!(
+        h100.preferred_low_bit_format(true, false, true),
+        CudaLowBitFormat::Fp8E4M3
+    );
 
     // Tight 48 KiB SMEM budget cleanly selects 64x64x64 double-buffered cp.async (40 KiB <= 48 KiB).
     let tight = CudaCapabilities::from_sm(89, 49_152, false, true, true, true);

@@ -43,5 +43,6 @@ pub use kv_attn::{
 };
 pub use policy::{
     METAL_MAX_THREADGROUP_BYTES, MetalConcurrentDecision, MetalConcurrentPolicy, MetalHardwareTier,
-    MetalPrefillTile, metal_gemv_cdim_for_tier, select_metal_prefill_tile,
+    MetalMppCapabilities, MetalPrefillTile, metal_gemv_cdim_for_tier, parse_apple_m_generation,
+    select_metal_prefill_tile,
 };
