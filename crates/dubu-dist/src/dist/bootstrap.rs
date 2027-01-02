@@ -6,6 +6,30 @@ use std::time::{Duration, Instant};
 use crate::dist::hetero::NodeCapability;
 use crate::dist::{DistError, Result};
 
+fn read_slice<'a>(buf: &'a [u8], off: usize, len: usize, what: &str) -> Result<&'a [u8]> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    buf.get(off..end)
+        .ok_or_else(|| DistError::Protocol(format!("{what} truncated")))
+}
+
+fn read_u32_le(buf: &[u8], off: usize, what: &str) -> Result<u32> {
+    let bytes = read_slice(buf, off, 4, what)?;
+    let arr: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| DistError::Protocol(format!("{what} truncated")))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(buf: &[u8], off: usize, what: &str) -> Result<u64> {
+    let bytes = read_slice(buf, off, 8, what)?;
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| DistError::Protocol(format!("{what} truncated")))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
 fn resolve_unspecified_addr(addr: &str, replacement_ip: IpAddr) -> String {
     if let Ok(sa) = addr.parse::<SocketAddr>()
         && sa.ip().is_unspecified()
@@ -51,34 +75,31 @@ impl BootstrapPeer {
         if bytes.len() < 44 {
             return Err(DistError::Protocol("bootstrap peer truncated".into()));
         }
-        let rank = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let rank = read_u32_le(bytes, 0, "bootstrap rank")? as usize;
         let mut endpoint_handle = [0u8; 20];
-        endpoint_handle.copy_from_slice(&bytes[4..24]);
-        let mr_rkey = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        let mr_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
-        let addr_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
-        let base_end = 44 + addr_len;
-        if bytes.len() < base_end {
-            return Err(DistError::Protocol("bootstrap addr truncated".into()));
-        }
-        let tcp_addr = std::str::from_utf8(&bytes[44..base_end])
+        endpoint_handle.copy_from_slice(read_slice(bytes, 4, 20, "bootstrap endpoint handle")?);
+        let mr_rkey = read_u64_le(bytes, 24, "bootstrap mr_rkey")?;
+        let mr_len = read_u64_le(bytes, 32, "bootstrap mr_len")?;
+        let addr_len = read_u32_le(bytes, 40, "bootstrap addr length")? as usize;
+        let base_end = 44usize
+            .checked_add(addr_len)
+            .ok_or_else(|| DistError::Protocol("bootstrap addr offset overflow".into()))?;
+        let addr_bytes = read_slice(bytes, 44, addr_len, "bootstrap addr")?;
+        let tcp_addr = std::str::from_utf8(addr_bytes)
             .map_err(|e| DistError::Protocol(format!("invalid bootstrap utf8: {e}")))?
             .to_owned();
-        if bytes.len() < base_end + 4 {
-            return Err(DistError::Protocol(
-                "bootstrap capability length truncated".into(),
-            ));
-        }
-        let cap_len =
-            u32::from_le_bytes(bytes[base_end..base_end + 4].try_into().unwrap()) as usize;
+        let cap_len = read_u32_le(bytes, base_end, "bootstrap capability length")? as usize;
+        let cap_off = base_end
+            .checked_add(4)
+            .ok_or_else(|| DistError::Protocol("bootstrap capability offset overflow".into()))?;
         let (capability, consumed) = if cap_len == 0 {
-            (None, base_end + 4)
+            (None, cap_off)
         } else {
-            let cap_end = base_end + 4 + cap_len;
-            if bytes.len() < cap_end {
-                return Err(DistError::Protocol("bootstrap capability truncated".into()));
-            }
-            let cap: NodeCapability = serde_json::from_slice(&bytes[base_end + 4..cap_end])
+            let cap_bytes = read_slice(bytes, cap_off, cap_len, "bootstrap capability")?;
+            let cap_end = cap_off.checked_add(cap_len).ok_or_else(|| {
+                DistError::Protocol("bootstrap capability offset overflow".into())
+            })?;
+            let cap: NodeCapability = serde_json::from_slice(cap_bytes)
                 .map_err(|e| DistError::Protocol(format!("invalid capability json: {e}")))?;
             (Some(cap), cap_end)
         };
@@ -133,7 +154,7 @@ fn decode_all_gather_payload(payload: &[u8], world_size: usize) -> Result<Vec<Ve
             "truncated all_gather_bytes payload".into(),
         ));
     }
-    let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    let n = read_u32_le(payload, 0, "all_gather_bytes item count")? as usize;
     if n != world_size || n > (payload.len() - 4) / 4 {
         return Err(DistError::Protocol(format!(
             "invalid all_gather_bytes item count {n} for world_size {world_size} / payload {}",
@@ -143,20 +164,15 @@ fn decode_all_gather_payload(payload: &[u8], world_size: usize) -> Result<Vec<Ve
     let mut off = 4usize;
     let mut items = Vec::with_capacity(n);
     for _ in 0..n {
-        if payload.len() < off + 4 {
-            return Err(DistError::Protocol(
-                "truncated all_gather_bytes item".into(),
-            ));
-        }
-        let len = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
-        off += 4;
-        if payload.len() < off + len {
-            return Err(DistError::Protocol(
-                "truncated all_gather_bytes data".into(),
-            ));
-        }
-        items.push(payload[off..off + len].to_vec());
-        off += len;
+        let len = read_u32_le(payload, off, "all_gather_bytes item")? as usize;
+        off = off
+            .checked_add(4)
+            .ok_or_else(|| DistError::Protocol("all_gather_bytes offset overflow".into()))?;
+        let data = read_slice(payload, off, len, "all_gather_bytes data")?;
+        items.push(data.to_vec());
+        off = off
+            .checked_add(len)
+            .ok_or_else(|| DistError::Protocol("all_gather_bytes offset overflow".into()))?;
     }
     Ok(items)
 }
@@ -402,7 +418,7 @@ pub fn exchange_peers_with_ctrl(
         if payload.len() < 4 {
             return Err(DistError::Protocol("truncated peer list".into()));
         }
-        let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let n = read_u32_le(&payload, 0, "peer list count")? as usize;
         if n != world_size {
             return Err(DistError::Protocol(format!(
                 "world_size mismatch: expected {world_size}, got {n}"
@@ -644,5 +660,63 @@ mod tests {
             decode_all_gather_payload(&valid, 2).unwrap(),
             vec![b"a".to_vec(), b"b".to_vec()]
         );
+    }
+
+    #[test]
+    fn bootstrap_peer_decode_rejects_truncated_and_overflowed_buffers() {
+        assert!(matches!(
+            BootstrapPeer::decode(&[]),
+            Err(DistError::Protocol(_))
+        ));
+        assert!(matches!(
+            BootstrapPeer::decode(&[0u8; 43]),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut peer = vec![0u8; 44];
+        peer[40..44].copy_from_slice(&10u32.to_le_bytes());
+        assert!(matches!(
+            BootstrapPeer::decode(&peer),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut missing_cap_len = vec![0u8; 44];
+        missing_cap_len[40..44].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            BootstrapPeer::decode(&missing_cap_len),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut truncated_cap = vec![0u8; 48];
+        truncated_cap[40..44].copy_from_slice(&0u32.to_le_bytes());
+        truncated_cap[44..48].copy_from_slice(&16u32.to_le_bytes());
+        assert!(matches!(
+            BootstrapPeer::decode(&truncated_cap),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut overflow_addr = vec![0u8; 44];
+        overflow_addr[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            BootstrapPeer::decode(&overflow_addr),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut truncated_item_len = Vec::new();
+        truncated_item_len.extend_from_slice(&1u32.to_le_bytes());
+        truncated_item_len.extend_from_slice(&[1, 2, 3]);
+        assert!(matches!(
+            decode_all_gather_payload(&truncated_item_len, 1),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut truncated_item_data = Vec::new();
+        truncated_item_data.extend_from_slice(&1u32.to_le_bytes());
+        truncated_item_data.extend_from_slice(&8u32.to_le_bytes());
+        truncated_item_data.extend_from_slice(b"ab");
+        assert!(matches!(
+            decode_all_gather_payload(&truncated_item_data, 1),
+            Err(DistError::Protocol(_))
+        ));
     }
 }

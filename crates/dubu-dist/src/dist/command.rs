@@ -1,5 +1,37 @@
 use super::types::*;
 
+#[inline]
+fn read_slice<'a>(buf: &'a [u8], off: usize, len: usize, what: &str) -> Result<&'a [u8]> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    buf.get(off..end)
+        .ok_or_else(|| DistError::Protocol(format!("truncated {what}")))
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize, what: &str) -> Result<u32> {
+    let bytes = read_slice(buf, off, 4, what)?;
+    let arr: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| DistError::Protocol(format!("truncated {what}")))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize, what: &str) -> Result<u64> {
+    let bytes = read_slice(buf, off, 8, what)?;
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| DistError::Protocol(format!("truncated {what}")))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_f32_le(buf: &[u8], off: usize, what: &str) -> Result<f32> {
+    Ok(f32::from_bits(read_u32_le(buf, off, what)?))
+}
+
 pub(super) const MAX_BROADCAST_BYTES: usize = 256 * 1024 * 1024;
 
 pub const MAX_CMD_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -27,8 +59,12 @@ pub fn encode_argmax_pair(val: f32, idx: u32) -> [u8; 8] {
 
 #[inline]
 pub fn reduce_argmax_pair(bytes: &[u8], best_v: &mut f32, best_i: &mut u32) {
-    let pv = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
-    let pi = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let (Ok(pv), Ok(pi)) = (
+        read_f32_le(bytes, 0, "argmax value"),
+        read_u32_le(bytes, 4, "argmax index"),
+    ) else {
+        return;
+    };
     if argmax_better(pv, pi, *best_v, *best_i) {
         *best_v = pv;
         *best_i = pi;
@@ -53,7 +89,13 @@ pub fn pack_argmax_batch(vals: &[f32], idxs: &[u32], out: &mut [(f32, u32)], buf
 
 pub fn reduce_argmax_batch(bytes: &[u8], out: &mut [(f32, u32)]) {
     for (i, slot) in out.iter_mut().enumerate() {
-        reduce_argmax_pair(&bytes[i * 8..i * 8 + 8], &mut slot.0, &mut slot.1);
+        let Some(off) = i.checked_mul(8) else {
+            break;
+        };
+        let Ok(pair) = read_slice(bytes, off, 8, "argmax batch pair") else {
+            break;
+        };
+        reduce_argmax_pair(pair, &mut slot.0, &mut slot.1);
     }
 }
 
@@ -208,16 +250,12 @@ pub(super) fn decode_bytes_vec(bytes: &[u8], off: &mut usize, what: &str) -> Res
     if bytes.len() < header_end {
         return Err(DistError::Protocol(format!("truncated {what} length")));
     }
-    let len = u32::from_le_bytes(bytes[start..header_end].try_into().unwrap()) as usize;
+    let len = read_u32_le(bytes, start, &format!("{what} length"))? as usize;
     *off = header_end;
-    let end = header_end
+    let out = read_slice(bytes, header_end, len, &format!("{what} bytes"))?.to_vec();
+    *off = header_end
         .checked_add(len)
         .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
-    if bytes.len() < end {
-        return Err(DistError::Protocol(format!("{what} bytes truncated")));
-    }
-    let out = bytes[header_end..end].to_vec();
-    *off = end;
     Ok(out)
 }
 
@@ -255,14 +293,17 @@ pub(super) fn decode_u32_slice(bytes: &[u8], off: &mut usize, what: &str) -> Res
     if bytes.len() < header_end {
         return Err(DistError::Protocol(format!("truncated {what} count")));
     }
-    let cnt = u32::from_le_bytes(bytes[start..header_end].try_into().unwrap()) as usize;
+    let cnt = read_u32_le(bytes, start, &format!("{what} count"))? as usize;
     *off = header_end;
     let end = checked_frame_end(header_end, cnt, 4, what)?;
-    if bytes.len() < end {
-        return Err(DistError::Protocol(format!("{what} slice truncated")));
-    }
+    let raw = read_slice(
+        bytes,
+        header_end,
+        end - header_end,
+        &format!("{what} slice"),
+    )?;
     let mut out = Vec::with_capacity(cnt);
-    for c in bytes[header_end..end].as_chunks::<4>().0 {
+    for c in raw.as_chunks::<4>().0 {
         out.push(u32::from_le_bytes(*c));
     }
     *off = end;
@@ -528,10 +569,10 @@ impl WorkerCommand {
                 if bytes.len() < 15 {
                     return Err(DistError::Protocol("truncated Forward command".into()));
                 }
-                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let start_pos = read_u64_le(bytes, 1, "Forward start_pos")? as usize;
                 let need_logits = bytes[9] != 0;
                 let need_argmax = bytes[10] != 0;
-                let n_tok = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
+                let n_tok = read_u32_le(bytes, 11, "Forward n_tok")? as usize;
                 if bytes.len() != checked_frame_end(15, n_tok, 4, "Forward token")? {
                     return Err(DistError::Protocol("Forward token length mismatch".into()));
                 }
@@ -559,8 +600,8 @@ impl WorkerCommand {
                 if bytes.len() != 13 {
                     return Err(DistError::Protocol("invalid ProfileDecode command".into()));
                 }
-                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
-                let token = u32::from_le_bytes(bytes[9..13].try_into().unwrap());
+                let start_pos = read_u64_le(bytes, 1, "ProfileDecode start_pos")? as usize;
+                let token = read_u32_le(bytes, 9, "ProfileDecode token")?;
                 Ok(Self::ProfileDecode { token, start_pos })
             }
             3 => {
@@ -569,8 +610,8 @@ impl WorkerCommand {
                         "truncated ProfilePrefill command".into(),
                     ));
                 }
-                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
-                let n_tok = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                let start_pos = read_u64_le(bytes, 1, "ProfilePrefill start_pos")? as usize;
+                let n_tok = read_u32_le(bytes, 9, "ProfilePrefill n_tok")? as usize;
                 let expected = n_tok
                     .checked_mul(4)
                     .and_then(|v| 13usize.checked_add(v))
@@ -604,10 +645,10 @@ impl WorkerCommand {
                         "truncated ForwardVerify command".into(),
                     ));
                 }
-                let start_pos = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
-                let k_return = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                let start_pos = read_u64_le(bytes, 1, "ForwardVerify start_pos")? as usize;
+                let k_return = read_u32_le(bytes, 9, "ForwardVerify k_return")? as usize;
                 let need_logits = bytes[13] != 0;
-                let n_tok = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
+                let n_tok = read_u32_le(bytes, 14, "ForwardVerify n_tok")? as usize;
                 let expected = n_tok
                     .checked_mul(4)
                     .and_then(|v| 18usize.checked_add(v))
@@ -632,14 +673,14 @@ impl WorkerCommand {
                 if bytes.len() != 9 {
                     return Err(DistError::Protocol("invalid RollbackKv command".into()));
                 }
-                let target_len = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let target_len = read_u64_le(bytes, 1, "RollbackKv target_len")? as usize;
                 Ok(Self::RollbackKv { target_len })
             }
             9 => {
                 if bytes.len() < 5 {
                     return Err(DistError::Protocol("truncated MatchPrefix command".into()));
                 }
-                let n_hashes = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let n_hashes = read_u32_le(bytes, 1, "MatchPrefix n_hashes")? as usize;
                 let expected = n_hashes
                     .checked_mul(8)
                     .and_then(|v| 5usize.checked_add(v))
@@ -659,7 +700,7 @@ impl WorkerCommand {
                 if bytes.len() < 5 {
                     return Err(DistError::Protocol("truncated CommitPrefix command".into()));
                 }
-                let n_tok = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let n_tok = read_u32_le(bytes, 1, "CommitPrefix n_tok")? as usize;
                 let expected = n_tok
                     .checked_mul(4)
                     .and_then(|v| 5usize.checked_add(v))
@@ -679,15 +720,15 @@ impl WorkerCommand {
                 if bytes.len() != 9 {
                     return Err(DistError::Protocol("invalid CopyMtpHidden command".into()));
                 }
-                let tok_idx = u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+                let tok_idx = read_u64_le(bytes, 1, "CopyMtpHidden tok_idx")? as usize;
                 Ok(Self::CopyMtpHidden { tok_idx })
             }
             12 => {
                 if bytes.len() != 13 {
                     return Err(DistError::Protocol("invalid ForwardMtp command".into()));
                 }
-                let prev_token = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
-                let mtp_pos = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+                let prev_token = read_u32_le(bytes, 1, "ForwardMtp prev_token")?;
+                let mtp_pos = read_u64_le(bytes, 5, "ForwardMtp mtp_pos")? as usize;
                 Ok(Self::ForwardMtp {
                     prev_token,
                     mtp_pos,
@@ -701,7 +742,7 @@ impl WorkerCommand {
                 }
                 let run_embed = bytes[1] != 0;
                 let run_lm_head = bytes[2] != 0;
-                let n_tok = u32::from_le_bytes(bytes[3..7].try_into().unwrap()) as usize;
+                let n_tok = read_u32_le(bytes, 3, "ForwardScoped n_tok")? as usize;
                 let layer_hdr_off = checked_frame_end(7, n_tok, 4, "ForwardScoped token")?;
                 let layer_list_off = layer_hdr_off
                     .checked_add(4)
@@ -715,8 +756,7 @@ impl WorkerCommand {
                 for c in bytes[7..layer_hdr_off].as_chunks::<4>().0 {
                     tokens.push(u32::from_le_bytes(*c));
                 }
-                let layer_cnt =
-                    u32::from_le_bytes(bytes[layer_hdr_off..layer_list_off].try_into().unwrap());
+                let layer_cnt = read_u32_le(bytes, layer_hdr_off, "ForwardScoped layer count")?;
                 let rest = &bytes[layer_list_off..];
                 let layer_indices = if layer_cnt == u32::MAX {
                     if !rest.is_empty() {
@@ -750,9 +790,9 @@ impl WorkerCommand {
                     return Err(DistError::Protocol("invalid CompactKv command".into()));
                 }
                 let policy = bytes[1];
-                let sink_tokens = u64::from_le_bytes(bytes[2..10].try_into().unwrap()) as usize;
-                let recent_tokens = u64::from_le_bytes(bytes[10..18].try_into().unwrap()) as usize;
-                let budget_tokens = u64::from_le_bytes(bytes[18..26].try_into().unwrap()) as usize;
+                let sink_tokens = read_u64_le(bytes, 2, "CompactKv sink_tokens")? as usize;
+                let recent_tokens = read_u64_le(bytes, 10, "CompactKv recent_tokens")? as usize;
+                let budget_tokens = read_u64_le(bytes, 18, "CompactKv budget_tokens")? as usize;
                 Ok(Self::CompactKv {
                     sink_tokens,
                     recent_tokens,
@@ -764,7 +804,7 @@ impl WorkerCommand {
                 if bytes.len() != 5 {
                     return Err(DistError::Protocol("invalid BatchInit command".into()));
                 }
-                let n_slots = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let n_slots = read_u32_le(bytes, 1, "BatchInit n_slots")? as usize;
                 Ok(Self::BatchInit { n_slots })
             }
             16 => {
@@ -773,8 +813,8 @@ impl WorkerCommand {
                         "truncated BatchPrefillSlot command".into(),
                     ));
                 }
-                let slot = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-                let start_pos = u64::from_le_bytes(bytes[5..13].try_into().unwrap()) as usize;
+                let slot = read_u32_le(bytes, 1, "BatchPrefillSlot slot")? as usize;
+                let start_pos = read_u64_le(bytes, 5, "BatchPrefillSlot start_pos")? as usize;
                 let is_last = bytes[13] != 0;
                 let need_argmax = bytes[14] != 0;
                 let mut off = 15usize;
@@ -839,7 +879,7 @@ impl WorkerCommand {
                     ));
                 }
                 let need_argmax = bytes[1] != 0;
-                let n_prompts = u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize;
+                let n_prompts = read_u32_le(bytes, 2, "BatchPrefillPpPipeline n_prompts")? as usize;
                 let mut off = 6usize;
                 let mut prompts = Vec::with_capacity(n_prompts.min(1024));
                 for _ in 0..n_prompts {
@@ -865,7 +905,7 @@ impl WorkerCommand {
                         "truncated BatchDecodePpStream command".into(),
                     ));
                 }
-                let max_steps = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                let max_steps = read_u32_le(bytes, 1, "BatchDecodePpStream max_steps")? as usize;
                 let mut off = 5usize;
                 let micro0_slots =
                     decode_usize_slice(bytes, &mut off, "BatchDecodePpStream m0_slots")?;
@@ -943,8 +983,8 @@ impl WorkerCommand {
                 }
                 let dtype = bytes[1];
                 let exec_mode = bytes[2];
-                let user_scale_bits = u32::from_le_bytes(bytes[3..7].try_into().unwrap());
-                let n_pairs = u32::from_le_bytes(bytes[7..11].try_into().unwrap()) as usize;
+                let user_scale_bits = read_u32_le(bytes, 3, "HereticLoraBegin user_scale_bits")?;
+                let n_pairs = read_u32_le(bytes, 7, "HereticLoraBegin n_pairs")? as usize;
                 Ok(Self::HereticLoraBegin {
                     dtype,
                     exec_mode,
@@ -963,12 +1003,10 @@ impl WorkerCommand {
                         "truncated HereticLoraPair header".into(),
                     ));
                 }
-                let r = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
-                let in_dim =
-                    u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
-                let out_dim =
-                    u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
-                let alpha_bits = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+                let r = read_u32_le(bytes, off, "HereticLoraPair r")? as usize;
+                let in_dim = read_u32_le(bytes, off + 4, "HereticLoraPair in_dim")? as usize;
+                let out_dim = read_u32_le(bytes, off + 8, "HereticLoraPair out_dim")? as usize;
+                let alpha_bits = read_u32_le(bytes, off + 12, "HereticLoraPair alpha_bits")?;
                 let use_rslora = bytes[off + 16] != 0;
                 off += 17;
                 let a_bytes = decode_bytes_vec(bytes, &mut off, "HereticLoraPair a_bytes")?;
@@ -1058,5 +1096,61 @@ mod tests {
             WorkerCommand::decode(&bad),
             Err(DistError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn decode_rejects_truncated_wire_buffers_and_short_argmax_slices() {
+        assert!(matches!(
+            WorkerCommand::decode(&[]),
+            Err(DistError::Protocol(_))
+        ));
+        for (tag, min_len) in [
+            (1u8, 15usize),
+            (2, 13),
+            (3, 13),
+            (6, 18),
+            (7, 15),
+            (8, 9),
+            (9, 5),
+            (10, 5),
+            (11, 9),
+            (12, 13),
+            (13, 11),
+            (14, 26),
+            (15, 5),
+            (16, 19),
+            (20, 6),
+            (21, 5),
+            (22, 7),
+            (25, 11),
+        ] {
+            let mut buf = vec![0u8; min_len - 1];
+            buf[0] = tag;
+            assert!(
+                matches!(WorkerCommand::decode(&buf), Err(DistError::Protocol(_))),
+                "tag {tag} with len {} should fail cleanly",
+                buf.len()
+            );
+        }
+
+        // Truncated HereticLoraPair header after valid target string.
+        let mut lora_bad = vec![26u8];
+        encode_string(&mut lora_bad, "w");
+        lora_bad.extend_from_slice(&[0u8; 8]);
+        assert!(matches!(
+            WorkerCommand::decode(&lora_bad),
+            Err(DistError::Protocol(_))
+        ));
+
+        // Short argmax buffers must be ignored cleanly without panicking.
+        let mut best_v = 1.5f32;
+        let mut best_i = 7u32;
+        reduce_argmax_pair(&[0u8; 3], &mut best_v, &mut best_i);
+        assert_eq!((best_v, best_i), (1.5, 7));
+
+        let mut out = [(1.0f32, 0u32), (2.0f32, 1u32)];
+        let encoded = encode_argmax_pair(5.0, 9);
+        reduce_argmax_batch(&encoded, &mut out);
+        assert_eq!(out, [(5.0, 9), (2.0, 1)]);
     }
 }

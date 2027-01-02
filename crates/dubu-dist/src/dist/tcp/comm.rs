@@ -29,6 +29,29 @@ pub(super) const STRIPE_THRESHOLD: usize = 64 * 1024;
 pub(super) const STRIPE_CHUNK_BYTES: usize = 1024 * 1024;
 pub(super) const ALLREDUCE_CHUNK_ELEMS: usize = 524_288;
 pub(super) const MAX_DRAIN_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_slice<'a>(buf: &'a [u8], off: usize, len: usize, what: &str) -> Result<&'a [u8]> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| DistError::Protocol(format!("{what} offset overflow")))?;
+    buf.get(off..end)
+        .ok_or_else(|| DistError::Protocol(format!("{what} truncated")))
+}
+
+fn read_u64_le(buf: &[u8], off: usize, what: &str) -> Result<u64> {
+    let bytes = read_slice(buf, off, 8, what)?;
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| DistError::Protocol(format!("{what} truncated")))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn decode_frame_header(hdr: &[u8]) -> Result<(u64, u64)> {
+    Ok((
+        read_u64_le(hdr, 0, "tcp frame tag")?,
+        read_u64_le(hdr, 8, "tcp frame length")?,
+    ))
+}
 #[derive(Debug, Clone, Default)]
 pub struct TcpConnectOptions {
     pub allow_usb4_upgrade: bool,
@@ -239,7 +262,12 @@ impl TcpComm {
             if peer_rank == rank {
                 continue;
             }
-            let (mut base_stream, i_dialed_base) = raw_peers[peer_rank].take().unwrap();
+            let (mut base_stream, i_dialed_base) = raw_peers
+                .get_mut(peer_rank)
+                .and_then(Option::take)
+                .ok_or_else(|| {
+                    DistError::Protocol(format!("missing base tcp stream for peer {peer_rank}"))
+                })?;
             let is_relayed = relayed_peers[peer_rank];
             let peer_usb4_addrs = all_peers
                 .get(peer_rank)
@@ -434,8 +462,7 @@ impl TcpComm {
             let _ = stream.set_read_timeout(Some(dist_io_timeout()));
         }
         hdr_res?;
-        let got_tag = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let got_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let (got_tag, got_len) = decode_frame_header(&hdr)?;
         if got_tag != expected_tag {
             Self::drain_unexpected_payload(stream, got_len);
             return Err(DistError::Protocol(format!(
@@ -471,8 +498,7 @@ impl TcpComm {
             let _ = stream.set_read_timeout(Some(dist_io_timeout()));
         }
         hdr_res?;
-        let got_tag = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let got_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let (got_tag, got_len) = decode_frame_header(&hdr)?;
         if got_tag != expected_tag {
             Self::drain_unexpected_payload(stream, got_len);
             return Err(DistError::Protocol(format!(
@@ -553,19 +579,22 @@ impl TcpComm {
     }
 
     fn peer_send_tagged_chunk(ch: &PeerChannel, dst: usize, tag: u64, data: &[u8]) -> Result<()> {
-        if data.len() < STRIPE_THRESHOLD || ch.tx_pool.is_none() {
+        let Some(pool) = ch
+            .tx_pool
+            .as_ref()
+            .filter(|_| data.len() >= STRIPE_THRESHOLD)
+        else {
             let mut tx = ch
                 .primary
                 .tx
                 .lock()
                 .map_err(|_| DistError::Protocol("tcp peer tx mutex poisoned".into()))?;
             return Self::write_framed(&mut tx, tag, data);
-        }
+        };
 
         let k = ch.stream_count();
         let mut jobs = [StripeSliceJob::default(); 8];
         Self::fill_tx_jobs(data, k, tag, dst, &mut jobs);
-        let pool = ch.tx_pool.as_ref().expect("checked");
         // SAFETY: `guard.finish()` waits until all stripe TX workers finish reading `data`.
         let guard = unsafe { pool.start(&jobs[..k])? };
         guard.finish()
@@ -593,19 +622,22 @@ impl TcpComm {
         out: &mut [u8],
         idle_wait: bool,
     ) -> Result<()> {
-        if out.len() < STRIPE_THRESHOLD || ch.rx_pool.is_none() {
+        let Some(pool) = ch
+            .rx_pool
+            .as_ref()
+            .filter(|_| out.len() >= STRIPE_THRESHOLD)
+        else {
             let mut s = ch
                 .primary
                 .rx
                 .lock()
                 .map_err(|_| DistError::Protocol("tcp peer rx mutex poisoned".into()))?;
             return Self::read_framed(&mut s, src, expected_tag, out, idle_wait);
-        }
+        };
 
         let k = ch.stream_count();
         let mut jobs = [StripeSliceJob::default(); 8];
         Self::fill_rx_jobs(out, k, expected_tag, src, idle_wait, &mut jobs);
-        let pool = ch.rx_pool.as_ref().expect("checked");
         // SAFETY: `guard.finish()` waits until all stripe RX workers finish writing disjoint `out` chunks.
         let guard = unsafe { pool.start(&jobs[..k])? };
         guard.finish()
@@ -652,12 +684,11 @@ impl TcpComm {
             return Self::read_framed(&mut rx, peer, tag, recv, false);
         }
 
-        if send.len() < STRIPE_THRESHOLD
-            || recv.len() < STRIPE_THRESHOLD
-            || ch.tx_pool.is_none()
-            || ch.rx_pool.is_none()
-            || send.len() != recv.len()
-        {
+        let Some((tx_pool, rx_pool)) = ch.tx_pool.as_ref().zip(ch.rx_pool.as_ref()).filter(|_| {
+            send.len() >= STRIPE_THRESHOLD
+                && recv.len() >= STRIPE_THRESHOLD
+                && send.len() == recv.len()
+        }) else {
             return std::thread::scope(|scope| {
                 let tx_handle = scope.spawn(|| -> Result<()> {
                     let mut tx =
@@ -678,7 +709,7 @@ impl TcpComm {
                 tx_res?;
                 rx_res
             });
-        }
+        };
 
         let k = ch.stream_count();
         let mut tx_jobs = [StripeSliceJob::default(); 8];
@@ -686,8 +717,6 @@ impl TcpComm {
         Self::fill_tx_jobs(send, k, tag, peer, &mut tx_jobs);
         Self::fill_rx_jobs(recv, k, tag, peer, false, &mut rx_jobs);
 
-        let tx_pool = ch.tx_pool.as_ref().expect("checked");
-        let rx_pool = ch.rx_pool.as_ref().expect("checked");
         // SAFETY: `tx_guard` and `rx_guard` both finish before `send` and `recv` return or drop.
         let tx_guard = unsafe { tx_pool.start(&tx_jobs[..k])? };
         let rx_guard = unsafe { rx_pool.start(&rx_jobs[..k])? };
@@ -723,5 +752,38 @@ impl TcpComm {
             return Ok(());
         }
         Self::peer_exchange_tagged_chunk(ch, peer, tag, send, recv)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_frame_header_validates_bounds() {
+        assert!(matches!(
+            decode_frame_header(&[]),
+            Err(DistError::Protocol(_))
+        ));
+        assert!(matches!(
+            decode_frame_header(&[0u8; 7]),
+            Err(DistError::Protocol(_))
+        ));
+        assert!(matches!(
+            decode_frame_header(&[0u8; 15]),
+            Err(DistError::Protocol(_))
+        ));
+        assert!(matches!(
+            read_slice(&[0u8; 16], usize::MAX, 8, "test"),
+            Err(DistError::Protocol(_))
+        ));
+
+        let mut hdr = [0u8; 16];
+        hdr[0..8].copy_from_slice(&TCP_TAG_ALLREDUCE_SUM.to_le_bytes());
+        hdr[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(
+            decode_frame_header(&hdr).unwrap(),
+            (TCP_TAG_ALLREDUCE_SUM, 4096)
+        );
     }
 }
