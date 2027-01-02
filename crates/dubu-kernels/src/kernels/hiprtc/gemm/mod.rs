@@ -15,13 +15,14 @@ pub use i8_wmma::{
 pub use t1::{try_gemm_q8_0_t1, try_gemm_q8_0_t1_gate_up_c, try_gemm_q8_0_t1_gate_up_c_preact};
 pub use w4a4_arcquant::{
     ArcQuantResidualRank, ArcQuantResidualSplit, HostPp512Microbench, IU4_OFFSET, Int4Encoding,
-    PP512_K, PP512_M, PP512_N, PackedInt4Matrix, W4A4_ARCQUANT_KERNEL, W4A4_GROUP_SIZE,
-    W4A4_RESIDUAL_ALIGN_BYTES, W4A4_WMMA_K, W4a4BufferCheck, W4a4LaunchBuffers, W4a4LaunchShape,
-    arcquant_reference_gemm, host_only_pp512_w4a4_microbench, iu4_wmma_tile_oracle,
-    iu4_zero_point_bias_correction, pack_offset_iu4, pack_signed_int4, packed_gemm_reference,
-    quantize_symmetric_int4_matrix, scalar_i32_dot, select_residual_channels,
-    sign_extend_int4_nibble, split_arcquant_residual, try_gemm_w4a4_arcquant, unpack_offset_iu4,
-    unpack_signed_int4, w4a4_launch_shape, w4a4_reference_gemm, w4a4_validate_buffers,
+    PP512_K, PP512_M, PP512_N, PackedInt4Matrix, W4A4_ARCQUANT_KERNEL, W4A4_ARCQUANT_SMALL_KERNEL,
+    W4A4_GROUP_SIZE, W4A4_RESIDUAL_ALIGN_BYTES, W4A4_WMMA_K, W4a4BufferCheck, W4a4KernelVariant,
+    W4a4LaunchBuffers, W4a4LaunchShape, arcquant_reference_gemm, host_only_pp512_w4a4_microbench,
+    iu4_wmma_tile_oracle, iu4_zero_point_bias_correction, pack_offset_iu4, pack_signed_int4,
+    packed_gemm_reference, quantize_symmetric_int4_matrix, scalar_i32_dot,
+    select_residual_channels, select_w4a4_kernel_variant, sign_extend_int4_nibble,
+    split_arcquant_residual, try_gemm_w4a4_arcquant, unpack_offset_iu4, unpack_signed_int4,
+    w4a4_launch_shape, w4a4_launch_shape_for_variant, w4a4_reference_gemm, w4a4_validate_buffers,
 };
 pub use wmma::{
     fp16_packed_row_stride, try_fwht32_f32_to_f16, try_geglu_fwht32_f32_to_f16,

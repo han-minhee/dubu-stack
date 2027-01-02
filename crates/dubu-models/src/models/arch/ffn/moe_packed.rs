@@ -1,3 +1,4 @@
+use super::super::packed_moe::{PackedMoeSupertileRoute, select_packed_moe_supertile_route};
 use super::super::*;
 use super::moe_cpu_simd;
 use super::{PackedMoeProf, packed_moe_supports_b1_blocksum, try_moe_forward_b1_blocksum_prof};
@@ -44,6 +45,21 @@ fn ensure_supertile_scratch(
         scratch.mm_moe_tile_count = dev.empty_u32(1);
     }
     ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_moe_act_rot, n_slots * d_ff_local);
+}
+
+fn ensure_supertile_q8_scratch(
+    dev: &Device,
+    scratch: &mut ExecutionScratch,
+    batch: usize,
+    n_slots: usize,
+    in_dim: usize,
+    d_ff_local: usize,
+) {
+    scratch.ensure_x_q8_1(dev, batch, in_dim);
+    let act_blocks = (n_slots * (d_ff_local / 32)).max(1);
+    let act_qs_words = (act_blocks * 8).next_multiple_of(4).max(4);
+    ExecutionScratch::ensure_gpu_u32(dev, &mut scratch.q4_moe_act_qs, act_qs_words);
+    ExecutionScratch::ensure_gpu_f32(dev, &mut scratch.q4_moe_act_sc, act_blocks);
 }
 
 /// Shared Stage-1 + Stage-2 packed-MoE dispatch tail for Inkling2 and the generic
@@ -959,14 +975,128 @@ pub fn gpu_forward_packed_moe_exec(
     let n_slots = batch * k;
     let max_tiles = (n_slots / 16 + 512).min(n_slots).max(1);
     if same_idx {
-        // Dispatch Qwen4/DeepSeek41 super-tile WMMA for SwiGLU (act_kind == 0) prefill batches.
-        if act_kind == 0
-            && batch >= 64
-            && dev.recipe_moe_supertile_wmma()
-            && moe::qwen4_supertile_level() >= 1
-        {
-            match (gate, up, down) {
+        // Route Qwen4, DeepSeek-V4.1, Ling-3.3 (act_kind == 0) and NemoChonk (act_kind == 4)
+        // through the shared super-tile eligibility + Stream-K planner.
+        let supertile_level = moe::qwen4_supertile_level();
+        let ungated_u3_stage1 = act_kind == 4 && matches!(up, PackedMoeProj::U3Sliced { .. });
+        let st_route = if (act_kind == 0 || ungated_u3_stage1) && dev.recipe_moe_supertile_wmma() {
+            select_packed_moe_supertile_route(
+                supertile_level,
+                moe::moe_streamk_enabled(),
+                batch,
+                in_dim,
+                d_ff_local,
+                k,
+                gate.n_experts(),
+                moe::qwen4_supertile_min_batch(),
+                gate.supertile_format(),
+                up.supertile_format(),
+                down.supertile_format(),
+                ungated_u3_stage1,
+            )
+        } else {
+            PackedMoeSupertileRoute::default()
+        };
+        if st_route.use_supertile {
+            ensure_supertile_scratch(dev, scratch, n_slots, max_tiles, d_ff_local);
+            if supertile_level >= 4 {
+                ensure_supertile_q8_scratch(dev, scratch, batch, n_slots, in_dim, d_ff_local);
+            }
+            let supertile_slot_opt =
+                if batch >= 2 && scratch.mm_moe_slot_out.len >= n_slots * in_dim {
+                    Some(&scratch.mm_moe_slot_out)
+                } else {
+                    None
+                };
+            let x_q8_opt =
+                (supertile_level >= 4).then_some((&scratch.x_q8_qs, &scratch.x_q8_scales));
+            let act_q8_opt =
+                (supertile_level >= 4).then_some((&scratch.q4_moe_act_qs, &scratch.q4_moe_act_sc));
+            let dispatched = match (ungated_u3_stage1, gate, up, down) {
                 (
+                    true,
+                    _,
+                    PackedMoeProj::U3Sliced {
+                        plane_b2: u_b2,
+                        plane_b1: u_b1,
+                        scales: u_sc,
+                        ..
+                    },
+                    PackedMoeProj::UProg24 {
+                        plane_hi: dn_a,
+                        plane_lo: dn_b,
+                        scales: dn_sc,
+                        ..
+                    },
+                ) => moe::nemochonk_dq3_dq4_moe_forward_supertile(
+                    dev,
+                    u_b2,
+                    u_b1,
+                    u_sc,
+                    dn_a,
+                    dn_b,
+                    dn_sc,
+                    false,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    supertile_slot_opt,
+                    x_q8_opt,
+                    act_q8_opt,
+                    &scratch.mm_moe_super_meta,
+                    &scratch.mm_moe_super_count,
+                    &scratch.mm_moe_tile_meta,
+                    &scratch.mm_moe_tile_count,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    p1,
+                ),
+                (
+                    true,
+                    _,
+                    PackedMoeProj::U3Sliced {
+                        plane_b2: u_b2,
+                        plane_b1: u_b1,
+                        scales: u_sc,
+                        ..
+                    },
+                    PackedMoeProj::U3Sliced {
+                        plane_b2: dn_a,
+                        plane_b1: dn_b,
+                        scales: dn_sc,
+                        ..
+                    },
+                ) => moe::nemochonk_dq3_dq4_moe_forward_supertile(
+                    dev,
+                    u_b2,
+                    u_b1,
+                    u_sc,
+                    dn_a,
+                    dn_b,
+                    dn_sc,
+                    true,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    supertile_slot_opt,
+                    x_q8_opt,
+                    act_q8_opt,
+                    &scratch.mm_moe_super_meta,
+                    &scratch.mm_moe_super_count,
+                    &scratch.mm_moe_tile_meta,
+                    &scratch.mm_moe_tile_count,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                    p1,
+                ),
+                (
+                    false,
                     PackedMoeProj::UProg24 {
                         plane_hi: g_hi,
                         plane_lo: g_lo,
@@ -985,46 +1115,36 @@ pub fn gpu_forward_packed_moe_exec(
                         scales: d_sc,
                         ..
                     },
-                ) => {
-                    ensure_supertile_scratch(dev, scratch, n_slots, max_tiles, d_ff_local);
-                    let supertile_slot_opt =
-                        if batch >= 2 && scratch.mm_moe_slot_out.len >= n_slots * in_dim {
-                            Some(&scratch.mm_moe_slot_out)
-                        } else {
-                            None
-                        };
-                    if moe::qwen4_dq4_moe_forward_supertile(
-                        dev,
-                        g_hi,
-                        g_lo,
-                        g_sc,
-                        u_hi,
-                        u_lo,
-                        u_sc,
-                        d_hi,
-                        d_lo,
-                        d_sc,
-                        &scratch.mm_normed_fwht,
-                        s1_top_idx,
-                        &scratch.q4_moe_top_w,
-                        &scratch.q4_moe_act_rot,
-                        supertile_slot_opt,
-                        None,
-                        None,
-                        &scratch.mm_moe_super_meta,
-                        &scratch.mm_moe_super_count,
-                        &scratch.mm_moe_tile_meta,
-                        &scratch.mm_moe_tile_count,
-                        out_buf,
-                        batch,
-                        in_dim,
-                        d_ff_local,
-                        k,
-                    ) {
-                        return Ok(false);
-                    }
-                }
+                ) => moe::qwen4_dq4_moe_forward_supertile(
+                    dev,
+                    g_hi,
+                    g_lo,
+                    g_sc,
+                    u_hi,
+                    u_lo,
+                    u_sc,
+                    d_hi,
+                    d_lo,
+                    d_sc,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    &scratch.q4_moe_act_rot,
+                    supertile_slot_opt,
+                    x_q8_opt,
+                    act_q8_opt,
+                    &scratch.mm_moe_super_meta,
+                    &scratch.mm_moe_super_count,
+                    &scratch.mm_moe_tile_meta,
+                    &scratch.mm_moe_tile_count,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                ),
                 (
+                    false,
                     PackedMoeProj::UProg24 {
                         plane_hi: g_hi,
                         plane_lo: g_lo,
@@ -1043,46 +1163,38 @@ pub fn gpu_forward_packed_moe_exec(
                         scales: d_sc,
                         ..
                     },
-                ) => {
-                    ensure_supertile_scratch(dev, scratch, n_slots, max_tiles, d_ff_local);
-                    let supertile_slot_opt =
-                        if batch >= 2 && scratch.mm_moe_slot_out.len >= n_slots * in_dim {
-                            Some(&scratch.mm_moe_slot_out)
-                        } else {
-                            None
-                        };
-                    if moe::qwen4_dq3_moe_forward_supertile(
-                        dev,
-                        g_hi,
-                        g_lo,
-                        g_sc,
-                        u_hi,
-                        u_lo,
-                        u_sc,
-                        d_b2,
-                        d_b1,
-                        d_sc,
-                        &scratch.mm_normed_fwht,
-                        s1_top_idx,
-                        &scratch.q4_moe_top_w,
-                        &scratch.q4_moe_act_rot,
-                        supertile_slot_opt,
-                        None,
-                        None,
-                        &scratch.mm_moe_super_meta,
-                        &scratch.mm_moe_super_count,
-                        &scratch.mm_moe_tile_meta,
-                        &scratch.mm_moe_tile_count,
-                        out_buf,
-                        batch,
-                        in_dim,
-                        d_ff_local,
-                        k,
-                    ) {
-                        return Ok(false);
-                    }
-                }
-                _ => {}
+                ) => moe::qwen4_dq3_moe_forward_supertile(
+                    dev,
+                    g_hi,
+                    g_lo,
+                    g_sc,
+                    u_hi,
+                    u_lo,
+                    u_sc,
+                    d_b2,
+                    d_b1,
+                    d_sc,
+                    &scratch.mm_normed_fwht,
+                    s1_top_idx,
+                    &scratch.q4_moe_top_w,
+                    &scratch.q4_moe_act_rot,
+                    supertile_slot_opt,
+                    x_q8_opt,
+                    act_q8_opt,
+                    &scratch.mm_moe_super_meta,
+                    &scratch.mm_moe_super_count,
+                    &scratch.mm_moe_tile_meta,
+                    &scratch.mm_moe_tile_count,
+                    out_buf,
+                    batch,
+                    in_dim,
+                    d_ff_local,
+                    k,
+                ),
+                _ => false,
+            };
+            if dispatched {
+                return Ok(false);
             }
         }
         let tiles_opt = if scratch.mm_moe_tile_meta.len >= max_tiles * 34 {

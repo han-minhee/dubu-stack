@@ -31,13 +31,37 @@ using __hip_internal::uint64_t;
 #define DUBU_LDS_GFX12 0
 #endif
 
-#if defined(__gfx942__) || defined(__gfx950__)
+#if defined(__gfx942__) || defined(__gfx950__) || defined(__gfx951__)
 #define DUBU_MFMA_CDNA 1
 #else
 #define DUBU_MFMA_CDNA 0
 #endif
 
+#if defined(__gfx950__) || defined(__gfx951__)
+#define DUBU_MFMA_CDNA4 1
+#else
+#define DUBU_MFMA_CDNA4 0
+#endif
+
+// RDNA4 (gfx120x) exposes native FP8/BF8 WMMA; gfx1151 must decode FP8 -> FP16.
+#define DUBU_HAS_FP8_WMMA DUBU_WMMA_GFX12
+// CDNA4 (gfx950+) exposes Wave64 block-32 E8M0 MXFP4 / MXFP6 MFMA.
+#define DUBU_HAS_MXFP4_MFMA DUBU_MFMA_CDNA4
+#define DUBU_HAS_MXFP6_MFMA DUBU_MFMA_CDNA4
+
 #define DUBU_HAS_WMMA (DUBU_WMMA_GFX11 || DUBU_WMMA_GFX12)
+
+// Threshold-gated lazy online-softmax rescale helper (FA-4 / SageAttention pattern):
+// returns 1.0f when `m_cur - m_prev` is within `threshold` to avoid redundant O-tile rescaling.
+static __device__ __forceinline__ float fa_lazy_rescale_factor(
+    float m_prev, float m_cur, float threshold)
+{
+    const float diff = m_cur - m_prev;
+    if (diff <= threshold) {
+        return 1.0f;
+    }
+    return exp2f(-diff);
+}
 
 typedef float f32x4_t __attribute__((ext_vector_type(4)));
 typedef float f32x8_t __attribute__((ext_vector_type(8)));

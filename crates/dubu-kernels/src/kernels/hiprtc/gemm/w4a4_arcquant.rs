@@ -10,8 +10,67 @@ pub const W4A4_WMMA_K: usize = 16;
 /// Offset applied to unsigned `iu4` values `[0, 15]` when encoded as signed nibbles
 /// `[u - 8]` for `v_wmma_i32_16x16x16_iu4`.
 pub const IU4_OFFSET: i32 = 8;
-/// Kernel name compiled from `17_w4a4_arcquant.hip`.
+/// Kernel name compiled from `17_w4a4_arcquant.hip` (large-M / high-reuse tile).
 pub const W4A4_ARCQUANT_KERNEL: &str = "gemm_w4a4_arcquant_64x128_bk64";
+/// Small-M / wide-N,K kernel name compiled from `17_w4a4_arcquant.hip` (saturates 40 CUs on gfx1151).
+pub const W4A4_ARCQUANT_SMALL_KERNEL: &str = "gemm_w4a4_arcquant_32x64_bk64";
+
+/// Tile variant for W4A4 + ARCQuant FP16 residual GEMM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum W4a4KernelVariant {
+    Tile64x128,
+    Tile32x64,
+}
+
+impl W4a4KernelVariant {
+    pub const fn kernel_name(self) -> &'static str {
+        match self {
+            Self::Tile64x128 => W4A4_ARCQUANT_KERNEL,
+            Self::Tile32x64 => W4A4_ARCQUANT_SMALL_KERNEL,
+        }
+    }
+
+    pub const fn block_threads(self) -> u32 {
+        match self {
+            Self::Tile64x128 => 256,
+            Self::Tile32x64 => 128,
+        }
+    }
+
+    pub const fn tile_m(self) -> usize {
+        match self {
+            Self::Tile64x128 => 64,
+            Self::Tile32x64 => 32,
+        }
+    }
+
+    pub const fn tile_n(self) -> usize {
+        match self {
+            Self::Tile64x128 => 128,
+            Self::Tile32x64 => 64,
+        }
+    }
+}
+
+/// Select the W4A4 tile variant maximizing CU saturation for `(m, n, k)`.
+///
+/// On 40-CU `gfx1151`, `64x128` leaves CUs idle when `M <= 64` and `N = 4096`
+/// (`32` CTAs < `40` CUs). Switching to `32x64` yields `64..=128` CTAs with
+/// lower VGPR pressure and 12 KiB LDS while keeping `64x128` for larger grids.
+pub const fn select_w4a4_kernel_variant(
+    m: usize,
+    n: usize,
+    _k: usize,
+    cu_count: u32,
+) -> W4a4KernelVariant {
+    let cus = if cu_count == 0 { 40 } else { cu_count as usize };
+    let grid_large = m.div_ceil(64).saturating_mul(n.div_ceil(128));
+    if m <= 64 && grid_large < cus.saturating_mul(2) {
+        W4a4KernelVariant::Tile32x64
+    } else {
+        W4a4KernelVariant::Tile64x128
+    }
+}
 
 /// Validated ARCQuant residual channel rank (`r in {32, 64}`).
 #[repr(u32)]
@@ -551,23 +610,24 @@ pub struct W4a4LaunchShape {
 }
 
 /// Validate dimensions and compute checked buffer/grid sizes for the W4A4
-/// ARCQuant launch. Non-multiple M/N/K shapes are accepted; the kernel guards
-/// every tile load/store and uses `G_eff` for partial K-groups.
-pub fn w4a4_launch_shape(
+/// ARCQuant launch using the specified tile variant.
+pub fn w4a4_launch_shape_for_variant(
     m: usize,
     n: usize,
     k: usize,
     rank: ArcQuantResidualRank,
+    variant: W4a4KernelVariant,
 ) -> Option<W4a4LaunchShape> {
     if m == 0 || n == 0 || k == 0 {
         return None;
     }
+    let bm = variant.tile_m();
+    let bn = variant.tile_n();
     i32::try_from(m).ok()?;
     i32::try_from(n).ok()?;
     i32::try_from(k).ok()?;
-    // The kernel tiles add BM-1, BN-1 and BK to M, N and K in `int` indexing.
-    i32::try_from(m.checked_add(63)?).ok()?;
-    i32::try_from(n.checked_add(127)?).ok()?;
+    i32::try_from(m.checked_add(bm - 1)?).ok()?;
+    i32::try_from(n.checked_add(bn - 1)?).ok()?;
     i32::try_from(k.checked_add(64)?).ok()?;
     let row_groups = k.div_ceil(W4A4_GROUP_SIZE);
     i32::try_from(row_groups).ok()?;
@@ -587,8 +647,8 @@ pub fn w4a4_launch_shape(
     let x_residual_words = x_residual_bytes.div_ceil(4);
     let w_residual_words = w_residual_bytes.div_ceil(4);
     let out_words = m.checked_mul(n)?;
-    let blocks_m = m.div_ceil(64);
-    let blocks_n = n.div_ceil(128);
+    let blocks_m = m.div_ceil(bm);
+    let blocks_n = n.div_ceil(bn);
     let grid_x = u32::try_from(blocks_m.checked_mul(blocks_n)?).ok()?;
     Some(W4a4LaunchShape {
         m,
@@ -608,6 +668,18 @@ pub fn w4a4_launch_shape(
         out_words,
         grid_x,
     })
+}
+
+/// Validate dimensions and compute checked buffer/grid sizes for the W4A4
+/// ARCQuant launch (`64x128` tile). Non-multiple M/N/K shapes are accepted;
+/// the kernel guards every tile load/store and uses `G_eff` for partial K-groups.
+pub fn w4a4_launch_shape(
+    m: usize,
+    n: usize,
+    k: usize,
+    rank: ArcQuantResidualRank,
+) -> Option<W4a4LaunchShape> {
+    w4a4_launch_shape_for_variant(m, n, k, rank, W4a4KernelVariant::Tile64x128)
 }
 
 /// Byte-range and dtype description of one W4A4 kernel operand.
@@ -706,13 +778,22 @@ unsafe impl Send for ResolvedHipFn {}
 unsafe impl Sync for ResolvedHipFn {}
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-fn resolve_w4a4_arcquant_fn(rt: &'static HiprtcRuntime) -> Option<ResolvedHipFn> {
-    if let Some(&f) = rt.funcs.get(W4A4_ARCQUANT_KERNEL) {
+fn resolve_w4a4_arcquant_fn(
+    rt: &'static HiprtcRuntime,
+    variant: W4a4KernelVariant,
+) -> Option<ResolvedHipFn> {
+    let kname = variant.kernel_name();
+    if let Some(&f) = rt.funcs.get(kname) {
         return Some(ResolvedHipFn(f));
     }
-    static SLOT: OnceLock<Option<usize>> = OnceLock::new();
-    let ptr = *SLOT.get_or_init(|| {
-        let cname = CString::new(W4A4_ARCQUANT_KERNEL).ok()?;
+    static SLOT_LARGE: OnceLock<Option<usize>> = OnceLock::new();
+    static SLOT_SMALL: OnceLock<Option<usize>> = OnceLock::new();
+    let slot = match variant {
+        W4a4KernelVariant::Tile64x128 => &SLOT_LARGE,
+        W4a4KernelVariant::Tile32x64 => &SLOT_SMALL,
+    };
+    let ptr = *slot.get_or_init(|| {
+        let cname = CString::new(kname).ok()?;
         let mut f: HipFunction = std::ptr::null_mut();
         let rc = unsafe { (rt.api.hip_module_get_function)(&mut f, rt._module, cname.as_ptr()) };
         if rc == HIP_SUCCESS && !f.is_null() {
@@ -768,7 +849,9 @@ pub fn try_gemm_w4a4_arcquant(
     {
         return false;
     }
-    let Some(shape) = w4a4_launch_shape(m, n, k, rank) else {
+    let cu_count = super::detect_cu_count().unwrap_or(dev.profile.estimated_compute_units);
+    let variant = select_w4a4_kernel_variant(m, n, k, cu_count);
+    let Some(shape) = w4a4_launch_shape_for_variant(m, n, k, rank, variant) else {
         return false;
     };
     let buffers = W4a4LaunchBuffers {
@@ -791,7 +874,7 @@ pub fn try_gemm_w4a4_arcquant(
     if !rt.is_gfx11 {
         return false;
     }
-    let Some(func) = resolve_w4a4_arcquant_fn(rt) else {
+    let (resolved_variant, Some(func)) = (variant, resolve_w4a4_arcquant_fn(rt, variant)) else {
         return false;
     };
     let inputs = [
@@ -855,7 +938,7 @@ pub fn try_gemm_w4a4_arcquant(
                     shape.grid_x as c_uint,
                     1,
                     1,
-                    256,
+                    resolved_variant.block_threads(),
                     1,
                     1,
                     0,
@@ -867,7 +950,8 @@ pub fn try_gemm_w4a4_arcquant(
             if rc == HIP_SUCCESS {
                 Ok(())
             } else {
-                tracing::warn!("hipModuleLaunchKernel({W4A4_ARCQUANT_KERNEL}) failed ({rc})");
+                let kname = resolved_variant.kernel_name();
+                tracing::warn!("hipModuleLaunchKernel({kname}) failed ({rc})");
                 Err(hiprtc_err("hiprtc gemm_w4a4_arcquant failed"))
             }
         })
@@ -1614,5 +1698,36 @@ mod tests {
                 rank.channels()
             );
         }
+    }
+
+    #[test]
+    fn w4a4_variant_selection_saturates_40_cus_at_4k_shapes() {
+        // M=32, N=4096, K=4096: 64x128 gives only 32 CTAs (< 40 CUs); 32x64 gives 64 CTAs.
+        let v32 = select_w4a4_kernel_variant(32, 4096, 4096, 40);
+        assert_eq!(v32, W4a4KernelVariant::Tile32x64);
+        let s32 =
+            w4a4_launch_shape_for_variant(32, 4096, 4096, ArcQuantResidualRank::R64, v32).unwrap();
+        assert_eq!(s32.grid_x, 64);
+
+        // M=64, N=4096, K=4096: 64x128 gives 32 CTAs; 32x64 gives 128 CTAs (3.2 waves on 40 CUs).
+        let v64 = select_w4a4_kernel_variant(64, 4096, 4096, 40);
+        assert_eq!(v64, W4a4KernelVariant::Tile32x64);
+        let s64 =
+            w4a4_launch_shape_for_variant(64, 4096, 4096, ArcQuantResidualRank::R32, v64).unwrap();
+        assert_eq!(s64.grid_x, 128);
+
+        // M=512, N=4096, K=4096: 64x128 gives 256 CTAs (6.4 waves on 40 CUs).
+        let v512 = select_w4a4_kernel_variant(512, 4096, 4096, 40);
+        assert_eq!(v512, W4a4KernelVariant::Tile64x128);
+        let s512 = w4a4_launch_shape_for_variant(512, 4096, 4096, ArcQuantResidualRank::R64, v512)
+            .unwrap();
+        assert_eq!(s512.grid_x, 256);
+
+        // M=128, N=8192, K=4096: 64x128 gives 128 CTAs (3.2 waves on 40 CUs).
+        let v8k = select_w4a4_kernel_variant(128, 8192, 4096, 40);
+        assert_eq!(v8k, W4a4KernelVariant::Tile64x128);
+        let s8k =
+            w4a4_launch_shape_for_variant(128, 8192, 4096, ArcQuantResidualRank::R64, v8k).unwrap();
+        assert_eq!(s8k.grid_x, 128);
     }
 }
