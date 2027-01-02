@@ -18,7 +18,9 @@ pub use npu::run_npu_bench;
 pub use quant_lab::run_quant_lab;
 pub use rdma::run_rdma_bench;
 pub use sim_ablation::run_sim_ablations;
-pub use synthetic::{HardwareBenchRequest, run_hardware_bench, run_synthetic_bench};
+pub use synthetic::{
+    HardwareBenchRequest, run_hardware_bench, run_hardware_bench_report, run_synthetic_bench,
+};
 
 pub fn run_if_worker_rank(engine: &Engine, dist_cfg: &DistConfig) -> Result<bool> {
     if dist_cfg.mode != ParallelMode::None && dist_cfg.world_size > 1 && dist_cfg.rank > 0 {

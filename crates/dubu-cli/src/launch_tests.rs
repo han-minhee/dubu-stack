@@ -510,3 +510,19 @@ fn parses_server_and_power_user_flags() {
     #[cfg(feature = "serve")]
     assert!(Cli::try_parse_from(["dubu", "serve", "--ttl", "10m"]).is_ok());
 }
+
+#[cfg(feature = "bench")]
+#[test]
+fn ensure_matrix_success_errors_when_all_suites_fail() {
+    let all_err = vec![
+        serde_json::json!({"suite": "hardware", "status": "error", "error": "boom"}),
+        serde_json::json!({"suite": "media", "status": "error", "error": "oom"}),
+    ];
+    assert!(ensure_matrix_success(&all_err).is_err());
+
+    let mixed = vec![
+        serde_json::json!({"suite": "hardware", "status": "ok", "error": null}),
+        serde_json::json!({"suite": "media", "status": "error", "error": "oom"}),
+    ];
+    assert!(ensure_matrix_success(&mixed).is_ok());
+}

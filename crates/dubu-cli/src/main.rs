@@ -1021,8 +1021,16 @@ async fn dispatch_bench(
         #[cfg(feature = "diffusion")]
         BenchAction::Media(args) => bench_media::cmd_bench_media(args, backend_pref, json),
         BenchAction::Cluster { iters, sim, seed } => {
+            if json {
+                if sim {
+                    return dubu_bench::bench::micro::run_sim_ablations(seed, true).map(|_| ());
+                }
+                bail!(
+                    "--json is only supported with `dubu bench cluster --sim` (RDMA microbenchmark prints human text)"
+                );
+            }
             if sim {
-                dubu_bench::bench::micro::run_sim_ablations(seed, json)?;
+                dubu_bench::bench::micro::run_sim_ablations(seed, false)?;
             }
             let dev = init_device(backend_pref)?;
             let (stack, _, _) = resolve_stack_config(&dev, config_path, sets, backend_override)?;
@@ -1041,7 +1049,8 @@ async fn dispatch_bench(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            let total = suite_list.len().max(1);
+            anyhow::ensure!(!suite_list.is_empty(), "pass at least one matrix suite");
+            let total = suite_list.len();
             for (idx, suite) in suite_list.iter().enumerate() {
                 if !json {
                     eprintln!(
@@ -1053,12 +1062,15 @@ async fn dispatch_bench(
                         )
                     );
                 }
-                let status = match suite.to_ascii_lowercase().as_str() {
+                let outcome: Result<Option<serde_json::Value>> = match suite
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
                     "hardware" | "hw" => {
                         let dev = init_device(backend_pref)?;
                         let (stack, _, npu_probe) =
                             resolve_stack_config(&dev, config_path, sets, backend_override)?;
-                        dubu_bench::bench::micro::run_hardware_bench(
+                        dubu_bench::bench::micro::run_hardware_bench_report(
                             &dev,
                             &stack,
                             &npu_probe,
@@ -1071,18 +1083,24 @@ async fn dispatch_bench(
                                 json,
                             },
                         )
-                        .map(|_| "ok")
+                        .map(Some)
                     }
                     "cluster" | "rdma" => {
-                        let dev = init_device(backend_pref)?;
-                        let (stack, _, _) =
-                            resolve_stack_config(&dev, config_path, sets, backend_override)?;
-                        let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
-                        dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg).map(|_| "ok")
+                        if json {
+                            Err(anyhow::anyhow!(
+                                "--json is not yet supported for matrix suite '{suite}'; run without --json"
+                            ))
+                        } else {
+                            let dev = init_device(backend_pref)?;
+                            let (stack, _, _) =
+                                resolve_stack_config(&dev, config_path, sets, backend_override)?;
+                            let dist_cfg = info::dist_config_from_cluster(&stack.cluster)?;
+                            dubu_bench::bench::micro::run_rdma_bench(iters, dist_cfg).map(|_| None)
+                        }
                     }
                     #[cfg(feature = "diffusion")]
-                    "media" | "diffusion" => bench_media::cmd_bench_media(
-                        bench_media::BenchMediaArgs {
+                    "media" | "diffusion" => {
+                        let media_args = bench_media::BenchMediaArgs {
                             models: "flux3-klein,krea2-turbo".to_owned(),
                             formats: "bf16,int8".to_owned(),
                             resolution: 512,
@@ -1092,56 +1110,75 @@ async fn dispatch_bench(
                             teacache: false,
                             max_weight_gib: None,
                             output: None,
-                        },
-                        backend_pref,
-                        json,
-                    )
-                    .map(|_| "ok"),
-                    "llm" => {
-                        let list: Vec<String> = models
-                            .as_deref()
-                            .unwrap_or("")
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect();
-                        if list.is_empty() {
-                            Err(anyhow::anyhow!("llm suite requires --models <path1,path2>"))
+                        };
+                        if json {
+                            bench_media::run_bench_media_json(media_args, backend_pref).map(Some)
                         } else {
-                            let mut ok = Ok("ok");
-                            for m in list {
-                                let args = eval::EvalRunArgs::quick_for_model(PathBuf::from(m));
-                                if let Err(err) = eval::cmd_run_eval(
-                                    args,
-                                    backend_pref,
-                                    config_path,
-                                    sets,
-                                    backend_override,
-                                ) {
-                                    ok = Err(err);
-                                    break;
+                            bench_media::cmd_bench_media(media_args, backend_pref, false)
+                                .map(|_| None)
+                        }
+                    }
+                    "llm" => {
+                        if json {
+                            Err(anyhow::anyhow!(
+                                "--json is not yet supported for matrix suite 'llm'; run without --json"
+                            ))
+                        } else {
+                            let list: Vec<String> = models
+                                .as_deref()
+                                .unwrap_or("")
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect();
+                            if list.is_empty() {
+                                Err(anyhow::anyhow!("llm suite requires --models <path1,path2>"))
+                            } else {
+                                let mut ok = Ok(None);
+                                for m in list {
+                                    let args = eval::EvalRunArgs::quick_for_model(PathBuf::from(m));
+                                    if let Err(err) = eval::cmd_run_eval(
+                                        args,
+                                        backend_pref,
+                                        config_path,
+                                        sets,
+                                        backend_override,
+                                    ) {
+                                        ok = Err(err);
+                                        break;
+                                    }
                                 }
+                                ok
                             }
-                            ok
                         }
                     }
                     other => Err(anyhow::anyhow!(
                         "unknown matrix suite '{other}' (use hardware, media, cluster, llm)"
                     )),
                 };
-                results.push(serde_json::json!({
-                    "suite": suite,
-                    "status": match &status {
-                        Ok(s) => s.to_string(),
-                        Err(_) => "error".to_owned(),
-                    },
-                    "error": status.err().map(|e| format!("{e:#}")),
-                }));
+                match outcome {
+                    Ok(data) => {
+                        let mut entry = serde_json::json!({
+                            "suite": suite,
+                            "status": "ok",
+                            "error": null,
+                        });
+                        if let Some(d) = data {
+                            entry["data"] = d;
+                        }
+                        results.push(entry);
+                    }
+                    Err(err) => {
+                        results.push(serde_json::json!({
+                            "suite": suite,
+                            "status": "error",
+                            "error": format!("{err:#}"),
+                        }));
+                    }
+                }
             }
-            let report = serde_json::json!({
-                "suites": results,
-            });
+            let report = serde_json::json!({ "suites": results });
             let text = serde_json::to_string_pretty(&report)?;
             if let Some(ref path) = output {
                 std::fs::write(path, &text)?;
@@ -1153,7 +1190,7 @@ async fn dispatch_bench(
                     "{}",
                     output::render_progress_bar(1.0, 18, "matrix complete")
                 );
-                for r in results {
+                for r in &results {
                     let s = r["suite"].as_str().unwrap_or("?");
                     let st = r["status"].as_str().unwrap_or("?");
                     if st == "ok" {
@@ -1163,7 +1200,7 @@ async fn dispatch_bench(
                     }
                 }
             }
-            Ok(())
+            ensure_matrix_success(&results)
         }
         BenchAction::Hardware {
             suite,
@@ -1173,6 +1210,19 @@ async fn dispatch_bench(
         } => {
             if matches!(suite, HardwareSuiteArg::Sim) {
                 return dubu_bench::bench::micro::run_sim_ablations(seed, json).map(|_| ());
+            }
+            if json
+                && matches!(
+                    suite,
+                    HardwareSuiteArg::Rdma
+                        | HardwareSuiteArg::QuantLab
+                        | HardwareSuiteArg::All
+                        | HardwareSuiteArg::Autotune
+                )
+            {
+                bail!(
+                    "--json is currently supported for `synthetic`, `npu`, and `sim` hardware suites only"
+                );
             }
             let dev = init_device(backend_pref)?;
             let (stack, _, npu_probe) =
@@ -1320,6 +1370,18 @@ async fn dispatch_bench(
         BenchAction::Compare(args) => eval::cmd_compare(args),
         BenchAction::Frontier(args) => eval::cmd_frontier(args),
     }
+}
+
+#[cfg(feature = "bench")]
+pub(crate) fn ensure_matrix_success(results: &[serde_json::Value]) -> Result<()> {
+    let any_ok = results.iter().any(|r| r["status"].as_str() == Some("ok"));
+    if !any_ok {
+        bail!(
+            "all {} requested benchmark matrix suite(s) failed",
+            results.len()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -38,12 +38,16 @@ macro_rules! say {
     };
 }
 
-pub fn run_hardware_bench(
+pub fn run_hardware_bench_report(
     dev: &Device,
     stack: &DubuConfig,
     npu_probe: &NpuCapability,
     req: &HardwareBenchRequest,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
+    anyhow::ensure!(
+        !(req.json && req.quant_lab),
+        "--json is not yet supported for the quant-lab suite; omit --json"
+    );
     let mut json_root = serde_json::Map::new();
     json_root.insert("adapter".to_owned(), serde_json::json!(dev.profile.name));
     json_root.insert(
@@ -124,11 +128,18 @@ pub fn run_hardware_bench(
             }),
         );
     }
+    Ok(serde_json::Value::Object(json_root))
+}
+
+pub fn run_hardware_bench(
+    dev: &Device,
+    stack: &DubuConfig,
+    npu_probe: &NpuCapability,
+    req: &HardwareBenchRequest,
+) -> Result<()> {
+    let report = run_hardware_bench_report(dev, stack, npu_probe, req)?;
     if req.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::Value::Object(json_root))?
-        );
+        println!("{}", serde_json::to_string_pretty(&report)?);
     }
     Ok(())
 }

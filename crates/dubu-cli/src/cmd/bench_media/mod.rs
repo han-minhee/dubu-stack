@@ -164,6 +164,25 @@ fn write_output_atomic(path: &Path, text: &str) -> Result<()> {
 }
 
 pub(crate) fn cmd_bench_media(args: BenchMediaArgs, backend_arg: &str, json: bool) -> Result<()> {
+    let report = run_bench_media_inner(args, backend_arg, json, true)?;
+    ensure_report_success(&report)
+}
+
+pub(crate) fn run_bench_media_json(
+    args: BenchMediaArgs,
+    backend_arg: &str,
+) -> Result<serde_json::Value> {
+    let report = run_bench_media_inner(args, backend_arg, true, false)?;
+    ensure_report_success(&report)?;
+    serde_json::to_value(report).context("serialize media benchmark report")
+}
+
+fn run_bench_media_inner(
+    args: BenchMediaArgs,
+    backend_arg: &str,
+    json: bool,
+    emit_stdout: bool,
+) -> Result<MediaBenchReport> {
     let models = parse_models(&args.models)?;
     let formats = parse_formats(&args.formats)?;
     let img_len =
@@ -274,7 +293,7 @@ pub(crate) fn cmd_bench_media(args: BenchMediaArgs, backend_arg: &str, json: boo
         results,
     };
 
-    if json {
+    if json && emit_stdout {
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
     if let Some(path) = &args.output {
@@ -282,11 +301,10 @@ pub(crate) fn cmd_bench_media(args: BenchMediaArgs, backend_arg: &str, json: boo
         text.push('\n');
         write_output_atomic(path, &text)?;
     }
-    if !json {
+    if !json && emit_stdout {
         print_human_report(&report, teacache_metrics);
     }
-    ensure_report_success(&report)?;
-    Ok(())
+    Ok(report)
 }
 
 fn print_human_report(report: &MediaBenchReport, teacache: Option<(f64, f64)>) {
