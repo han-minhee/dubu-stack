@@ -212,9 +212,47 @@ unsafe fn dot_int4_block_avx2(x: &[f32], packed: &[u8], c0: usize, c1: usize) ->
     sum
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_int4_block_neon(x: &[f32], packed: &[u8], c0: usize, c1: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_f32(0.0);
+    let mut c = c0;
+    while c + 8 <= c1 {
+        let b0 = unsafe { *packed.get_unchecked(c / 2) } as i32;
+        let b1 = unsafe { *packed.get_unchecked(c / 2 + 1) } as i32;
+        let b2 = unsafe { *packed.get_unchecked(c / 2 + 2) } as i32;
+        let b3 = unsafe { *packed.get_unchecked(c / 2 + 3) } as i32;
+        let lo_q = [
+            ((b0 & 0x0F) - 8) as f32,
+            (((b0 >> 4) & 0x0F) - 8) as f32,
+            ((b1 & 0x0F) - 8) as f32,
+            (((b1 >> 4) & 0x0F) - 8) as f32,
+        ];
+        let hi_q = [
+            ((b2 & 0x0F) - 8) as f32,
+            (((b2 >> 4) & 0x0F) - 8) as f32,
+            ((b3 & 0x0F) - 8) as f32,
+            (((b3 >> 4) & 0x0F) - 8) as f32,
+        ];
+        let q0 = unsafe { vld1q_f32(lo_q.as_ptr()) };
+        let q1 = unsafe { vld1q_f32(hi_q.as_ptr()) };
+        let x0 = unsafe { vld1q_f32(x.as_ptr().add(c)) };
+        let x1 = unsafe { vld1q_f32(x.as_ptr().add(c + 4)) };
+        acc = vfmaq_f32(acc, x0, q0);
+        acc = vfmaq_f32(acc, x1, q1);
+        c += 8;
+    }
+    let mut sum = vaddvq_f32(acc);
+    if c < c1 {
+        sum += dot_int4_block_scalar(x, packed, c, c1);
+    }
+    sum
+}
+
 /// Runtime-dispatched SIMD INT4 GEMM (`out[batch, rows] = x[batch, cols] * W^T`).
 ///
-/// Uses `AVX2+FMA` on x86_64 hosts when available and clean scalar fallback elsewhere.
+/// Uses `AVX2+FMA` on x86_64, `NEON` on aarch64, and clean scalar fallback elsewhere.
 pub fn int4_gemm_simd(x: &[f32], w: &Int4BlockMatrix, batch: usize) -> Vec<f32> {
     let cols = w.cols;
     let rows = w.rows;
@@ -240,7 +278,9 @@ pub fn int4_gemm_simd(x: &[f32], w: &Int4BlockMatrix, batch: usize) -> Vec<f32> 
                 } else {
                     dot_int4_block_scalar(xb, pr, c0, c1)
                 };
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                let block_dot = unsafe { dot_int4_block_neon(xb, pr, c0, c1) };
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let block_dot = dot_int4_block_scalar(xb, pr, c0, c1);
                 acc += block_dot * sc;
             }

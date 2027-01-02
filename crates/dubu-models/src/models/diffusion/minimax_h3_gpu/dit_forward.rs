@@ -35,6 +35,34 @@ impl GpuMiniMaxH3DitModel {
         scratch: &MiniMaxH3GpuScratch,
         npu: Option<&dubu_npu::npu::NpuSession>,
     ) {
+        self.run_block_gpu_with_options(
+            hidden,
+            seq_len,
+            blk,
+            coords_u32,
+            adaln_emb_gpu,
+            scratch,
+            npu,
+            None,
+            0,
+        );
+    }
+
+    /// Execute one transformer block in-place with optional NPU offload and block-sparse
+    /// Radial Attention schedule (prefix tokens attend densely and act as sinks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_block_gpu_with_options(
+        &self,
+        hidden: &GpuBuffer,
+        seq_len: usize,
+        blk: &GpuMiniMaxH3Block,
+        coords_u32: Option<&GpuBuffer>,
+        adaln_emb_gpu: Option<&GpuBuffer>,
+        scratch: &MiniMaxH3GpuScratch,
+        npu: Option<&dubu_npu::npu::NpuSession>,
+        radial: Option<&GpuRadialSchedule>,
+        prefix_tokens: usize,
+    ) {
         let dev = self.device.as_ref();
         let cfg = &self.config;
         let d = cfg.hidden_size;
@@ -119,19 +147,37 @@ impl GpuMiniMaxH3DitModel {
                 self.rope_inv_freq_len,
                 1e-6,
             );
-            bidirectional_attention_gpu(
-                dev,
-                &scratch.q,
-                &scratch.k,
-                &scratch.v,
-                &scratch.attn,
-                seq_len,
-                seq_len,
-                cfg.num_heads,
-                cfg.num_heads,
-                cfg.head_dim,
-                scale,
-            );
+            if let Some(sched) = radial {
+                radial_bidirectional_attention_gpu(
+                    dev,
+                    &scratch.q,
+                    &scratch.k,
+                    &scratch.v,
+                    &scratch.attn,
+                    seq_len,
+                    seq_len,
+                    prefix_tokens,
+                    cfg.num_heads,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                    scale,
+                    sched,
+                );
+            } else {
+                bidirectional_attention_gpu(
+                    dev,
+                    &scratch.q,
+                    &scratch.k,
+                    &scratch.v,
+                    &scratch.attn,
+                    seq_len,
+                    seq_len,
+                    cfg.num_heads,
+                    cfg.num_heads,
+                    cfg.head_dim,
+                    scale,
+                );
+            }
         } else {
             norm::rms_norm(
                 dev,
@@ -296,7 +342,35 @@ impl GpuMiniMaxH3DitModel {
         plan: &MiniMaxH3ConditioningPlan,
         step_idx: usize,
         total_steps: usize,
+        cache: Option<&mut TeaCacheGpuState>,
+    ) -> Result<Vec<f32>> {
+        self.forward_step_gpu_with_options(
+            noisy_latent,
+            shape,
+            sigma,
+            text_cond,
+            plan,
+            step_idx,
+            total_steps,
+            cache,
+            None,
+        )
+    }
+
+    /// Run a single GPU flow-matching DiT forward step with optional TeaCache/TaylorSeer
+    /// residual caching and optional block-sparse Radial Attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step_gpu_with_options(
+        &self,
+        noisy_latent: &[f32],
+        shape: LatentShape,
+        sigma: f32,
+        text_cond: &[f32],
+        plan: &MiniMaxH3ConditioningPlan,
+        step_idx: usize,
+        total_steps: usize,
         mut cache: Option<&mut TeaCacheGpuState>,
+        radial: Option<&GpuRadialSchedule>,
     ) -> Result<Vec<f32>> {
         let dev = self.device.as_ref();
         let cfg = &self.config;
@@ -396,13 +470,16 @@ impl GpuMiniMaxH3DitModel {
                 None
             };
             for blk in &self.blocks {
-                self.run_block_gpu(
+                self.run_block_gpu_with_options(
                     &hidden,
                     total_len,
                     blk,
                     coords_gpu.as_ref(),
                     Some(&adaln_emb_gpu),
                     &scratch,
+                    None,
+                    radial,
+                    text_len,
                 );
             }
             if let (Some(st), Some(snap)) = (cache, hidden_in_snap.as_ref()) {
@@ -511,6 +588,27 @@ impl GpuMiniMaxH3DitModel {
         plan: &MiniMaxH3ConditioningPlan,
         taylor_cfg: TaylorSeerConfig,
     ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
+        self.denoise_gpu_with_radial_and_taylorseer(
+            initial_latent,
+            shape,
+            text_cond,
+            plan,
+            taylor_cfg,
+            None,
+        )
+    }
+
+    /// Execute a full Rectified Flow Euler denoising pass on GPU combining optional
+    /// block-sparse Radial Attention with opt-in TaylorSeer forecast-gated residual caching.
+    pub fn denoise_gpu_with_radial_and_taylorseer(
+        &self,
+        initial_latent: &[f32],
+        shape: LatentShape,
+        text_cond: &[f32],
+        plan: &MiniMaxH3ConditioningPlan,
+        taylor_cfg: TaylorSeerConfig,
+        radial: Option<&GpuRadialSchedule>,
+    ) -> Result<(Vec<f32>, TeaCacheStats, TaylorSeerStats)> {
         let sigmas = match &self.config.pdd_sigmas {
             Some(s) if s.len() >= 2 => s.clone(),
             _ => RectifiedFlowSchedule::new(self.config.default_steps, self.config.default_shift)?
@@ -526,7 +624,7 @@ impl GpuMiniMaxH3DitModel {
             if enabled {
                 cache_state.set_step_coordinate(Some(-(pair[0] as f64)));
             }
-            let vel = self.forward_step_gpu_cached(
+            let vel = self.forward_step_gpu_with_options(
                 &sample,
                 shape,
                 pair[0],
@@ -535,6 +633,7 @@ impl GpuMiniMaxH3DitModel {
                 step_idx,
                 total_steps,
                 enabled.then_some(&mut cache_state),
+                radial,
             )?;
             RectifiedFlowSchedule::euler_step(&mut sample, &vel, dt)?;
         }

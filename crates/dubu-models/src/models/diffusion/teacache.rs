@@ -135,6 +135,159 @@ impl Default for TeaCacheConfig {
     }
 }
 
+/// Zero-tuning EasyCache transformation-rate estimator configuration (arXiv:2507.02860).
+///
+/// Tracks the running output-to-input residual transformation rate `k = ||dx_out|| / ||dx_in||`
+/// across computed steps and skips evaluation while the accumulated predicted drift stays below
+/// `drift_thresh`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EasyCacheConfig {
+    pub enabled: bool,
+    pub drift_thresh: f32,
+    pub warmup_steps: usize,
+    pub max_consecutive_skips: usize,
+    pub first_step_unconditional: bool,
+    pub last_step_unconditional: bool,
+}
+
+impl Default for EasyCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            drift_thresh: 0.15,
+            warmup_steps: 2,
+            max_consecutive_skips: 2,
+            first_step_unconditional: true,
+            last_step_unconditional: true,
+        }
+    }
+}
+
+impl EasyCacheConfig {
+    pub const fn balanced() -> Self {
+        Self {
+            enabled: true,
+            drift_thresh: 0.15,
+            warmup_steps: 2,
+            max_consecutive_skips: 2,
+            first_step_unconditional: true,
+            last_step_unconditional: true,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.drift_thresh.is_finite() && self.drift_thresh > 0.0
+    }
+}
+
+/// Stateful transformation-rate controller for EasyCache step reuse.
+#[derive(Debug, Clone)]
+pub struct EasyCacheController {
+    pub config: EasyCacheConfig,
+    prev_input_norm: Option<f32>,
+    rate_ema: f32,
+    accum_drift: f32,
+    consecutive_skips: usize,
+    computed_steps: usize,
+    stats: TeaCacheStats,
+}
+
+impl EasyCacheController {
+    pub fn new(config: EasyCacheConfig) -> Self {
+        Self {
+            config,
+            prev_input_norm: None,
+            rate_ema: 1.0,
+            accum_drift: 0.0,
+            consecutive_skips: 0,
+            computed_steps: 0,
+            stats: TeaCacheStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> TeaCacheStats {
+        self.stats
+    }
+
+    /// Observe the input delta magnitude and decide whether to reuse the cached residual.
+    pub fn decide(
+        &mut self,
+        step_idx: usize,
+        total_steps: usize,
+        input_norm: f32,
+    ) -> TeaCacheDecision {
+        self.stats.total_steps += 1;
+        if !self.config.is_active() {
+            self.stats.cache_misses += 1;
+            self.computed_steps += 1;
+            return TeaCacheDecision::Compute;
+        }
+        let is_first = step_idx == 0;
+        let is_last = total_steps > 0 && step_idx + 1 >= total_steps;
+        let prev = self.prev_input_norm.replace(input_norm.abs());
+        if (self.config.first_step_unconditional && is_first)
+            || (self.config.last_step_unconditional && is_last)
+            || self.computed_steps < self.config.warmup_steps
+        {
+            self.accum_drift = 0.0;
+            self.consecutive_skips = 0;
+            self.computed_steps += 1;
+            self.stats.cache_misses += 1;
+            return TeaCacheDecision::Compute;
+        }
+        let rel_in = match prev {
+            Some(p) if p > 1e-6 => (input_norm.abs() - p).abs() / p,
+            _ => f32::INFINITY,
+        };
+        let pred_drift = rel_in * self.rate_ema;
+        if rel_in.is_finite()
+            && self.consecutive_skips < self.config.max_consecutive_skips
+            && self.accum_drift + pred_drift < self.config.drift_thresh
+        {
+            self.accum_drift += pred_drift;
+            self.consecutive_skips += 1;
+            self.stats.cache_hits += 1;
+            return TeaCacheDecision::ReuseCached;
+        }
+        self.accum_drift = 0.0;
+        self.consecutive_skips = 0;
+        self.computed_steps += 1;
+        self.stats.cache_misses += 1;
+        TeaCacheDecision::Compute
+    }
+
+    /// Update the exponential moving average of `||dx_out|| / ||dx_in||` after a computed step.
+    pub fn observe_transformation_rate(&mut self, input_delta_norm: f32, output_delta_norm: f32) {
+        if input_delta_norm > 1e-6 && output_delta_norm.is_finite() {
+            let ratio = (output_delta_norm / input_delta_norm).clamp(0.0, 10.0);
+            self.rate_ema = 0.5 * self.rate_ema + 0.5 * ratio;
+        }
+    }
+}
+
+/// Unified step-caching policy across TeaCache, TaylorSeer, and EasyCache.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[derive(Default)]
+pub enum StepCachePolicy {
+    #[default]
+    Disabled,
+    TeaCache(TeaCacheConfig),
+    TaylorSeer(TaylorSeerConfig),
+    EasyCache(EasyCacheConfig),
+}
+
+impl StepCachePolicy {
+    pub fn is_active(&self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::TeaCache(cfg) => cfg.is_active(),
+            Self::TaylorSeer(cfg) => cfg.is_enabled(),
+            Self::EasyCache(cfg) => cfg.is_active(),
+        }
+    }
+}
+
 /// Telemetry counters collected across a denoising trajectory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct TeaCacheStats {
@@ -1680,5 +1833,22 @@ mod tests {
         assert_eq!(stats.full_evaluations, 4);
         assert_eq!(stats.forecast_checks, 0);
         assert_eq!(st.stats().cache_hits, 0);
+    }
+
+    #[test]
+    fn easy_cache_and_step_cache_policy_skip_stable_steps() {
+        let pol = StepCachePolicy::EasyCache(EasyCacheConfig::balanced());
+        assert!(pol.is_active());
+        assert!(!StepCachePolicy::Disabled.is_active());
+
+        let mut ctrl = EasyCacheController::new(EasyCacheConfig::balanced());
+        assert_eq!(ctrl.decide(0, 8, 1.0), TeaCacheDecision::Compute);
+        ctrl.observe_transformation_rate(0.1, 0.05);
+        assert_eq!(ctrl.decide(1, 8, 1.01), TeaCacheDecision::Compute);
+        // Tiny input drift with small learned transformation rate skips step 2.
+        assert_eq!(ctrl.decide(2, 8, 1.02), TeaCacheDecision::ReuseCached);
+        // Last step is unconditional.
+        assert_eq!(ctrl.decide(7, 8, 1.02), TeaCacheDecision::Compute);
+        assert!(ctrl.stats().cache_hits >= 1);
     }
 }

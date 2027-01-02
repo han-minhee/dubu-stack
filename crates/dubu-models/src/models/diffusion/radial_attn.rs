@@ -233,6 +233,118 @@ impl RadialBlockSchedule {
             .map(|span| span.end.saturating_sub(span.start))
             .sum()
     }
+
+    /// Pack per-query active KV spans into flat CSR `u32` arrays `(offsets, starts, ends)`
+    /// suitable for GPU upload.
+    pub fn to_csr_spans(&self) -> Result<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+        let mut offsets = Vec::with_capacity(self.num_blocks + 1);
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        offsets.push(0u32);
+        for qb in 0..self.num_blocks {
+            for span in self.query_active_ranges(qb) {
+                let s = u32::try_from(span.start)
+                    .map_err(|_| anyhow!("radial span start {} exceeds u32", span.start))?;
+                let e = u32::try_from(span.end)
+                    .map_err(|_| anyhow!("radial span end {} exceeds u32", span.end))?;
+                starts.push(s);
+                ends.push(e);
+            }
+            let off = u32::try_from(starts.len())
+                .map_err(|_| anyhow!("radial CSR offset {} exceeds u32", starts.len()))?;
+            offsets.push(off);
+        }
+        Ok((offsets, starts, ends))
+    }
+}
+
+/// CPU reference for block-sparse radial bidirectional attention matching the GPU kernel.
+///
+/// Supports optional joint `[prefix, video]` sequences via `prefix_tokens`.
+#[allow(clippy::too_many_arguments)]
+pub fn radial_bidirectional_attention_cpu(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    m_q: usize,
+    m_kv: usize,
+    prefix_tokens: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    schedule: &RadialBlockSchedule,
+) -> Result<Vec<f32>> {
+    ensure!(
+        n_heads > 0 && n_kv_heads > 0 && n_heads.is_multiple_of(n_kv_heads),
+        "n_heads ({n_heads}) must be a positive multiple of n_kv_heads ({n_kv_heads})"
+    );
+    ensure!(
+        q.len() == m_q * n_heads * head_dim,
+        "q len mismatch ({} != {})",
+        q.len(),
+        m_q * n_heads * head_dim
+    );
+    ensure!(
+        k.len() == m_kv * n_kv_heads * head_dim && v.len() == k.len(),
+        "k/v len mismatch"
+    );
+    let prefix = prefix_tokens.min(m_q).min(m_kv);
+    let gqa = n_heads / n_kv_heads;
+    let kv_row_stride = n_kv_heads * head_dim;
+    let mut out = vec![0.0f32; m_q * n_heads * head_dim];
+    let bs = schedule.block_size.max(1);
+    let video_kv_len = m_kv.saturating_sub(prefix);
+
+    for qi in 0..m_q {
+        for h in 0..n_heads {
+            let kvh = h / gqa;
+            let q_base = (qi * n_heads + h) * head_dim;
+            let q_row = &q[q_base..q_base + head_dim];
+            let mut m_run = f32::NEG_INFINITY;
+            let mut l_run = 0.0f32;
+            let acc = &mut out[q_base..q_base + head_dim];
+
+            let mut visit_kv = |kvi: usize| {
+                let k_base = kvi * kv_row_stride + kvh * head_dim;
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_row[d] * k[k_base + d];
+                }
+                let s = dot * scale;
+                let m_new = m_run.max(s);
+                let alpha = (m_run - m_new).exp();
+                let p = (s - m_new).exp();
+                for d in 0..head_dim {
+                    acc[d] = acc[d] * alpha + p * v[k_base + d];
+                }
+                l_run = l_run * alpha + p;
+                m_run = m_new;
+            };
+
+            let dense_end = if qi < prefix { m_kv } else { prefix };
+            for kvi in 0..dense_end {
+                visit_kv(kvi);
+            }
+            if qi >= prefix {
+                let qb = (qi - prefix) / bs;
+                for span in schedule.query_active_ranges(qb) {
+                    let start = span.start.saturating_mul(bs);
+                    let end = span.end.saturating_mul(bs).min(video_kv_len);
+                    for vk in start..end {
+                        visit_kv(prefix + vk);
+                    }
+                }
+            }
+            if l_run > 0.0 {
+                let inv = l_run.recip();
+                for v_out in acc.iter_mut() {
+                    *v_out *= inv;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compact sparse block-list radial attention mask.
@@ -952,5 +1064,52 @@ mod tests {
         assert!(single.is_active(0, 0));
         assert_eq!(single.density(), 1.0);
         assert_eq!(single.theoretical_speedup(), 1.0);
+    }
+
+    #[test]
+    fn csr_spans_and_radial_cpu_attention_match_dense_and_skip_inactive() {
+        let cfg = RadialAttnConfig::new(4, 16)
+            .with_block_size(16)
+            .with_local_window_blocks(4)
+            .with_protect_first_frame(true);
+        let sched = plan_radial_block_schedule(&cfg).unwrap();
+        let (offsets, starts, ends) = sched.to_csr_spans().unwrap();
+        assert_eq!(offsets.len(), sched.num_blocks + 1);
+        assert_eq!(starts.len(), ends.len());
+        assert_eq!(*offsets.last().unwrap() as usize, starts.len());
+
+        // Full-density radial attention matches naive dense attention with prefix tokens.
+        let prefix = 4usize;
+        let seq = prefix + sched.total_tokens;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let hd = 8usize;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q: Vec<f32> = (0..seq * n_heads * hd)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.3)
+            .collect();
+        let k: Vec<f32> = (0..seq * n_kv * hd)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.3)
+            .collect();
+        let v: Vec<f32> = (0..seq * n_kv * hd)
+            .map(|i| ((i as f32) * 0.31).sin() * 0.5)
+            .collect();
+
+        let rad_out = radial_bidirectional_attention_cpu(
+            &q, &k, &v, seq, seq, prefix, n_heads, n_kv, hd, scale, &sched,
+        )
+        .unwrap();
+        let dense_out =
+            crate::models::diffusion::ops::single_stream_attention(&q, &k, &v, seq, n_heads, hd)
+                .unwrap();
+        let max_diff = rad_out
+            .iter()
+            .zip(dense_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "full-density radial vs dense diff={max_diff}"
+        );
     }
 }

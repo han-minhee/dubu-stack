@@ -13,6 +13,7 @@ mod hiprtc;
 mod io;
 mod kernels;
 mod linear;
+mod radial_kernel;
 mod rope;
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,7 @@ pub use linear::{
     GpuGemmScratch, GpuLinear, GpuLinearBacking, GpuWeightFormat, forward_shared_input,
     forward_swiglu_pair,
 };
+pub use radial_kernel::{GpuRadialSchedule, radial_bidirectional_attention_gpu};
 pub use rope::{
     RopeCoord3D, apply_3d_rope_gpu, apply_rotary_tables_cpu, apply_rotary_tables_gpu,
     build_joint_2d_rope_tables, rms_norm_3d_rope_inplace_gpu, rms_norm_rotary_tables_inplace_gpu,

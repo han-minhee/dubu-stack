@@ -18,9 +18,9 @@ use std::sync::Mutex;
 use crate::models::diffusion::ops::LinearLayer;
 use crate::models::scratch::WeightMatrix;
 use dubu_core::core::media_quant::{
-    DEFAULT_CONVROT_GROUP_SIZE, SvdQuantW4A4Result, dequantize_fp8_e4m3_scaled,
+    DEFAULT_CONVROT_GROUP_SIZE, SvdQuantLoraDelta, SvdQuantW4A4Result, dequantize_fp8_e4m3_scaled,
     dequantize_w8a8_int8_convrot, quantize_fp8_e4m3_scaled, quantize_w8a8_int8_convrot,
-    select_convrot_group_size, validate_svdquant_rank,
+    select_convrot_group_size, svdquant_lora_compat_check, validate_svdquant_rank,
 };
 use dubu_core::core::{f32_to_f16_bits, quantize_q8_0_row};
 use dubu_core::gguf::{GgmlType, GgufFile};
@@ -89,6 +89,25 @@ impl GpuGemmScratch {
             svd_hidden: Mutex::new(None),
             svd_low_out: Mutex::new(None),
         }
+    }
+
+    /// Pre-allocate SVDQuant low-rank scratch buffers up front so steady-state forward passes
+    /// avoid allocation overhead inside the mutex.
+    pub fn preallocate_svd_scratch(
+        &mut self,
+        dev: &Device,
+        max_batch: usize,
+        max_rank: usize,
+        max_out_dim: usize,
+    ) {
+        let hidden_elems = max_batch.max(1).saturating_mul(max_rank.max(1));
+        let low_elems = max_batch.max(1).saturating_mul(max_out_dim.max(1));
+        *self.svd_hidden.get_mut().unwrap_or_else(|p| p.into_inner()) =
+            Some(dev.empty_f32(hidden_elems));
+        *self
+            .svd_low_out
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner()) = Some(dev.empty_f32(low_elems));
     }
 }
 
@@ -537,6 +556,73 @@ impl GpuLinear {
             format: GpuWeightFormat::SvdQuantW4A4 { rank },
             convrot_group_size: None,
         })
+    }
+
+    /// Upload an SVDQuant W4A4 projection with an optional FP16 LoRA delta composed additively
+    /// inside the low-rank branch (`[L_base, scale * L_lora] @ [R_base; R_lora]`) without
+    /// re-quantizing the INT4 residual branch.
+    pub fn from_svdquant_w4a4_with_lora(
+        dev: &Device,
+        result: &SvdQuantW4A4Result,
+        lora: Option<&SvdQuantLoraDelta>,
+        bias: Option<&[f32]>,
+    ) -> Result<Self> {
+        let Some(delta) = lora else {
+            return Self::from_svdquant_w4a4(dev, result, bias);
+        };
+        svdquant_lora_compat_check(result, Some(delta))?;
+        let rows = result.rows;
+        let cols = result.cols;
+        let base_r = result.rank;
+        let lora_r = delta.rank;
+        let fused_r = base_r + lora_r;
+        // Require even combined rank for packed f16 pair words (u32).
+        let pad_r = usize::from(!fused_r.is_multiple_of(2));
+        let eff_r = fused_r + pad_r;
+
+        let mut l_fused = vec![f16::ZERO; rows * eff_r];
+        for r in 0..rows {
+            let dst = &mut l_fused[r * eff_r..(r + 1) * eff_r];
+            dst[..base_r].copy_from_slice(&result.l_f16[r * base_r..(r + 1) * base_r]);
+            for k in 0..lora_r {
+                let scaled = delta.l_f16[r * lora_r + k].to_f32() * delta.scale;
+                ensure!(scaled.is_finite(), "LoRA scaled L factor overflowed f32");
+                dst[base_r + k] = f16::from_f32(scaled);
+            }
+        }
+        let mut r_fused = vec![f16::ZERO; eff_r * cols];
+        r_fused[..base_r * cols].copy_from_slice(&result.r_f16);
+        r_fused[base_r * cols..fused_r * cols].copy_from_slice(&delta.r_f16);
+
+        let mut base = Self::from_svdquant_w4a4(dev, result, bias)?;
+        let pack_f16 = |vals: &[f16], out_dim: usize, in_dim: usize| -> Result<WeightMatrix> {
+            let (pairs, rem) = vals.as_chunks::<2>();
+            ensure!(rem.is_empty(), "SVDQuant+LoRA FP16 packing length mismatch");
+            let words: Vec<u32> = pairs
+                .iter()
+                .map(|pair| u32::from(pair[0].to_bits()) | (u32::from(pair[1].to_bits()) << 16))
+                .collect();
+            Ok(WeightMatrix::F16Packed {
+                buf: dev.create_u32(&words),
+                rows: out_dim,
+                cols: in_dim,
+            })
+        };
+        let low_rank_r = pack_f16(&r_fused, eff_r, cols)?;
+        let low_rank_l = pack_f16(&l_fused, rows, eff_r)?;
+        if let GpuLinearBacking::SvdQuantW4A4 {
+            low_rank_r: ref mut rr,
+            low_rank_l: ref mut ll,
+            rank: ref mut rk,
+            ..
+        } = base.backing
+        {
+            **rr = low_rank_r;
+            **ll = low_rank_l;
+            *rk = eff_r;
+        }
+        base.format = GpuWeightFormat::SvdQuantW4A4 { rank: eff_r };
+        Ok(base)
     }
 
     /// Upload per-row W8A8 INT8 weights (`I8` `[out_dim, in_dim]` + `F32` `row_scales` `[out_dim]`)

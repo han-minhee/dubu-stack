@@ -14,10 +14,10 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 
 use crate::models::diffusion::gpu_ops::{
-    GpuGemmScratch, GpuLinear, GpuWeightFormat, add_inplace_gpu, bidirectional_attention_gpu,
-    concat_rows_gpu, copy_gpu, read_gguf_f32_vec, read_safetensors_header, read_st_f32,
-    rms_norm_3d_rope_inplace_gpu, rms_norm_modulate_gpu, split_gate_up_swiglu_gpu, split_qkv_gpu,
-    upload_rope_coords_3d,
+    GpuGemmScratch, GpuLinear, GpuRadialSchedule, GpuWeightFormat, add_inplace_gpu,
+    bidirectional_attention_gpu, concat_rows_gpu, copy_gpu, radial_bidirectional_attention_gpu,
+    read_gguf_f32_vec, read_safetensors_header, read_st_f32, rms_norm_3d_rope_inplace_gpu,
+    rms_norm_modulate_gpu, split_gate_up_swiglu_gpu, split_qkv_gpu, upload_rope_coords_3d,
 };
 use crate::models::diffusion::minimax_h3::{MiniMaxH3ConditioningPlan, MiniMaxH3DitConfig};
 use crate::models::diffusion::minimax_h3_ops::{

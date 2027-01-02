@@ -441,3 +441,110 @@ fn gpu_linear_svdquant_w4a4_low_rank_branch_matches_reconstruction() {
         "SVDQuant W4A4 GpuLinear low-rank parity max_abs={diff}"
     );
 }
+
+#[test]
+fn svdquant_w4a4_with_lora_and_radial_gpu_parity() {
+    let Some(dev) = try_test_device() else {
+        return;
+    };
+    let dref = dev.as_ref();
+
+    // 1. SVDQuant W4A4 + LoRA zero-requant fusion parity
+    let rows = 32usize;
+    let cols = 64usize;
+    let rank = 16usize;
+    let lora_r = 3usize; // odd LoRA rank exercises even-pair padding!
+    let w: Vec<f32> = (0..rows * cols)
+        .map(|i| (((i * 11 + 5) % 41) as f32 - 20.0) * 0.015)
+        .collect();
+    let result =
+        dubu_core::core::media_quant::quantize_svdquant_w4a4(&w, rows, cols, rank).unwrap();
+    let l_lora: Vec<half::f16> = (0..rows * lora_r)
+        .map(|i| half::f16::from_f32(((i as f32) * 0.19).sin() * 0.1))
+        .collect();
+    let r_lora: Vec<half::f16> = (0..lora_r * cols)
+        .map(|i| half::f16::from_f32(((i as f32) * 0.11).cos() * 0.1))
+        .collect();
+    let lora = dubu_core::core::media_quant::SvdQuantLoraDelta::new(
+        rows, cols, lora_r, l_lora, r_lora, 0.5,
+    )
+    .unwrap();
+    let recon =
+        dubu_core::core::media_quant::reconstruct_svdquant_w4a4_with_lora(&result, Some(&lora))
+            .unwrap();
+    let lin = GpuLinear::from_svdquant_w4a4_with_lora(dref, &result, Some(&lora), None).unwrap();
+    assert_eq!(lin.format, GpuWeightFormat::SvdQuantW4A4 { rank: 20 });
+    let batch = 4usize;
+    let x: Vec<f32> = (0..batch * cols)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+        .collect();
+    let mut scratch = GpuGemmScratch::new(dref, batch, cols, rows);
+    scratch.preallocate_svd_scratch(dref, batch, 20, rows);
+    let x_gpu = dref.create_f32(&x);
+    let out_gpu = dref.empty_f32(batch * rows);
+    lin.forward(dref, &x_gpu, &out_gpu, &scratch, batch);
+    let got = dref.read_f32(&out_gpu).unwrap();
+    let mut max_err = 0.0f32;
+    for b in 0..batch {
+        for r in 0..rows {
+            let mut acc = 0.0f64;
+            for c in 0..cols {
+                acc += f64::from(x[b * cols + c]) * f64::from(recon[r * cols + c]);
+            }
+            max_err = max_err.max((acc as f32 - got[b * rows + r]).abs());
+        }
+    }
+    assert!(
+        max_err < 5e-2,
+        "SVDQuant W4A4 + LoRA parity max_abs={max_err}"
+    );
+
+    // 2. Sparse Radial Attention GPU vs CPU parity
+    use crate::models::diffusion::radial_attn::{
+        RadialAttnConfig, plan_radial_block_schedule, radial_bidirectional_attention_cpu,
+    };
+    let rcfg = RadialAttnConfig::new(8, 16)
+        .with_block_size(16)
+        .with_local_window_blocks(1)
+        .with_num_bands(2)
+        .with_protect_first_frame(true);
+    let sched = plan_radial_block_schedule(&rcfg).unwrap();
+    assert!(sched.density < 1.0, "expected sparse schedule for 8 frames");
+    let gpu_sched = GpuRadialSchedule::from_schedule(dref, &sched).unwrap();
+    let prefix = 4usize;
+    let seq = prefix + sched.total_tokens;
+    let n_heads = 2usize;
+    let n_kv = 1usize;
+    let hd = 8usize;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let q: Vec<f32> = (0..seq * n_heads * hd)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+        .collect();
+    let k: Vec<f32> = (0..seq * n_kv * hd)
+        .map(|i| ((i as f32) * 0.19).cos() * 0.4)
+        .collect();
+    let v: Vec<f32> = (0..seq * n_kv * hd)
+        .map(|i| ((i as f32) * 0.29).sin() * 0.5)
+        .collect();
+    let ref_out = radial_bidirectional_attention_cpu(
+        &q, &k, &v, seq, seq, prefix, n_heads, n_kv, hd, scale, &sched,
+    )
+    .unwrap();
+    let qg = dref.create_f32(&q);
+    let kg = dref.create_f32(&k);
+    let vg = dref.create_f32(&v);
+    let og = dref.empty_f32(seq * n_heads * hd);
+    radial_bidirectional_attention_gpu(
+        dref, &qg, &kg, &vg, &og, seq, seq, prefix, n_heads, n_kv, hd, scale, &gpu_sched,
+    );
+    let got_rad = dref.read_f32(&og).unwrap();
+    let rad_diff = ref_out
+        .iter()
+        .zip(got_rad.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        rad_diff < 1e-4,
+        "sparse radial GPU vs CPU parity max_abs={rad_diff}"
+    );
+}

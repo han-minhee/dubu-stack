@@ -245,4 +245,31 @@ impl GroovaFlowHead {
         }
         x
     }
+
+    /// Run Euler CFM ODE integration with APG and opt-in TaylorSeer finite-difference
+    /// residual forecasting (auto-disabled for `<= 4` steps).
+    pub fn sample_patch_with_taylorseer(
+        &self,
+        init_noise: &[f32],
+        cond: &[f32],
+        steps: usize,
+        apg: ApgConfig,
+        taylor_cfg: crate::models::diffusion::teacache::TaylorSeerConfig,
+    ) -> (
+        Vec<f32>,
+        crate::models::diffusion::teacache::TaylorSeerStats,
+    ) {
+        use crate::models::diffusion::teacache::{
+            TaylorSeerStats, TeaCacheHostState, resolve_taylorseer_cache,
+        };
+        let n_steps = steps.max(1);
+        let (enabled, resolved, tc_cfg) = resolve_taylorseer_cache(taylor_cfg, n_steps);
+        if !enabled {
+            let out = self.sample_patch(init_noise, cond, n_steps, apg, None);
+            return (out, TaylorSeerStats::auto_disabled(n_steps));
+        }
+        let mut tc = TeaCacheHostState::new_with_taylorseer(tc_cfg, resolved);
+        let out = self.sample_patch(init_noise, cond, n_steps, apg, Some(&mut tc));
+        (out, tc.taylor_stats())
+    }
 }

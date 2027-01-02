@@ -32,7 +32,7 @@ pub mod teacache;
 
 pub use radial_attn::{
     RadialAttnConfig, RadialAttnMask, RadialAttnSparseMask, RadialBlockSchedule, RadialBlockSpan,
-    plan_radial_block_schedule,
+    plan_radial_block_schedule, radial_bidirectional_attention_cpu,
 };
 
 use anyhow::{Result, ensure};
