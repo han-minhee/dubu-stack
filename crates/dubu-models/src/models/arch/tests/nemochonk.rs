@@ -761,3 +761,114 @@ pub(super) fn nemochonk_flash_features_and_gguf_tp2_parity() {
         );
     }
 }
+
+#[test]
+fn nemochonk_pp2_gdp_on_stage1_matches_single_node() {
+    use dubu_dist::dist::inproc::create_inproc_world;
+    use dubu_dist::dist::{CommBackend, ParallelMode, WireDType};
+    use std::sync::Arc;
+
+    let (_tmp, gguf) = build_synthetic_nemochonk_gguf("nemochonk_pp2_gdp", 0x95B0_2027);
+    let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+    let vocab = cfg.vocab_size;
+    let dev = Device::init(BackendPreference::Auto).unwrap();
+    let opts = LoadOptions {
+        repack_soa: true,
+        ..Default::default()
+    };
+
+    let model = TransformerModel::from_gguf(dev.clone(), &gguf, &opts).unwrap();
+    let kv_cfg = cfg
+        .kv_cache_config_dist(&dev.profile, 64, KvDType::Q8, None)
+        .unwrap();
+    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+    let mut seq = kv.new_sequence(&dev);
+    let mut scratch = ExecutionScratch::new(&dev, &cfg, 16);
+
+    let prompt = [1u32, 3, 5, 7];
+    let decode_toks = [4u32, 9u32];
+    let mut ref_outs = Vec::with_capacity(1 + decode_toks.len());
+    model
+        .forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scratch)
+        .unwrap();
+    ref_outs.push(model.read_logits(&scratch).unwrap()[..vocab].to_vec());
+    for (step, &tok) in decode_toks.iter().enumerate() {
+        model
+            .forward_logits_gpu(&[tok], &mut kv, &mut seq, prompt.len() + step, &mut scratch)
+            .unwrap();
+        ref_outs.push(model.read_logits(&scratch).unwrap()[..vocab].to_vec());
+    }
+
+    // Split [1, 2] puts GDP layer 1 (with ssm_a/ssm_dt_b/ssm_norm) on PP stage 1.
+    let comms = create_inproc_world(2, WireDType::F32);
+    let mut stage1_outs = Vec::new();
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..2)
+            .map(|r| {
+                let comm: Arc<dyn CommBackend> = comms[r].clone();
+                let dev = dev.clone();
+                let gguf = &gguf;
+                let opts = &opts;
+                sc.spawn(move || {
+                    let split = [1usize, 2usize];
+                    let m = TransformerModel::from_gguf_dist(
+                        dev.clone(),
+                        gguf,
+                        opts,
+                        Some((comm, ParallelMode::PipelineParallel, Some(split.to_vec()))),
+                    )
+                    .unwrap();
+                    let d = m.dist.as_ref().unwrap();
+                    assert!(d.is_pp());
+                    let kv_cfg = m
+                        .config
+                        .kv_cache_config_dist(&dev.profile, 64, KvDType::Q8, Some(d))
+                        .unwrap();
+                    let mut kv = PagedKvCache::new(&dev, kv_cfg).unwrap();
+                    let mut seq = kv.new_sequence(&dev);
+                    let mut scr = ExecutionScratch::new(&dev, &m.config, 16);
+                    let mut outs = Vec::with_capacity(1 + decode_toks.len());
+                    m.forward_logits_gpu(&prompt, &mut kv, &mut seq, 0, &mut scr)
+                        .unwrap();
+                    if r == 1 {
+                        outs.push(m.read_logits(&scr).unwrap()[..vocab].to_vec());
+                    }
+                    for (step, &tok) in decode_toks.iter().enumerate() {
+                        m.forward_logits_gpu(
+                            &[tok],
+                            &mut kv,
+                            &mut seq,
+                            prompt.len() + step,
+                            &mut scr,
+                        )
+                        .unwrap();
+                        if r == 1 {
+                            outs.push(m.read_logits(&scr).unwrap()[..vocab].to_vec());
+                        }
+                    }
+                    outs
+                })
+            })
+            .collect();
+        for (r, h) in handles.into_iter().enumerate() {
+            let outs = h.join().unwrap();
+            if r == 1 {
+                stage1_outs = outs;
+            }
+        }
+    });
+
+    for (i, (got, expected)) in stage1_outs.iter().zip(ref_outs.iter()).enumerate() {
+        assert_eq!(
+            argmax(got),
+            argmax(expected),
+            "nemochonk PP2 vs single-node argmax step {i}"
+        );
+        assert_logits_close(
+            &format!("nemochonk PP2 vs single-node step {i}"),
+            got,
+            expected,
+            1e-3,
+        );
+    }
+}

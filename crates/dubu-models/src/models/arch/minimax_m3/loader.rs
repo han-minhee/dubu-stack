@@ -267,8 +267,8 @@ pub fn load_minimax_m3_weights(
         .map(|d| d.layer_range.clone())
         .unwrap_or(0..cfg.n_layers);
     let is_tp = dist.is_some_and(|d| d.is_tp());
-    let tp_rank = dist.map_or(0, |d| d.rank());
-    let tp_ws = dist.map_or(1, |d| d.world_size());
+    let tp_rank = dist.filter(|d| d.is_tp()).map_or(0, |d| d.rank());
+    let tp_ws = dist.filter(|d| d.is_tp()).map_or(1, |d| d.world_size());
 
     let mut layers = Vec::with_capacity(layer_range.len());
     for l in layer_range {
