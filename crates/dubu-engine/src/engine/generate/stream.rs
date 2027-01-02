@@ -1135,10 +1135,9 @@ impl Engine {
                     allreduce_calls: comm_stats.allreduce_calls,
                     kv_compactions,
                     kv_tokens_evicted,
-                    kv_compression_ratio: kv_compress_session.as_ref().map(|s| {
-                        s.compression_ratio()
-                            .unwrap_or_else(|| s.estimated_ratio(prompt_len + generated.len()))
-                    }),
+                    kv_compression_ratio: kv_compress_session
+                        .as_ref()
+                        .and_then(|s| s.compression_ratio()),
                     npu: Some(self.npu.stats()),
                 },
             ))

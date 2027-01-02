@@ -14,6 +14,7 @@ use dubu_core::sched::{HybridSpecController, HybridSpecStepPlan};
 #[derive(Debug)]
 pub struct HybridSpecDrafter {
     controller: HybridSpecController,
+    sam_config: SuffixAutomatonConfig,
     ingested_len: usize,
 }
 
@@ -29,10 +30,11 @@ impl HybridSpecDrafter {
         Self {
             controller: HybridSpecController::new(
                 dubu_core::sched::speculative_hybrid::VerifyCostModel::default(),
-                cfg,
+                cfg.clone(),
                 (4, 8, 8),
                 8,
             ),
+            sam_config: cfg,
             ingested_len: 0,
         }
     }
@@ -40,8 +42,9 @@ impl HybridSpecDrafter {
     /// Incrementally feed any newly observed tokens into the SAM.
     pub fn sync_history(&mut self, all_tokens: &[u32]) {
         if all_tokens.len() < self.ingested_len {
-            // Sequence reset / rolled back past ingested cursor: rebuild from scratch.
-            self.controller.drafter.reset_gate();
+            // Sequence reset / rolled back past ingested cursor: rebuild the automaton
+            // so stale states/transitions from the discarded branch cannot leak drafts.
+            self.controller.drafter = IncrementalSuffixAutomaton::new(self.sam_config.clone());
             self.ingested_len = 0;
         }
         if self.ingested_len < all_tokens.len() {
@@ -132,5 +135,18 @@ mod tests {
         assert!(drafter.propose(&[], 4).is_none());
         assert!(drafter.propose(&[7], 4).is_none());
         assert!(drafter.propose(&[7, 8, 9], 0).is_none());
+    }
+
+    #[test]
+    fn hybrid_spec_drafter_rollback_rebuilds_clean_sam() {
+        let mut drafter = HybridSpecDrafter::new(4);
+        let discarded = [10u32, 20, 30, 40, 50, 60];
+        drafter.sync_history(&discarded);
+        assert_eq!(drafter.raw_sam().history_len(), discarded.len());
+
+        // Shorter context triggers a full SAM rebuild, not just a gate reset.
+        let fresh = [10u32, 20, 30];
+        assert!(drafter.propose(&fresh, 4).is_none());
+        assert_eq!(drafter.raw_sam().history_len(), fresh.len());
     }
 }
