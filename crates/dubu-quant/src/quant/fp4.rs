@@ -640,4 +640,26 @@ mod tests {
         assert_eq!(f32_to_e8m0_round(0.5), 126);
         assert_eq!(f32_to_e8m0_round(0.0), 0);
     }
+
+    #[test]
+    fn fp4_dtypes_align_with_builtin_quant_codec_registry() {
+        use dubu_core::core::{QuantFormatTier, builtin_quant_codecs};
+
+        let registry = builtin_quant_codecs();
+        for (codec_name, dtype) in [("mxfp4", DType::MXFP4), ("nvfp4", DType::NVFP4)] {
+            let codec = registry
+                .get(codec_name)
+                .unwrap_or_else(|| panic!("missing builtin codec '{codec_name}'"));
+            assert_eq!(dtype.quant_tier(), QuantFormatTier::Experimental);
+            assert_eq!(codec.tier, dtype.quant_tier());
+            assert_eq!(codec.block_size, dtype.block_size());
+            assert!(
+                (codec.bits_per_weight - dtype.bits_per_weight() as f32).abs() < 1e-6,
+                "{codec_name} bpw mismatch: registry={} vs dtype={}",
+                codec.bits_per_weight,
+                dtype.bits_per_weight()
+            );
+            assert!(!codec.media_compatible);
+        }
+    }
 }

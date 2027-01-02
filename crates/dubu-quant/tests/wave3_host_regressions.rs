@@ -18,8 +18,11 @@ use dubu_kv::kv::{
     KV_MANIFEST_FILENAME, KV_STORE_FILENAME, KvCacheConfig, KvDType, KvManifest, KvPersistOptions,
     KvSsdSpillOptions, PagedKvCache,
 };
+#[cfg(feature = "model-gemma4")]
+use dubu_models::models::LoadOptions;
+#[cfg(feature = "model-gemma4")]
 use dubu_models::models::arch::gemma4::load_gemma4_weights;
-use dubu_models::models::{FrontierConfig, LoadOptions, ModelArch, ModelConfig};
+use dubu_models::models::{FrontierConfig, ModelArch, ModelConfig};
 use dubu_quant::quant::build_model_budget_plan;
 use dubu_tokenizer::tokenizer::{ChatMessage, StreamingDecoder, Tokenizer, TokenizerError};
 
@@ -671,6 +674,7 @@ fn gemma4_shared_kv_gguf_metadata_invariants() {
     assert!(!gguf.tensors.contains_key("blk.1.attn_k_norm.weight"));
 }
 
+#[cfg(feature = "model-gemma4")]
 #[test]
 #[ignore = "requires dubu `cpu` feature runtime"]
 fn gemma4_loader_shared_kv_layers_skip_kv_weights_and_k_norm() {
