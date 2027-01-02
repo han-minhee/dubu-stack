@@ -11,6 +11,32 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+fn read_u32_le(buf: &[u8], off: usize, what: &str) -> Result<u32> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| CoreError::CacheError(format!("{what} offset overflow")))?;
+    let bytes = buf
+        .get(off..end)
+        .ok_or_else(|| CoreError::CacheError(format!("{what} truncated")))?;
+    let arr: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| CoreError::CacheError(format!("{what} truncated")))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(buf: &[u8], off: usize, what: &str) -> Result<u64> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| CoreError::CacheError(format!("{what} offset overflow")))?;
+    let bytes = buf
+        .get(off..end)
+        .ok_or_else(|| CoreError::CacheError(format!("{what} truncated")))?;
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| CoreError::CacheError(format!("{what} truncated")))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
 /// File-backed byte region for one plane of a `.dubu` tensor.
 #[derive(Debug, Clone)]
 pub struct ShardPlaneRegion {
@@ -79,26 +105,14 @@ impl ShardFile {
         if &mmap[0..4] != DUBU_MAGIC {
             return Err(CoreError::CacheError("invalid dubu magic".into()));
         }
-        let version = u32::from_le_bytes(
-            mmap[PREAMBLE_VERSION_OFFSET..PREAMBLE_VERSION_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
+        let version = read_u32_le(&mmap, PREAMBLE_VERSION_OFFSET, ".dubu version")?;
         if version != 0 && version != DUBU_FORMAT_VERSION {
             return Err(CoreError::CacheError(format!(
                 "unsupported .dubu version {version} (expected 0 or {DUBU_FORMAT_VERSION})"
             )));
         }
-        let header_offset_u64 = u64::from_le_bytes(
-            mmap[PREAMBLE_HEADER_OFF..PREAMBLE_HEADER_OFF + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let header_len_u64 = u64::from_le_bytes(
-            mmap[PREAMBLE_HEADER_LEN..PREAMBLE_HEADER_LEN + 8]
-                .try_into()
-                .unwrap(),
-        );
+        let header_offset_u64 = read_u64_le(&mmap, PREAMBLE_HEADER_OFF, ".dubu header offset")?;
+        let header_len_u64 = read_u64_le(&mmap, PREAMBLE_HEADER_LEN, ".dubu header length")?;
         const MAX_SHARD_HEADER_BYTES: u64 = 64 * 1024 * 1024;
         if header_len_u64 > MAX_SHARD_HEADER_BYTES {
             return Err(CoreError::CacheError(format!(

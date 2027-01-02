@@ -211,7 +211,9 @@ pub(super) fn split_pre_tokens(text: &str) -> Vec<&str> {
         }
 
         let mut chars = rest.char_indices();
-        let (_, c0) = chars.next().unwrap();
+        let Some((_, c0)) = chars.next() else {
+            break;
+        };
         let c0_len = c0.len_utf8();
 
         // 2. [^\r\n\p{L}\p{N}]?\p{L}+
@@ -321,10 +323,12 @@ pub(super) fn split_pre_tokens(text: &str) -> Vec<&str> {
                 continue;
             }
             let hit_non_ws = ws_end < rest.len();
-            if hit_non_ws && rest[..ws_end].chars().count() >= 2 {
+            if hit_non_ws
+                && rest[..ws_end].chars().count() >= 2
+                && let Some(last_ch) = rest[..ws_end].chars().next_back()
+            {
                 // Leave the final single whitespace char to attach to the next word/punct.
-                let last_ch_len = rest[..ws_end].chars().next_back().unwrap().len_utf8();
-                let emit_end = ws_end - last_ch_len;
+                let emit_end = ws_end - last_ch.len_utf8();
                 chunks.push(&text[i..i + emit_end]);
                 i += emit_end;
                 continue;

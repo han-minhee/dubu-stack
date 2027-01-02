@@ -133,7 +133,15 @@ impl HessianArchive {
                 "invalid Hessian archive: bad DUBUHES1 magic".into(),
             ));
         }
-        let header_off = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let header_off_bytes: [u8; 8] = bytes
+            .get(8..16)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                CoreError::CacheError("invalid Hessian archive: truncated header offset".into())
+            })?;
+        let header_off = usize::try_from(u64::from_le_bytes(header_off_bytes)).map_err(|_| {
+            CoreError::CacheError("invalid Hessian archive: header offset overflow".into())
+        })?;
         if header_off < 16 || header_off > bytes.len() {
             return Err(CoreError::CacheError(
                 "invalid Hessian archive: header offset out of range".into(),

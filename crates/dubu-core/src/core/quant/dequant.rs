@@ -23,9 +23,19 @@ fn dequantize_iq_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
             }
             continue;
         }
-        for (group, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-            let start = 66 + 4 * group;
-            let meta = u32::from_le_bytes(block[start..start + 4].try_into().unwrap());
+        let meta_chunks = block
+            .get(66..98)
+            .ok_or_else(|| CoreError::ShapeMismatch(format!("invalid {dtype:?} block length")))?
+            .as_chunks::<4>()
+            .0;
+        for (group, (values, &meta_bytes)) in out
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .zip(meta_chunks.iter())
+            .enumerate()
+        {
+            let meta = u32::from_le_bytes(meta_bytes);
             let scale = d * (0.25 + 0.5 * (meta >> 28) as f32);
             for (i, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 // Seven explicit signs plus a parity bit for the last element.

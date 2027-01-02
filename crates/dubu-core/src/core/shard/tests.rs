@@ -428,3 +428,47 @@ fn future_min_reader_version_fails_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shard_open_rejects_truncated_preamble_and_header() {
+    let dir = std::env::temp_dir().join(format!("dubu_shard_trunc_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Truncated before PREAMBLE_BYTES.
+    let short_path = dir.join("short.dubu");
+    std::fs::write(&short_path, b"DUBU\x01\x00\x00\x00").unwrap();
+    assert!(matches!(
+        ShardFile::open(&short_path),
+        Err(CoreError::CacheError(_))
+    ));
+
+    // Full preamble claiming a header that extends past EOF.
+    let trunc_hdr_path = dir.join("trunc_hdr.dubu");
+    let mut bytes = vec![0u8; PREAMBLE_BYTES];
+    bytes[0..4].copy_from_slice(DUBU_MAGIC);
+    bytes[PREAMBLE_VERSION_OFFSET..PREAMBLE_VERSION_OFFSET + 4]
+        .copy_from_slice(&DUBU_FORMAT_VERSION.to_le_bytes());
+    bytes[PREAMBLE_HEADER_OFF..PREAMBLE_HEADER_OFF + 8]
+        .copy_from_slice(&(PREAMBLE_BYTES as u64).to_le_bytes());
+    bytes[PREAMBLE_HEADER_LEN..PREAMBLE_HEADER_LEN + 8].copy_from_slice(&128u64.to_le_bytes());
+    std::fs::write(&trunc_hdr_path, &bytes).unwrap();
+    assert!(matches!(
+        ShardFile::open(&trunc_hdr_path),
+        Err(CoreError::CacheError(_))
+    ));
+
+    // Full preamble with unsupported version.
+    let bad_ver_path = dir.join("bad_ver.dubu");
+    let mut bad_ver = vec![0u8; PREAMBLE_BYTES];
+    bad_ver[0..4].copy_from_slice(DUBU_MAGIC);
+    bad_ver[PREAMBLE_VERSION_OFFSET..PREAMBLE_VERSION_OFFSET + 4]
+        .copy_from_slice(&77u32.to_le_bytes());
+    std::fs::write(&bad_ver_path, &bad_ver).unwrap();
+    assert!(matches!(
+        ShardFile::open(&bad_ver_path),
+        Err(CoreError::CacheError(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -190,6 +190,33 @@ fn hessian_archive_roundtrip_and_auto_rotation() {
 }
 
 #[test]
+fn hessian_archive_load_rejects_truncated_and_bad_offset() {
+    let base = std::env::temp_dir().join(format!("dubu_hess_arch_trunc_{}", std::process::id()));
+    let short_path = base.with_extension("short.dubu-hes");
+    std::fs::write(&short_path, b"DUBUHES1\x00\x00\x00\x00").unwrap();
+    let short_err = HessianArchive::load(&short_path).unwrap_err();
+    let _ = std::fs::remove_file(&short_path);
+    assert!(matches!(short_err, CoreError::CacheError(_)));
+
+    let oob_path = base.with_extension("oob.dubu-hes");
+    let mut oob = Vec::from(*HESSIAN_ARCHIVE_MAGIC);
+    oob.extend_from_slice(&999u64.to_le_bytes());
+    std::fs::write(&oob_path, &oob).unwrap();
+    let oob_err = HessianArchive::load(&oob_path).unwrap_err();
+    let _ = std::fs::remove_file(&oob_path);
+    assert!(matches!(oob_err, CoreError::CacheError(_)));
+
+    let trunc_hdr_path = base.with_extension("hdr.dubu-hes");
+    let mut trunc_hdr = Vec::from(*HESSIAN_ARCHIVE_MAGIC);
+    trunc_hdr.extend_from_slice(&16u64.to_le_bytes());
+    trunc_hdr.extend_from_slice(br#"{"version":1"#);
+    std::fs::write(&trunc_hdr_path, &trunc_hdr).unwrap();
+    let trunc_hdr_err = HessianArchive::load(&trunc_hdr_path).unwrap_err();
+    let _ = std::fs::remove_file(&trunc_hdr_path);
+    assert!(matches!(trunc_hdr_err, CoreError::CacheError(_)));
+}
+
+#[test]
 fn diag_fwht32_loss_and_grad_matches_dense_rotated_hessian() {
     let diag: Vec<f32> = (0..64)
         .map(|c| {
