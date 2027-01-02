@@ -1,5 +1,5 @@
 use super::*;
-use crate::dist::types::{TransportKind, WireDType};
+use crate::dist::types::TransportKind;
 use std::mem::{align_of, offset_of, size_of};
 use std::net::Ipv4Addr;
 
@@ -111,6 +111,7 @@ fn transport_kind_parses_windows_nd2_aliases() {
 #[cfg(not(target_os = "windows"))]
 #[test]
 fn non_windows_probe_and_connect_return_unsupported() {
+    use crate::dist::types::WireDType;
     let rep = probe_nd2();
     assert!(!rep.available);
     assert!(!rep.dll_loaded);
