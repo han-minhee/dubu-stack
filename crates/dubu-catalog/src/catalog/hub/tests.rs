@@ -714,6 +714,49 @@ fn explicit_hub_request_never_substitutes_the_builtin_starter() -> Result<()> {
 }
 
 #[test]
+fn alias_resolution_falls_back_to_bundled_models_when_remote_catalog_is_partial() -> Result<()> {
+    let body = serde_json::json!({
+        "schema": 2,
+        "entries": [{
+            "id": "remote-only",
+            "kind": "generation",
+            "source": "hf:example/remote-only",
+            "files": [{ "path": "remote-only.gguf" }]
+        }]
+    })
+    .to_string();
+    let (endpoint, _requests) = spawn_once_server(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    });
+    let tmp = tempfile::tempdir()?;
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let hub = HubConfig::from_env(Some("example/partial"), Some("main"), Some(&endpoint), None)?;
+    let opts = PullOptions::default();
+
+    let emb = download::resolve_alias_entry("qwen3-embedding-0.6b", &paths, &hub, &opts)?;
+    assert_eq!(emb.id, "qwen3-embedding-0.6b");
+    assert_eq!(emb.kind, "embedding");
+
+    // Subsequent calls reuse the cached partial remote catalog and must still resolve all bundled aliases.
+    for id in [
+        "qwen3-0.6b",
+        "qwen3-embedding-0.6b",
+        "qwen3-embedding-4b",
+        "qwen3-embedding-8b",
+        "gemma-4-31b-uncensored",
+        "ling-3-3-flash",
+    ] {
+        let resolved = download::resolve_alias_entry(id, &paths, &hub, &opts)?;
+        assert_eq!(resolved.id, id);
+    }
+    Ok(())
+}
+
+#[test]
 fn merge_catalog_entry_rejects_overflowing_totals() {
     let mut by_id = std::collections::BTreeMap::new();
     let valid = CatalogModelEntry {

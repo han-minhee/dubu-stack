@@ -186,7 +186,20 @@ pub(super) fn resolve_alias_entry(
         return Ok(found.clone());
     }
 
-    let available: Vec<String> = local_entries.into_iter().map(|e| e.id).collect();
+    let mut available: Vec<String> = local_entries.into_iter().map(|e| e.id).collect();
+    if opts.catalog_dir.is_none() {
+        let bundled = load_catalog_entries(None);
+        if let Some(found) = bundled.iter().find(|e| e.id == alias) {
+            return Ok(found.clone());
+        }
+        for entry in bundled {
+            if !available.iter().any(|id| id == &entry.id) {
+                available.push(entry.id);
+            }
+        }
+        available.sort();
+    }
+
     bail!(
         "unknown model alias '{alias}'. Known catalog models: {}. Or pass a Hugging Face repo directly: dubu pull owner/repo",
         available.join(", ")
