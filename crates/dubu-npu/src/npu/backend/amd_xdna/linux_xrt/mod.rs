@@ -7,7 +7,7 @@ use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "hip")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::npu::error::{NpuError, Result};
 

@@ -1,9 +1,14 @@
 use std::ffi::CString;
+#[cfg(feature = "hip")]
+use std::ffi::c_void;
 use std::path::Path;
 #[cfg(feature = "hip")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "hip")]
+use dubu_core::core::DType;
 
 use crate::npu::error::{NpuError, Result};
 
@@ -11,9 +16,9 @@ use super::super::{
     BFP16_ROUND_ROWS, bf16_to_f32, bfp16_w_bytes, bfp16_x_bytes, find_xdna_gemm_xclbin,
     find_xdna_xclbin_dir, find_xrt_bridge_lib, gen_bfp16_gemm_seq, pack_x_bfp16_from_f32,
 };
-#[cfg(feature = "hip")]
-use super::npu_profile_enabled;
 use super::{BoSlot, XrtBridgeFns, XrtExecState};
+#[cfg(feature = "hip")]
+use super::{PersistentOutlierStats, npu_profile_enabled};
 
 /// Real AMD XDNA 2 (`AIE2P`) `GemmExecutor` backed by XRT 2.21+ via dynamic `dlopen`
 /// of `libdubu_xrt_bridge.so` (zero hard link in `dubu`).
