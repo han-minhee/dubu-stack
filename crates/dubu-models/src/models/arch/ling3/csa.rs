@@ -120,7 +120,7 @@ pub(super) fn gpu_forward_ling3_csa(
     batch: usize,
     scratch: &mut ExecutionScratch,
     lora: Option<LoraRuntimeContext<'_>>,
-    mut scoped: Option<&mut ScopedRunControl<'_>>,
+    scoped: Option<&mut ScopedRunControl<'_>>,
 ) -> Result<()> {
     let l3 = &cfg.frontier.ling3;
     let h = cfg.hidden_size;
@@ -504,7 +504,7 @@ pub(super) fn gpu_forward_ling3_csa(
             h,
         );
     }
-    if let Some(sc) = scoped.as_deref_mut() {
+    if let Some(sc) = scoped {
         sc.record_last_row_io(dev, wo_key, &attn_out, local_nh * v_dim, o_out, h, batch)?;
     }
     Ok(())
