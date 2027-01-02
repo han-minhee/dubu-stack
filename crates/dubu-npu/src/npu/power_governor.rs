@@ -226,7 +226,10 @@ pub fn wait_until(deadline: Instant, caps: WaitPkgCaps) -> BackoffTier {
     backoff.wait_until(deadline)
 }
 
-fn wait_tier0(remaining: Duration, caps: WaitPkgCaps) {
+fn wait_tier0(
+    remaining: Duration,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] caps: WaitPkgCaps,
+) {
     #[cfg(target_arch = "x86_64")]
     {
         if caps.waitpkg && !remaining.is_zero() {

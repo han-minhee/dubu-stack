@@ -215,7 +215,7 @@ fn collect_gpu_checks() -> Vec<DepCheck> {
             } else {
                 DepStatus::Warn
             },
-            detail: has_dxc.map_or_else(
+            detail: has_dxc.as_ref().map_or_else(
                 || "dxcompiler.dll / dxil.dll not found (DX12 falls back to FXC SM 5.1)".to_owned(),
                 |p| format!("available at {}", p.display()),
             ),
@@ -232,7 +232,7 @@ fn collect_gpu_checks() -> Vec<DepCheck> {
             } else {
                 DepStatus::Warn
             },
-            detail: ndprov.map_or_else(
+            detail: ndprov.as_ref().map_or_else(
                 || "ndprov.dll not found (optional for USB4 P2P NDv2 RDMA)".to_owned(),
                 |p| format!("available at {}", p.display()),
             ),
