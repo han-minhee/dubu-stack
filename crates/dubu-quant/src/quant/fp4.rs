@@ -33,7 +33,7 @@ pub struct Fp4QuantStats {
 /// Encode a positive finite scale into OCP unsigned E4M3 (`UE4M3`, 0x00..=0x7E; 0x7F is NaN).
 #[inline]
 pub fn f32_to_ue4m3_round(scale: f32) -> u8 {
-    if !(scale > 0.0) || !scale.is_finite() {
+    if !scale.is_finite() || scale <= 0.0 {
         return 0;
     }
     // UE4M3 max finite value is 448.0 (exp=15, man=6 -> 0x7E).
@@ -42,9 +42,11 @@ pub fn f32_to_ue4m3_round(scale: f32) -> u8 {
     let mut best_err = f32::INFINITY;
     // Direct candidate bracket via log2, checking subnormal range cleanly when small.
     if clamped < 0.015625 {
-        // Subnormals: man * 2^-9
-        let m = (clamped * 512.0).round().clamp(0.0, 7.0) as u8;
-        return m;
+        // Subnormals: man * 2^-9; midpoint to smallest normal (0x08 = 0.015625) is 15/1024.
+        if clamped >= 0.014_648_437_5 {
+            return 0x08;
+        }
+        return (clamped * 512.0).round().clamp(0.0, 7.0) as u8;
     }
     let exp_unbiased = clamped.log2().floor() as i32;
     let base_exp = (exp_unbiased + 7).clamp(1, 15);
@@ -67,7 +69,7 @@ pub fn f32_to_ue4m3_round(scale: f32) -> u8 {
 /// Encode a positive finite scale into OCP E8M0 exponent byte (`2^(e - 127)`).
 #[inline]
 pub fn f32_to_e8m0_round(scale: f32) -> u8 {
-    if !(scale > 0.0) || !scale.is_finite() {
+    if !scale.is_finite() || scale <= 0.0 {
         return 0;
     }
     let e = scale.log2().round() as i32 + 127;
@@ -632,6 +634,7 @@ mod tests {
         assert_eq!(f32_to_ue4m3_round(-1.0), 0);
         assert_eq!(f32_to_ue4m3_round(f32::NAN), 0);
         assert_eq!(f32_to_ue4m3_round(1000.0), 0x7E);
+        assert_eq!(f32_to_ue4m3_round(0.015), 0x08);
         assert_eq!(f32_to_e8m0_round(1.0), 127);
         assert_eq!(f32_to_e8m0_round(2.0), 128);
         assert_eq!(f32_to_e8m0_round(0.5), 126);
