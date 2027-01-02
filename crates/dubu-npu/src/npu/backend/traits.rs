@@ -19,6 +19,12 @@ pub trait GemmExecutor: Send + Sync {
         false
     }
 
+    /// Returns `true` when this executor implements direct GPU-buffer execution via
+    /// [`Self::try_gemm_gpu_buffers`] / [`Self::try_gemm_gpu_buffers_ex`] (zero host round-trip).
+    fn supports_gpu_buffer_gemm(&self) -> bool {
+        false
+    }
+
     /// Optional zero-copy GPU-buffer fast path (`out = x * W_kn^T` directly from GPU memory without
     /// host `read_f32`/`create_f32` round-trips). Returns `Some(true)` on execution, `Some(false)`
     /// on safe decline/fallback to host path, or `None` when not supported by this backend.

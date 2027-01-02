@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use dubu_core::core::{
     DType, DeviceProfile, EnergyMeter, NpuBackendKind, NpuCalibration, NpuCapability, NpuMode,
-    NpuOffloadConfig, NpuPowerProfile, NpuRuntimeStats, sample_power_telemetry,
+    NpuOffloadConfig, NpuPowerProfile, NpuRuntimeStats, NpuZeroCopyKind, sample_power_telemetry,
 };
 use dubu_core::hal::{CompiledSubgraph, HalError, SubgraphRegistry};
 use dubu_core::ledger::{
@@ -438,6 +438,16 @@ impl NpuSession {
                 Err(next) => cur = next,
             }
         }
+    }
+
+    /// Returns `true` when the active backend both advertises zero-copy interop and implements
+    /// direct GPU-buffer execution (`try_gemm_gpu_buffers_ex`) without host activation round-trips.
+    pub fn supports_gpu_buffer_gemm(&self) -> bool {
+        self.capability.zero_copy != NpuZeroCopyKind::None
+            && self
+                .gemm_executor
+                .as_ref()
+                .is_some_and(|e| e.supports_gpu_buffer_gemm())
     }
 
     /// Returns `true` when prefill GEMM offload is enabled by mode, circuit breaker is closed,

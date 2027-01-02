@@ -18,6 +18,11 @@ impl GemmExecutor for AmdXrtGemmExecutor {
     }
 
     #[cfg(feature = "hip")]
+    fn supports_gpu_buffer_gemm(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "hip")]
     fn zero_copy_profile(&self) -> (u64, u64, u64, u64) {
         AmdXrtGemmExecutor::zero_copy_profile(self)
     }

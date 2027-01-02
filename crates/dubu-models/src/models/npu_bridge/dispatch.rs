@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use crate::models::scratch::WeightMatrix;
-use dubu_core::core::{DType, NpuZeroCopyKind};
+use dubu_core::core::{DType, NpuBackendKind, NpuCalibration, NpuMode};
 use dubu_kernels::kernels::{Device, GpuBuffer};
 use dubu_npu::npu::{NpuSession, ZeroCopyGemmStatus};
 
@@ -189,8 +189,8 @@ pub fn try_linear_m_split_gpu_npu(
     }
     let rows = weight.rows();
     let cols = weight.cols();
-    let zero_copy_capable = !(x_is_pre_fwht && weight.expects_fwht_input())
-        && session.capability.zero_copy != NpuZeroCopyKind::None;
+    let zero_copy_capable =
+        !(x_is_pre_fwht && weight.expects_fwht_input()) && session.supports_gpu_buffer_gemm();
     let split = if session.config.mode == dubu_core::core::NpuMode::Auto {
         session.plan_hetero_m_split(batch, rows, cols, zero_copy_capable)
     } else {
@@ -485,11 +485,20 @@ pub fn try_linear_npu(
     if !session.should_offload_prefill_gemm(check_dtype, batch, rows, cols) {
         return false;
     }
-    if session.config.mode != dubu_core::core::NpuMode::Prefill {
-        let cal = session.calibration_snapshot();
-        if cal.gpu_prefill_gflops > 0.0 && cal.npu_prefill_gflops < cal.gpu_prefill_gflops * 1.04 {
-            return false;
-        }
+    let cal = session.calibration_snapshot();
+    let zero_copy_exec =
+        !(x_is_pre_fwht && weight.expects_fwht_input()) && session.supports_gpu_buffer_gemm();
+    if !npu_solo_beats_gpu(
+        session.config.mode,
+        &cal,
+        zero_copy_exec,
+        session.capability.backend,
+        batch,
+        rows,
+        cols,
+        false,
+    ) {
+        return false;
     }
 
     if session.supports_f16_gemm() {
@@ -600,6 +609,59 @@ pub fn try_linear_npu(
     false
 }
 
+/// Estimate host/interconnect handoff latency (µs) for an NPU GEMM call.
+///
+/// Only backends that implement direct GPU-buffer execution (`supports_gpu_buffer_gemm()`)
+/// receive the low zero-copy estimate; host-staged backends (including CoreML `read_f32` ->
+/// `create_f32` paths whose internal `IOSurface` is not shared with Metal) pay base dispatch
+/// overhead plus activation I/O transfer cost.
+pub(super) fn estimated_npu_handoff_us(
+    zero_copy_exec: bool,
+    backend: NpuBackendKind,
+    cal: &NpuCalibration,
+    batch: usize,
+    cols: usize,
+    rows: usize,
+) -> f64 {
+    if zero_copy_exec {
+        return 20.0;
+    }
+    let base = if backend == NpuBackendKind::AppleCoreMl {
+        cal.handoff_overhead_us.max(600.0)
+    } else {
+        cal.handoff_overhead_us.max(0.0)
+    };
+    let io_mb = ((batch.saturating_mul(cols.saturating_add(rows)) * 4) as f64) / (1024.0 * 1024.0);
+    base + io_mb * 40.0
+}
+
+/// Returns `true` when solo NPU execution beats the GPU after accounting for handoff overhead
+/// (or when `mode == NpuMode::Prefill` explicitly forces NPU offload).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn npu_solo_beats_gpu(
+    mode: NpuMode,
+    cal: &NpuCalibration,
+    zero_copy_exec: bool,
+    backend: NpuBackendKind,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+    dual: bool,
+) -> bool {
+    if mode == NpuMode::Prefill || cal.gpu_prefill_gflops <= 0.0 {
+        return true;
+    }
+    if cal.npu_prefill_gflops <= 0.0 {
+        return false;
+    }
+    let flops = (if dual { 4.0 } else { 2.0 }) * (batch as f64) * (rows as f64) * (cols as f64);
+    let t_gpu_us = flops / (cal.gpu_prefill_gflops * 1.0e3);
+    let out_rows = if dual { rows.saturating_mul(2) } else { rows };
+    let handoff_us = estimated_npu_handoff_us(zero_copy_exec, backend, cal, batch, cols, out_rows);
+    let t_npu_us = flops / (cal.npu_prefill_gflops * 1.0e3) + handoff_us;
+    t_npu_us * 1.04 <= t_gpu_us
+}
+
 /// Dispatch a pair of linear projections (`w_a`, `w_b`) sharing input `x`:
 /// - When `npu` is active, `parallel_split` is enabled, and GPU is competitive (`gpu_gflops >= 0.30 * npu_gflops`),
 ///   execute `w_a` on GPU concurrently with `w_b` on NPU inside `std::thread::scope`.
@@ -638,8 +700,8 @@ pub fn linear_pair_gpu_npu(
         let cal = session.calibration_snapshot();
         // Predict overlap wall time vs sequential GPU-only so slow host round-trips
         // (e.g. non-zero-copy ANE/QNN on small prompts) never regress prefill throughput.
-        let can_zero_copy_pair = !(x_is_pre_fwht && w_b.expects_fwht_input())
-            && session.capability.zero_copy != NpuZeroCopyKind::None;
+        let can_zero_copy_pair =
+            !(x_is_pre_fwht && w_b.expects_fwht_input()) && session.supports_gpu_buffer_gemm();
         let flop_b = 2.0 * (batch as f64) * (w_b.rows() as f64) * (w_b.cols() as f64);
         let flop_a = 2.0 * (batch as f64) * (w_a.rows() as f64) * (w_a.cols() as f64);
         let t_gpu_pair_us = if cal.gpu_prefill_gflops > 0.0 {
@@ -648,12 +710,14 @@ pub fn linear_pair_gpu_npu(
             0.0
         };
         let t_npu_branch_us = if cal.npu_prefill_gflops > 0.0 {
-            let handoff_us = if can_zero_copy_pair {
-                20.0
-            } else {
-                let x_mb = ((batch * w_b.cols() * 4) as f64) / (1024.0 * 1024.0);
-                cal.handoff_overhead_us.max(0.0) + x_mb * 40.0
-            };
+            let handoff_us = estimated_npu_handoff_us(
+                can_zero_copy_pair,
+                session.capability.backend,
+                &cal,
+                batch,
+                w_b.cols(),
+                w_b.rows(),
+            );
             flop_b / (cal.npu_prefill_gflops * 1.0e3) + handoff_us
         } else {
             f64::INFINITY
@@ -679,7 +743,7 @@ pub fn linear_pair_gpu_npu(
         if gpu_competitive {
             if let Some(wb_kn) = get_cached_kn_f16(dev, session, w_b) {
                 let can_zero_copy = !(x_is_pre_fwht && w_b.expects_fwht_input());
-                if can_zero_copy && session.capability.zero_copy != NpuZeroCopyKind::None {
+                if can_zero_copy && session.supports_gpu_buffer_gemm() {
                     let _ = dev.sync();
                     enum BranchOutcome {
                         ZeroCopy,
@@ -789,9 +853,16 @@ pub fn linear_pair_gpu_npu(
                 }
             }
         } else if session.should_offload_prefill_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
-            && (session.config.mode == dubu_core::core::NpuMode::Prefill
-                || cal.gpu_prefill_gflops <= 0.0
-                || cal.npu_prefill_gflops >= cal.gpu_prefill_gflops * 1.04)
+            && npu_solo_beats_gpu(
+                session.config.mode,
+                &cal,
+                false,
+                session.capability.backend,
+                batch,
+                w_a.rows(),
+                w_a.cols(),
+                true,
+            )
             && w_a.rows() == w_b.rows()
             && w_a.cols() == w_b.cols()
             && w_a.expects_fwht_input() == w_b.expects_fwht_input()

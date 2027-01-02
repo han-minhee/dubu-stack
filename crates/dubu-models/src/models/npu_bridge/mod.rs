@@ -720,4 +720,69 @@ mod tests {
         assert!(got_ffn.iter().all(|v| v.is_finite()));
         assert_eq!(session.stats().fused_ffn_ops, 1);
     }
+
+    #[test]
+    fn ane_host_staged_handoff_gate_skips_small_shapes_keeps_large() {
+        use dubu_core::core::{NpuBackendKind, NpuCalibration};
+        let cal = NpuCalibration {
+            gpu_prefill_gflops: 2_122.0,
+            npu_prefill_gflops: 2_712.0,
+            handoff_overhead_us: 120.0,
+            concurrent_contention_eta: 0.85,
+            ..Default::default()
+        };
+        let backend = NpuBackendKind::AppleCoreMl;
+        // Measured mac01 Qwen3-4B host-staged shapes (M=80..128) must stay on GPU.
+        assert!(!dispatch::npu_solo_beats_gpu(
+            NpuMode::Hybrid,
+            &cal,
+            false,
+            backend,
+            128,
+            1024,
+            2560,
+            false,
+        ));
+        assert!(!dispatch::npu_solo_beats_gpu(
+            NpuMode::Hybrid,
+            &cal,
+            false,
+            backend,
+            80,
+            4096,
+            2560,
+            false,
+        ));
+        assert!(!dispatch::npu_solo_beats_gpu(
+            NpuMode::Hybrid,
+            &cal,
+            false,
+            backend,
+            128,
+            2560,
+            9728,
+            false,
+        ));
+        // Large dual FFN and 256x5376^2 shapes clear host-staging overhead and keep ANE offload.
+        assert!(dispatch::npu_solo_beats_gpu(
+            NpuMode::Hybrid,
+            &cal,
+            false,
+            backend,
+            128,
+            9728,
+            2560,
+            true,
+        ));
+        assert!(dispatch::npu_solo_beats_gpu(
+            NpuMode::Hybrid,
+            &cal,
+            false,
+            backend,
+            256,
+            5376,
+            5376,
+            false,
+        ));
+    }
 }
