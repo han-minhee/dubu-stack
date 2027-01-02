@@ -82,7 +82,7 @@ pub(super) enum ArRingSendView<'a> {
 /// 8 timeout_count, 16 last_seq, 24 last_elapsed_cycles, 32..64 reserved.
 #[repr(C, align(64))]
 #[allow(dead_code)]
-pub(super) struct TimeoutMailboxAbi {
+pub struct TimeoutMailboxAbi {
     status: AtomicU32,
     error_code: AtomicU32,
     timeout_count: AtomicU32,
@@ -221,9 +221,16 @@ impl Usb4Inner {
         };
         match &view {
             ArRingSendView::Shared { mr, offset } => {
-                // Honor DMA_BUF_IOCTL_SYNC write boundaries on shared/DMA-BUF MRs via
-                // `OwnedMr::write_bytes` instead of writing through a raw mutable pointer.
-                if nbytes <= 16 * 1024 {
+                // Only DMA-BUF-synced MRs require `OwnedMr::write_bytes` (DMA_BUF_IOCTL_SYNC).
+                // Regular memfd/shared MRs pack directly in-place with zero bounce copy.
+                if !mr.is_dmabuf_synced()
+                    && let Some(base) = mr.as_mut_ptr()
+                {
+                    // SAFETY: `op_lock` serializes TP2 AR staging; `view` eligibility verified
+                    // the payload range is in bounds and 16-byte aligned.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(*offset), nbytes) };
+                    pack_and_round_wire_floats_in_place(chunk, wire, dst);
+                } else if nbytes <= 16 * 1024 {
                     let mut staged = [0u8; 16 * 1024];
                     pack_and_round_wire_floats_in_place(chunk, wire, &mut staged[..nbytes]);
                     mr.write_bytes(*offset, &staged[..nbytes])
@@ -279,9 +286,9 @@ impl Usb4Inner {
         timeout: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
         if self.tp2_zero_copy_ar_mr_eligible(0, nbytes) {
-            Self::poll_send_and_recv_low_latency(p, timeout)
+            Self::poll_send_and_recv_low_latency_with_sentinel(p, timeout, self.ar_ring_mailbox())
         } else {
-            Self::poll_send_and_recv(p, timeout)
+            Self::poll_send_and_recv_with_sentinel(p, timeout, self.ar_ring_mailbox())
         }
     }
 
@@ -543,12 +550,21 @@ impl Usb4Inner {
         Self::poll_send_and_recv_inner(p, timeout, sentinel, resolve_spin_budget())
     }
 
+    pub(super) fn poll_send_and_recv_low_latency_with_sentinel(
+        p: &PeerRdma,
+        timeout: Duration,
+        sentinel: Option<&TimeoutMailboxAbi>,
+    ) -> Result<(WorkCompletion, WorkCompletion)> {
+        let spin_budget = resolve_spin_budget().min(FAST_AR_POLL_SPIN_BUDGET);
+        Self::poll_send_and_recv_inner(p, timeout, sentinel, spin_budget)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn poll_send_and_recv_low_latency(
         p: &PeerRdma,
         timeout: Duration,
     ) -> Result<(WorkCompletion, WorkCompletion)> {
-        let spin_budget = resolve_spin_budget().min(FAST_AR_POLL_SPIN_BUDGET);
-        Self::poll_send_and_recv_inner(p, timeout, None, spin_budget)
+        Self::poll_send_and_recv_low_latency_with_sentinel(p, timeout, None)
     }
 
     fn poll_send_and_recv_inner(

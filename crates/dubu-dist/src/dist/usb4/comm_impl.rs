@@ -85,7 +85,11 @@ impl CommBackend for Usb4Comm {
                             .map_err(map_rdma_err)?
                         }
                     }
-                    Usb4Inner::poll_send_and_recv_low_latency(p, Duration::from_secs(600))?;
+                    Usb4Inner::poll_send_and_recv_low_latency_with_sentinel(
+                        p,
+                        Duration::from_secs(600),
+                        self.inner.ar_ring_mailbox(),
+                    )?;
                 } else {
                     {
                         let smr = self.inner.send_mr_slice_mut(nbytes)?;
