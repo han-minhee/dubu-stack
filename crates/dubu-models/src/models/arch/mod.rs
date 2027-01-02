@@ -26,6 +26,7 @@ pub mod nemochonk;
 pub mod offload_table;
 #[cfg(feature = "model-qwen4")]
 pub mod qwen4;
+pub mod spec_tap;
 #[cfg(test)]
 mod tests;
 
@@ -101,8 +102,11 @@ pub use ops::split_interleaved_q_gate;
 pub use packed_moe::HostMoeLayout;
 pub use packed_moe::HostSpilledMoeProj;
 pub use packed_moe::PackedMoeProj;
+pub use packed_moe::PackedMoeSupertileRoute;
 pub use packed_moe::StagedGpuBuf;
 pub use packed_moe::StagedMoeProj;
+pub use packed_moe::SupertileMoeProjFormat;
+pub use packed_moe::select_packed_moe_supertile_route;
 
 pub use dist_ops::tp_allreduce_f32_inplace;
 pub use ffn::gpu_forward_packed_moe_exec;
