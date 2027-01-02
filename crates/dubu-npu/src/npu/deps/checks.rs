@@ -112,12 +112,25 @@ fn collect_gpu_checks() -> Vec<DepCheck> {
             (
                 "ROCm HIP runtime",
                 &[
+                    "libamdhip64.so.7",
                     "libamdhip64.so.6",
                     "libamdhip64.so",
                     "/opt/rocm/lib/libamdhip64.so",
+                    "/usr/lib64/libamdhip64.so.7",
                 ][..],
             ),
-            ("CUDA runtime", &["libcudart.so.12", "libcudart.so"][..]),
+            (
+                "ROCm HIPRTC compiler",
+                &[
+                    "libhiprtc.so",
+                    "/opt/rocm/lib/libhiprtc.so",
+                    "/usr/lib64/libhiprtc.so",
+                ][..],
+            ),
+            (
+                "CUDA runtime",
+                &["libcudart.so.13", "libcudart.so.12", "libcudart.so"][..],
+            ),
         ] {
             if let Some(lib) = linux_dlopen_any(candidates) {
                 checks.push(DepCheck {
@@ -128,6 +141,18 @@ fn collect_gpu_checks() -> Vec<DepCheck> {
                     hint: None,
                 });
             }
+        }
+        if let Ok(dlp) = std::env::var("HIP_DEVICE_LIB_PATH")
+            && !dlp.trim().is_empty()
+        {
+            let ok = Path::new(dlp.trim()).is_dir();
+            checks.push(DepCheck {
+                vendor: "amd".to_owned(),
+                name: "HIP_DEVICE_LIB_PATH".to_owned(),
+                status: if ok { DepStatus::Ok } else { DepStatus::Warn },
+                detail: dlp,
+                hint: (!ok).then(|| "Set HIP_DEVICE_LIB_PATH to ROCm bitcode directory".to_owned()),
+            });
         }
     }
     #[cfg(target_os = "macos")]
@@ -180,14 +205,193 @@ fn collect_gpu_checks() -> Vec<DepCheck> {
             },
             hint: None,
         });
+        let dxc_dir = managed_npu_runtime_root().join("dxc");
+        let has_dxc = find_windows_dll_pair("dxcompiler.dll", "dxil.dll", &dxc_dir);
+        checks.push(DepCheck {
+            vendor: "dxc".to_owned(),
+            name: "DirectX Shader Compiler (SM 6.x)".to_owned(),
+            status: if has_dxc.is_some() {
+                DepStatus::Ok
+            } else {
+                DepStatus::Warn
+            },
+            detail: has_dxc.map_or_else(
+                || "dxcompiler.dll / dxil.dll not found (DX12 falls back to FXC SM 5.1)".to_owned(),
+                |p| format!("available at {}", p.display()),
+            ),
+            hint: has_dxc
+                .is_none()
+                .then(|| "Run 'dubu deps install dxc'".to_owned()),
+        });
+        let ndprov = find_windows_ndprov();
+        checks.push(DepCheck {
+            vendor: "rdma".to_owned(),
+            name: "Windows USB4 RDMA (ndprov.dll)".to_owned(),
+            status: if ndprov.is_some() {
+                DepStatus::Ok
+            } else {
+                DepStatus::Warn
+            },
+            detail: ndprov.map_or_else(
+                || "ndprov.dll not found (optional for USB4 P2P NDv2 RDMA)".to_owned(),
+                |p| format!("available at {}", p.display()),
+            ),
+            hint: ndprov
+                .is_none()
+                .then(|| "Run 'dubu deps install rdma'".to_owned()),
+        });
+        for (vendor, name, dlls) in [
+            ("nvidia", "CUDA runtime", &["nvcuda.dll"][..]),
+            (
+                "amd",
+                "ROCm HIP runtime",
+                &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"][..],
+            ),
+        ] {
+            if let Some(found) = dlls.iter().find_map(|d| find_on_system_or_path(d)) {
+                checks.push(DepCheck {
+                    vendor: vendor.to_owned(),
+                    name: name.to_owned(),
+                    status: DepStatus::Ok,
+                    detail: format!("available at {}", found.display()),
+                    hint: None,
+                });
+            }
+        }
     }
     checks
+}
+
+#[cfg(target_os = "windows")]
+fn find_on_system_or_path(name: &str) -> Option<PathBuf> {
+    let sys = Path::new(r"C:\Windows\System32").join(name);
+    if sys.is_file() {
+        return Some(sys);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_dll_pair(a: &str, b: &str, managed_dir: &Path) -> Option<PathBuf> {
+    if managed_dir.join(a).is_file() && managed_dir.join(b).is_file() {
+        return Some(managed_dir.join(a));
+    }
+    let sys_a = Path::new(r"C:\Windows\System32").join(a);
+    let sys_b = Path::new(r"C:\Windows\System32").join(b);
+    if sys_a.is_file() && sys_b.is_file() {
+        return Some(sys_a);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(a).is_file() && dir.join(b).is_file() {
+            return Some(dir.join(a));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_ndprov() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("DUBU_NDPROV_PATH")
+        && !env_p.trim().is_empty()
+    {
+        let p = PathBuf::from(env_p.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let managed = managed_npu_runtime_root().join("rdma").join("ndprov.dll");
+    if managed.is_file() {
+        return Some(managed);
+    }
+    let default_tools = PathBuf::from(r"C:\Tools\windows-usb4-rdma\ndprov.dll");
+    if default_tools.is_file() {
+        return Some(default_tools);
+    }
+    find_on_system_or_path("ndprov.dll")
+}
+
+/// Pure helper returning boot-parameter guidance when runtime `ttm.pages_limit` exceeds
+/// the active `amdgpu` `mem_info_gtt_total` window by more than 1 GiB.
+pub fn evaluate_ttm_gtt_mismatch(pages_limit: u64, gtt_total_bytes: u64) -> Option<String> {
+    if pages_limit == 0 || gtt_total_bytes == 0 {
+        return None;
+    }
+    let requested_bytes = pages_limit.saturating_mul(4096);
+    if requested_bytes <= gtt_total_bytes.saturating_add(1024 * 1024 * 1024) {
+        return None;
+    }
+    let gtt_mib = requested_bytes / (1024 * 1024);
+    Some(format!(
+        "ttm.pages_limit={pages_limit} (~{gtt_mib} MiB) exceeds active amdgpu mem_info_gtt_total ({} MiB); add kernel cmdline args: amdgpu.gttsize={gtt_mib} ttm.pages_limit={pages_limit}",
+        gtt_total_bytes / (1024 * 1024)
+    ))
 }
 
 fn collect_host_checks() -> Vec<DepCheck> {
     let mut checks = Vec::new();
     #[cfg(target_os = "linux")]
     {
+        let has_rdmad = command_exists("usb4-rdmad");
+        let has_tb_cfg = Path::new("/sys/kernel/config/thunderbolt/stream").is_dir();
+        if has_rdmad || has_tb_cfg {
+            let busy_poll =
+                fs::read_to_string("/sys/module/thunderbolt_stream/parameters/busy_poll")
+                    .ok()
+                    .map(|s| s.trim().to_owned());
+            let bp_note = busy_poll
+                .as_deref()
+                .map(|v| format!(", busy_poll={v}"))
+                .unwrap_or_default();
+            checks.push(DepCheck {
+                vendor: "rdma".to_owned(),
+                name: "USB4 RDMA (usb4-rdmad)".to_owned(),
+                status: if has_rdmad && has_tb_cfg {
+                    DepStatus::Ok
+                } else {
+                    DepStatus::Warn
+                },
+                detail: format!("usb4-rdmad={has_rdmad}, configfs_stream={has_tb_cfg}{bp_note}"),
+                hint: (!has_tb_cfg).then(|| {
+                    "Mount configfs / load thunderbolt_stream kernel module for USB4 RDMA"
+                        .to_owned()
+                }),
+            });
+        }
+        if let Ok(raw_pages) = fs::read_to_string("/sys/module/ttm/parameters/pages_limit")
+            && let Ok(pages_limit) = raw_pages.trim().parse::<u64>()
+        {
+            let mut max_gtt = 0u64;
+            if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+                for e in entries.filter_map(|e| e.ok()) {
+                    let name = e.file_name();
+                    if !name.to_string_lossy().starts_with("card") {
+                        continue;
+                    }
+                    if let Ok(raw_gtt) =
+                        fs::read_to_string(e.path().join("device/mem_info_gtt_total"))
+                        && let Ok(gtt) = raw_gtt.trim().parse::<u64>()
+                    {
+                        max_gtt = max_gtt.max(gtt);
+                    }
+                }
+            }
+            if let Some(warn) = evaluate_ttm_gtt_mismatch(pages_limit, max_gtt) {
+                checks.push(DepCheck {
+                    vendor: "amd".to_owned(),
+                    name: "AMDGPU GTT / TTM pages_limit".to_owned(),
+                    status: DepStatus::Warn,
+                    detail: warn,
+                    hint: Some(
+                        "Apply amdgpu.gttsize and ttm.pages_limit on the kernel command line and reboot"
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
         let mut rl = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,

@@ -188,3 +188,188 @@ fn auto_deps_allowed_is_false_under_unit_tests_and_memlock_runs() {
     assert_eq!(parsed, report);
     assert_eq!(parsed.media_checks.len(), 1);
 }
+
+#[test]
+fn pinned_stack_artifacts_cover_npu_dxc_and_rdma_with_valid_digests() {
+    let arts = pinned_stack_artifacts();
+    assert_eq!(arts.len(), 8);
+    for art in &arts {
+        validate_manifest_artifact(art).expect("builtin artifact must validate");
+    }
+    let dxc_x64 = arts
+        .iter()
+        .find(|a| a.name == "dxc-1.10.2611-win-x64")
+        .expect("dxc x64");
+    assert_eq!(dxc_x64.kind, DependencyKind::Dxc);
+    assert_eq!(
+        dxc_x64.sha256,
+        "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113"
+    );
+    let rdma_x64 = arts
+        .iter()
+        .find(|a| a.name == "windows-usb4-rdma-0.1.1-win-x64")
+        .expect("rdma x64");
+    assert_eq!(rdma_x64.kind, DependencyKind::Rdma);
+    assert_eq!(
+        rdma_x64.sha256,
+        "894d295c458fa207d0685ef25f4ad5c94c4bc2a4695e29661153628b03610aa5"
+    );
+    let rdma_arm = arts
+        .iter()
+        .find(|a| a.name == "windows-usb4-rdma-0.1.1-win-arm64")
+        .expect("rdma arm64");
+    assert_eq!(
+        rdma_arm.sha256,
+        "d1bbd10d2deb64af9cf9027e9a549f3f6f1883a24ba2ee66a9f4ad27b84c3643"
+    );
+}
+
+#[test]
+fn manifest_validation_accepts_valid_and_rejects_bad_sha_and_traversal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let valid_path = tmp.path().join("valid.json");
+    let valid_manifest = StackDepsManifest {
+        artifacts: vec![StackRuntimeArtifact {
+            name: "future-accel-1.0-linux-x64".to_owned(),
+            kind: DependencyKind::Npu,
+            subdir: "future".to_owned(),
+            vendor: NpuVendor::None,
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            archive_kind: "tar.gz".to_owned(),
+            url: "https://example.invalid/future-accel.tar.gz".to_owned(),
+            sha256: "a".repeat(64),
+            min_bytes: 1024,
+            license: "Apache-2.0".to_owned(),
+            extract_members: vec!["lib/libfuture.so".to_owned()],
+            flatten: true,
+            marker_file: "libfuture.so".to_owned(),
+        }],
+    };
+    fs::write(
+        &valid_path,
+        serde_json::to_string_pretty(&valid_manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let loaded = load_stack_artifacts(Some(&valid_path)).expect("load valid manifest");
+    assert!(
+        loaded
+            .iter()
+            .any(|a| a.name == "future-accel-1.0-linux-x64")
+    );
+
+    let mut bad = valid_manifest.artifacts[0].clone();
+    bad.sha256 = "short".to_owned();
+    assert!(validate_manifest_artifact(&bad).is_err());
+
+    let mut trav = valid_manifest.artifacts[0].clone();
+    trav.extract_members = vec!["../escape.so".to_owned()];
+    assert!(validate_manifest_artifact(&trav).is_err());
+
+    let mut bad_subdir = valid_manifest.artifacts[0].clone();
+    bad_subdir.subdir = "../escape".to_owned();
+    assert!(validate_manifest_artifact(&bad_subdir).is_err());
+
+    assert_eq!(
+        normalize_zip_entry_path(r"bin\x64\dxcompiler.dll"),
+        "bin/x64/dxcompiler.dll"
+    );
+    assert!(validate_archive_member_path("C:/Windows/System32/evil.dll").is_err());
+    assert!(validate_archive_member_path("bin/x64/dxcompiler.dll").is_ok());
+}
+
+#[test]
+fn dependency_kind_filter_and_ttm_gtt_mismatch_helper() {
+    assert_eq!(DependencyKind::parse_filter("all").unwrap(), None);
+    assert_eq!(
+        DependencyKind::parse_filter("dxc").unwrap(),
+        Some(DependencyKind::Dxc)
+    );
+    assert_eq!(
+        DependencyKind::parse_filter("rdma").unwrap(),
+        Some(DependencyKind::Rdma)
+    );
+    assert_eq!(
+        DependencyKind::parse_filter("npu").unwrap(),
+        Some(DependencyKind::Npu)
+    );
+    assert!(DependencyKind::parse_filter("bogus").is_err());
+
+    // 28,835,840 pages (112,640 MiB) vs 61.34 GiB active GTT window.
+    let warn = evaluate_ttm_gtt_mismatch(28_835_840, 65_863_245_824).expect("should warn");
+    assert!(warn.contains("amdgpu.gttsize=112640"));
+    assert!(warn.contains("ttm.pages_limit=28835840"));
+    assert!(evaluate_ttm_gtt_mismatch(16_777_216, 68_719_476_736).is_none());
+}
+
+#[test]
+fn managed_runtime_env_activation_never_overrides_explicit_vars() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dxc = tmp.path().join("dxc");
+    let rdma = tmp.path().join("rdma");
+    fs::create_dir_all(&dxc).expect("mkdir dxc");
+    fs::create_dir_all(&rdma).expect("mkdir rdma");
+    fs::write(dxc.join("dxcompiler.dll"), b"dll").expect("write dxc");
+    fs::write(dxc.join("dxil.dll"), b"dll").expect("write dxil");
+    fs::write(rdma.join("ndprov.dll"), b"dll").expect("write ndprov");
+
+    let (path_update, kvs) =
+        super::stack::compute_managed_runtime_env_updates(tmp.path(), None, false, false);
+    assert!(path_update.is_some());
+    assert!(
+        kvs.iter()
+            .any(|(k, v)| *k == "WGPU_DX12_COMPILER" && v == "dxc")
+    );
+    assert!(kvs.iter().any(|(k, _)| *k == "DUBU_NDPROV_PATH"));
+
+    let (_, kvs_override) =
+        super::stack::compute_managed_runtime_env_updates(tmp.path(), None, true, true);
+    assert!(kvs_override.is_empty());
+}
+
+#[test]
+fn plan_verify_and_clean_stack_deps_respect_dry_run_and_filters() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let prev = std::env::var_os("DUBU_NPU_RUNTIME_DIR");
+    // SAFETY: isolated unit test restoring previous env value before returning.
+    unsafe { std::env::set_var("DUBU_NPU_RUNTIME_DIR", tmp.path()) };
+
+    let plan_all = plan_stack_deps(&StackDepsOptions {
+        dry_run: true,
+        ..Default::default()
+    })
+    .expect("plan all");
+    assert!(plan_all.dry_run);
+    let plan_dxc = plan_stack_deps(&StackDepsOptions {
+        filter: Some(DependencyKind::Dxc),
+        dry_run: true,
+        ..Default::default()
+    })
+    .expect("plan dxc");
+    assert!(
+        plan_dxc
+            .actions
+            .iter()
+            .all(|a| a.kind == DependencyKind::Dxc)
+    );
+
+    let verify = verify_stack_deps(None).expect("verify");
+    assert_eq!(verify.runtime_root, tmp.path());
+
+    let part_file = tmp.path().join("amd").join("stale.part");
+    fs::create_dir_all(part_file.parent().unwrap()).expect("mkdir amd");
+    fs::write(&part_file, b"partial-bytes").expect("write part");
+    let dry_clean = clean_stack_deps(true).expect("dry clean");
+    assert_eq!(dry_clean.removed.len(), 1);
+    assert_eq!(dry_clean.reclaimed_bytes, 13);
+    assert!(part_file.is_file());
+
+    let real_clean = clean_stack_deps(false).expect("real clean");
+    assert_eq!(real_clean.removed.len(), 1);
+    assert!(!part_file.exists());
+
+    match prev {
+        Some(v) => unsafe { std::env::set_var("DUBU_NPU_RUNTIME_DIR", v) },
+        None => unsafe { std::env::remove_var("DUBU_NPU_RUNTIME_DIR") },
+    }
+}

@@ -198,9 +198,139 @@ pub struct NpuFixReport {
     pub warnings: Vec<String>,
 }
 
+/// Category of managed or probed runtime dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyKind {
+    Gpu,
+    Dxc,
+    Npu,
+    Rdma,
+    Media,
+    Host,
+}
+
+impl DependencyKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Dxc => "dxc",
+            Self::Npu => "npu",
+            Self::Rdma => "rdma",
+            Self::Media => "media",
+            Self::Host => "host",
+        }
+    }
+
+    /// Parse a CLI filter (`"all"` -> `Ok(None)`).
+    pub fn parse_filter(raw: &str) -> std::result::Result<Option<Self>, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "" => Ok(None),
+            "gpu" => Ok(Some(Self::Gpu)),
+            "dxc" => Ok(Some(Self::Dxc)),
+            "npu" => Ok(Some(Self::Npu)),
+            "rdma" => Ok(Some(Self::Rdma)),
+            "media" => Ok(Some(Self::Media)),
+            "host" => Ok(Some(Self::Host)),
+            other => Err(format!(
+                "unsupported dependency kind '{other}' (expected all, gpu, dxc, npu, rdma, media, or host)"
+            )),
+        }
+    }
+}
+
+/// Owned, manifest-extensible SHA-256-verified runtime artifact descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackRuntimeArtifact {
+    pub name: String,
+    pub kind: DependencyKind,
+    pub subdir: String,
+    #[serde(default)]
+    pub vendor: NpuVendor,
+    pub os: String,
+    pub arch: String,
+    pub archive_kind: String,
+    pub url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub min_bytes: u64,
+    #[serde(default)]
+    pub license: String,
+    pub extract_members: Vec<String>,
+    #[serde(default = "default_flatten_true")]
+    pub flatten: bool,
+    pub marker_file: String,
+}
+
+fn default_flatten_true() -> bool {
+    true
+}
+
+/// Optional JSON manifest extending or overriding pinned artifacts without recompiling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepsManifest {
+    #[serde(default)]
+    pub artifacts: Vec<StackRuntimeArtifact>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StackDepsOptions {
+    pub filter: Option<DependencyKind>,
+    pub vendor: Option<NpuVendor>,
+    pub force: bool,
+    pub dry_run: bool,
+    pub mirror_base_url: Option<String>,
+    pub manifest_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepAction {
+    pub kind: DependencyKind,
+    pub vendor: String,
+    pub artifact: String,
+    pub target_dir: PathBuf,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepPlanReport {
+    pub runtime_root: PathBuf,
+    pub dry_run: bool,
+    pub actions: Vec<StackDepAction>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepVerifyEntry {
+    pub kind: DependencyKind,
+    pub artifact: String,
+    pub target_dir: PathBuf,
+    pub marker_file: String,
+    pub status: DepStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepVerifyReport {
+    pub runtime_root: PathBuf,
+    pub ok: bool,
+    pub entries: Vec<StackDepVerifyEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepCleanReport {
+    pub runtime_root: PathBuf,
+    pub dry_run: bool,
+    pub removed: Vec<PathBuf>,
+    pub reclaimed_bytes: u64,
+    pub managed_bytes: u64,
+}
+
 mod artifacts;
 mod checks;
 mod fix;
+mod stack;
 
 #[cfg(test)]
 mod tests;
@@ -208,3 +338,4 @@ mod tests;
 pub use artifacts::*;
 pub use checks::*;
 pub use fix::*;
+pub use stack::*;

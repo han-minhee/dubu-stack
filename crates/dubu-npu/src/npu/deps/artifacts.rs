@@ -52,6 +52,29 @@ pub fn managed_npu_runtime_root() -> PathBuf {
     std::env::temp_dir().join("dubu-npu-runtime")
 }
 
+/// Managed private directory for a named dependency subdir (`<root>/<subdir>`).
+/// Rejects path traversal or multi-segment names.
+pub fn managed_subdir_dir(subdir: &str) -> Result<PathBuf> {
+    validate_subdir_name(subdir)?;
+    Ok(managed_npu_runtime_root().join(subdir))
+}
+
+pub(super) fn validate_subdir_name(subdir: &str) -> Result<()> {
+    if subdir.is_empty()
+        || subdir.contains('/')
+        || subdir.contains('\\')
+        || subdir.contains('\0')
+        || subdir.contains(':')
+        || subdir == "."
+        || subdir == ".."
+    {
+        return Err(NpuError::RuntimeLoad(format!(
+            "unsafe managed runtime subdir name: '{subdir}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Managed private directory for a specific NPU vendor (`<root>/<vendor>`).
 pub fn managed_vendor_runtime_dir(vendor: NpuVendor) -> PathBuf {
     managed_npu_runtime_root().join(vendor_slug(vendor))
@@ -225,22 +248,42 @@ pub fn pinned_npu_artifacts() -> &'static [NpuRuntimeArtifact] {
     ]
 }
 
-pub(super) fn artifact_download_url(art: &NpuRuntimeArtifact, mirror: Option<&str>) -> String {
-    let mirror = mirror
+pub(super) fn resolve_mirror_base(mirror: Option<&str>) -> Option<String> {
+    mirror
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("DUBU_DEPS_MIRROR_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             std::env::var("DUBU_NPU_MIRROR_URL")
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
-        });
-    if let Some(base) = mirror {
-        let fname = art.url.rsplit('/').next().unwrap_or(art.name);
+        })
+}
+
+pub(super) fn artifact_url_with_mirror(url: &str, name: &str, mirror: Option<&str>) -> String {
+    if let Some(base) = resolve_mirror_base(mirror) {
+        let fname = url.rsplit('/').next().unwrap_or(name);
         return format!("{}/{}", base.trim_end_matches('/'), fname);
     }
-    art.url.to_owned()
+    url.to_owned()
+}
+
+pub(super) fn artifact_download_url(art: &NpuRuntimeArtifact, mirror: Option<&str>) -> String {
+    artifact_url_with_mirror(art.url, art.name, mirror)
+}
+
+/// Normalize Windows-style backslash separators inside zip archive listings (`bin\x64\dxil.dll`
+/// -> `bin/x64/dxil.dll`). Callers must still pass the normalized string to
+/// [`validate_archive_member_path`] before matching or extracting.
+pub fn normalize_zip_entry_path(entry: &str) -> String {
+    entry.replace('\\', "/")
 }
 
 /// Validate that an archive member path contains no traversal (`..`), root prefix, or backslash tricks.
@@ -248,6 +291,12 @@ pub fn validate_archive_member_path(member: &str) -> Result<()> {
     if member.is_empty() || member.contains('\\') || member.contains('\0') {
         return Err(NpuError::RuntimeLoad(format!(
             "unsafe archive member path: '{member}'"
+        )));
+    }
+    let bytes = member.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(NpuError::RuntimeLoad(format!(
+            "drive-prefixed archive member path rejected: '{member}'"
         )));
     }
     let p = Path::new(member);
@@ -396,23 +445,28 @@ fn extract_subset_with_unzip(
     let listing = String::from_utf8_lossy(&list_out.stdout);
     let mut matched = Vec::new();
     for line in listing.lines() {
-        let entry = line.trim().trim_start_matches("./");
+        let raw_entry = line.trim();
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let norm = normalize_zip_entry_path(raw_entry);
+        let entry = norm.trim_start_matches("./");
         if entry.is_empty() {
             continue;
         }
         if validate_archive_member_path(entry).is_err() {
             return Err(NpuError::RuntimeLoad(format!(
-                "refusing zip archive containing unsafe entry '{entry}'"
+                "refusing zip archive containing unsafe entry '{raw_entry}'"
             )));
         }
+        let entry_fname = entry.rsplit('/').next();
         if members.iter().any(|want| {
+            let want_fname = want.rsplit('/').next();
             entry == *want
                 || entry.ends_with(&format!("/{want}"))
-                || (flatten
-                    && Path::new(entry).file_name() == Path::new(want).file_name()
-                    && entry.contains('/'))
+                || (flatten && entry_fname == want_fname && entry.contains('/'))
         }) {
-            matched.push(line.trim().to_owned());
+            matched.push(raw_entry.to_owned());
         }
     }
     if matched.is_empty() {
@@ -434,12 +488,14 @@ fn extract_subset_with_unzip(
     }
     cmd.arg(archive).arg("-d").arg(&staging);
     for m in &matched {
-        cmd.arg(m);
+        // Info-ZIP treats single `\` as an escape char when matching member patterns.
+        cmd.arg(m.replace('\\', "\\\\"));
     }
     let status = cmd
         .status()
         .map_err(|e| NpuError::RuntimeLoad(format!("unzip extract failed: {e}")))?;
-    if !status.success() {
+    // Info-ZIP returns exit code 1 for benign warnings (e.g. Windows backslash separators).
+    if !status.success() && status.code() != Some(1) {
         let _ = fs::remove_dir_all(&staging);
         return Err(NpuError::RuntimeLoad(format!(
             "unzip extraction failed with status {status}"
@@ -447,13 +503,14 @@ fn extract_subset_with_unzip(
     }
     let mut moved = 0usize;
     for entry_rel in &matched {
+        let norm_rel = normalize_zip_entry_path(entry_rel);
         let src = if flatten {
-            match Path::new(entry_rel).file_name() {
-                Some(n) => staging.join(n),
-                None => continue,
+            match norm_rel.rsplit('/').next() {
+                Some(n) if !n.is_empty() => staging.join(n),
+                _ => continue,
             }
         } else {
-            staging.join(entry_rel)
+            staging.join(&norm_rel)
         };
         if !src.is_file() {
             continue;
@@ -464,7 +521,7 @@ fn extract_subset_with_unzip(
                 None => continue,
             }
         } else {
-            dest_dir.join(entry_rel)
+            dest_dir.join(&norm_rel)
         };
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
@@ -476,6 +533,12 @@ fn extract_subset_with_unzip(
         moved += 1;
     }
     let _ = fs::remove_dir_all(&staging);
+    if moved == 0 {
+        return Err(NpuError::RuntimeLoad(format!(
+            "unzip extracted 0 expected runtime files from {}",
+            archive.display()
+        )));
+    }
     Ok(moved)
 }
 
@@ -513,24 +576,29 @@ fn try_extract_subset_with_tool(
     let listing = String::from_utf8_lossy(&list_out.stdout);
     let mut matched = Vec::new();
     for line in listing.lines() {
-        let entry = line.trim().trim_start_matches("./");
+        let raw_entry = line.trim();
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let norm = normalize_zip_entry_path(raw_entry);
+        let entry = norm.trim_start_matches("./");
         if entry.is_empty() {
             continue;
         }
         if validate_archive_member_path(entry).is_err() {
             let _ = fs::remove_dir_all(&staging);
             return Err(NpuError::RuntimeLoad(format!(
-                "refusing archive containing unsafe entry '{entry}'"
+                "refusing archive containing unsafe entry '{raw_entry}'"
             )));
         }
+        let entry_fname = entry.rsplit('/').next();
         if members.iter().any(|want| {
+            let want_fname = want.rsplit('/').next();
             entry == *want
                 || entry.ends_with(&format!("/{want}"))
-                || (flatten
-                    && Path::new(entry).file_name() == Path::new(want).file_name()
-                    && entry.contains('/'))
+                || (flatten && entry_fname == want_fname && entry.contains('/'))
         }) {
-            matched.push(line.trim().to_owned());
+            matched.push(raw_entry.to_owned());
         }
     }
     if matched.is_empty() {
@@ -558,17 +626,18 @@ fn try_extract_subset_with_tool(
 
     let mut moved = 0usize;
     for entry_rel in &matched {
-        let src = staging.join(entry_rel);
+        let norm_rel = normalize_zip_entry_path(entry_rel);
+        let src = staging.join(&norm_rel);
         if !src.is_file() {
             continue;
         }
         let dst = if flatten {
-            match src.file_name() {
-                Some(name) => dest_dir.join(name),
-                None => continue,
+            match norm_rel.rsplit('/').next() {
+                Some(name) if !name.is_empty() => dest_dir.join(name),
+                _ => continue,
             }
         } else {
-            dest_dir.join(entry_rel)
+            dest_dir.join(&norm_rel)
         };
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
