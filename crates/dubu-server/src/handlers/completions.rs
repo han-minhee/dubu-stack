@@ -17,6 +17,7 @@ use super::{
     StreamOptions, reserve_kv_pages_async, send_sse_error_and_done, spawn_generation_stream,
 };
 use crate::compact::{ReceiverStream, epoch_secs};
+use crate::error::openai_error;
 use crate::metrics::{build_timings_json, push_json_str};
 use crate::parsing::{
     StopParam, apply_stop_strings, find_stop_match, safe_char_split, validate_stops,
@@ -208,11 +209,7 @@ pub(crate) async fn openai_completions(
             state.metrics_registry.record_model_failure(&model_id);
             let msg = e.to_string();
             let status = state.note_error("POST /v1/completions", &msg);
-            (
-                status,
-                Json(json!({"error": {"message": msg, "type": "server_error"}})),
-            )
-                .into_response()
+            openai_error(status, "server_error", "generation_failed", msg)
         }
     }
 }

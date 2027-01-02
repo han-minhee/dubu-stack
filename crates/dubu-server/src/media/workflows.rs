@@ -97,7 +97,7 @@ pub fn canonical_digest(value: &Value) -> String {
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Number(n) => out.push_str(&n.to_string()),
             Value::String(s) => {
-                out.push_str(&serde_json::to_string(s).expect("string JSON serialization"));
+                crate::metrics::push_json_str(out, s);
             }
             Value::Array(arr) => {
                 out.push('[');
@@ -117,7 +117,7 @@ pub fn canonical_digest(value: &Value) -> String {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push_str(&serde_json::to_string(k).expect("key JSON serialization"));
+                    crate::metrics::push_json_str(out, k);
                     out.push(':');
                     write_canonical(v, out);
                 }

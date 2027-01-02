@@ -3,6 +3,7 @@
 pub use dubu_catalog::catalog::profile::{Cache, Model};
 #[cfg(target_os = "linux")]
 pub use dubu_core::core::host::linux::{device_group, render_path};
+#[cfg(feature = "media")]
 pub use dubu_core::core::media_lock::{
     DEFAULT_LOCK_PATH, LockedArtifact, LockedFile, LoraSpec, ModelLock, ModelLockEntry, is_hex64,
     load_lock,

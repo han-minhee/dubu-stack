@@ -606,9 +606,14 @@ pub(crate) fn validate_response_format(
                 ));
             };
             let name = js.get("name").and_then(Value::as_str).unwrap_or("response");
+            let strict = js.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let strict_note = if strict {
+                " Include all required fields and omit any properties not declared in the schema."
+            } else {
+                ""
+            };
             Ok(Some(format!(
-                "Respond ONLY with valid JSON conforming strictly to schema \"{name}\": {}",
-                schema
+                "Respond ONLY with valid JSON conforming strictly to schema \"{name}\": {schema}.{strict_note}"
             )))
         }
         other => Err((

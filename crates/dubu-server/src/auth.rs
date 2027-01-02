@@ -56,6 +56,18 @@ fn realtime_subprotocol_matches(headers: &HeaderMap, expected_raw_key: &[u8]) ->
     false
 }
 
+fn x_api_key_matches(headers: &HeaderMap, expected_raw_key: &[u8]) -> bool {
+    let mut values = headers.get_all("x-api-key").iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    values.next().is_none() && bool::from(expected_raw_key.ct_eq(first.as_bytes()))
+}
+
+fn is_anthropic_path(path: &str) -> bool {
+    path == "/v1/messages" || path == "/v1/messages/count_tokens"
+}
+
 pub(crate) async fn api_auth_middleware(
     State(state): State<Arc<ServerState>>,
     req: Request,
@@ -71,9 +83,17 @@ pub(crate) async fn api_auth_middleware(
     let headers = req.headers();
     let path = req.uri().path();
     let ok = bearer_matches(headers, expected_bearer.as_bytes())
+        || (is_anthropic_path(path) && x_api_key_matches(headers, expected.as_bytes()))
         || (path == "/v1/realtime" && realtime_subprotocol_matches(headers, expected.as_bytes()));
     if ok {
         return next.run(req).await;
+    }
+    if is_anthropic_path(path) {
+        return crate::error::anthropic_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid or missing API key",
+        );
     }
     openai_error(
         StatusCode::UNAUTHORIZED,

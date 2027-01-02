@@ -76,20 +76,30 @@ async fn auth_and_admin_loopback_enforced() -> Result<()> {
         .await?;
     assert_eq!(x_api_key_models.status(), 401);
 
-    // Bearer token works on /v1/models; removed /v1/messages route returns 404.
+    // Bearer token works on /v1/models; /v1/messages accepts x-api-key and returns Anthropic envelope.
     let ok_models = client
         .get(format!("{base}/v1/models"))
         .bearer_auth(API_KEY)
         .send()
         .await?;
     assert_eq!(ok_models.status(), 200);
-    let removed_msg = client
+    let unauth_msg = client
         .post(format!("{base}/v1/messages"))
-        .bearer_auth(API_KEY)
         .json(&json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await?;
-    assert_eq!(removed_msg.status(), 404);
+    assert_eq!(unauth_msg.status(), 401);
+    let unauth_msg_body: Value = unauth_msg.json().await?;
+    assert_eq!(unauth_msg_body["type"], "error");
+    assert_eq!(unauth_msg_body["error"]["type"], "authentication_error");
+    let x_api_key_msg = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", API_KEY)
+        .json(&json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await?;
+    assert_eq!(x_api_key_msg.status(), 503);
+    assert_eq!(x_api_key_msg.json::<Value>().await?["type"], "error");
 
     // /admin/v1/* enforces admin_key and redacts secret file paths.
     assert_eq!(

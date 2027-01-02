@@ -292,11 +292,7 @@ pub(crate) async fn chat_completions(
             state.metrics_registry.record_model_failure(&model_id);
             let msg = e.to_string();
             let status = state.note_error("POST /v1/chat/completions", &msg);
-            (
-                status,
-                Json(json!({"error": {"message": msg, "type": "server_error"}})),
-            )
-                .into_response()
+            openai_error(status, "server_error", "generation_failed", msg)
         }
     }
 }

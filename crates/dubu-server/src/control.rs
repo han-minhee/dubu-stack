@@ -5,8 +5,11 @@ use std::sync::atomic::Ordering;
 
 use crate::serving::{LoraDtype, LoraExecMode};
 use anyhow::{Result, ensure};
+#[cfg(feature = "media")]
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+#[cfg(feature = "media")]
+use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -49,12 +52,20 @@ async fn root_info_handler() -> impl IntoResponse {
             "status": "ok",
             "mode": "headless",
             "endpoints": [
+                "/v1/openapi.json",
                 "/v1/models",
                 "/v1/chat/completions",
                 "/v1/responses",
                 "/v1/completions",
                 "/v1/embeddings",
+                "/v1/messages",
+                "/v1/messages/count_tokens",
                 "/v1/realtime",
+                "/api/version",
+                "/api/tags",
+                "/api/show",
+                "/v1/media/models",
+                "/v1/media/workflows",
                 "/v1/media/jobs",
                 "/healthz",
                 "/readyz",
@@ -89,6 +100,14 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         )
         .route("/v1/completions", post(openai_completions))
         .route("/v1/embeddings", post(embeddings))
+        .route("/v1/messages", post(crate::anthropic::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(crate::anthropic::count_tokens),
+        )
+        .route("/api/version", get(crate::ollama::ollama_version))
+        .route("/api/tags", get(crate::ollama::ollama_tags))
+        .route("/api/show", post(crate::ollama::ollama_show))
         .route("/tokenize", post(tokenize_handler))
         .route("/v1/tokenize", post(tokenize_handler))
         .route("/detokenize", post(detokenize_handler))
@@ -104,9 +123,12 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/v1/3d/generations", post(media_proxy_handler))
         .route("/v1/videos/generations", post(media_proxy_handler))
         .route("/v1/audio/speech", post(media_proxy_handler))
+        .route("/v1/audio/music", post(media_proxy_handler))
         .route("/v1/audio/transcriptions", post(media_proxy_handler))
         .route("/v1/audio/translations", post(media_proxy_handler))
         .route("/v1/audio/voices", get(media_proxy_handler))
+        .route("/v1/media/models", get(media_proxy_handler))
+        .route("/v1/media/workflows", get(media_proxy_handler))
         .route(
             "/v1/media/jobs",
             get(media_proxy_handler).post(media_proxy_handler),
@@ -157,9 +179,14 @@ pub(crate) fn routes(state: Arc<ServerState>, admin: bool) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/props", get(props_handler))
         .route("/slots", get(slots_handler))
+        .route("/v1/openapi.json", get(crate::openapi::openapi_spec))
         .merge(v1_routes)
         .merge(if admin { admin_routes } else { Router::new() });
     app.layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            crate::cors::cors_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             request_observability_middleware,

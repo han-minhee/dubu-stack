@@ -55,14 +55,44 @@ impl ServerState {
                     .engine
                     .as_ref()
                     .map_or(s.spec.max_context_len, |engine| engine.max_context_len());
+                let arch = s
+                    .engine
+                    .as_ref()
+                    .map(|e| format!("{:?}", e.model.config.arch).to_ascii_lowercase());
+                let quant = s
+                    .engine
+                    .as_ref()
+                    .map(|e| format!("{:?}", e.model.quant_tier()).to_ascii_lowercase());
+                let kv_dtype = s
+                    .engine
+                    .as_ref()
+                    .map_or(s.spec.kv_dtype, |e| e.kv_dtype());
+                let capabilities: Vec<&'static str> = match s.spec.role {
+                    ModelRole::Generation => vec![
+                        "chat",
+                        "completions",
+                        "tools",
+                        "reasoning",
+                        "json_schema",
+                        "prefix_cache",
+                        "compaction",
+                        "anthropic_messages",
+                    ],
+                    ModelRole::Embedding => vec!["embeddings"],
+                    ModelRole::Live => vec!["realtime", "live"],
+                };
                 json!({
                     "id": s.spec.id,
                     "object": "model",
                     "created": s.created_at,
                     "owned_by": "dubu",
                     "role": s.spec.role,
+                    "arch": arch,
+                    "quant": quant,
+                    "kv_dtype": kv_dtype,
                     "max_model_len": context,
                     "context_length": context,
+                    "capabilities": capabilities,
                     "supports_prefix_cache": true,
                     "supports_compaction": true,
                     "supports_tools": true,

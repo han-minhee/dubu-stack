@@ -323,6 +323,23 @@ pub async fn handle_with_state(
         )
             .into_response(),
         (Method::GET, "/v1/media/health") => Json(service.health().await).into_response(),
+        (Method::GET, "/v1/media/models") => (
+            StatusCode::OK,
+            Json(json!({
+                "object": "list",
+                "comfy_quant_schema_version": 1,
+                "supported_comfy_quant_formats": [
+                    "int8_tensorwise",
+                    "float8_e4m3fn",
+                    "svdquant_w4a4"
+                ],
+                "data": service.models_status(),
+            })),
+        )
+            .into_response(),
+        (Method::GET, "/v1/media/workflows") => {
+            (StatusCode::OK, Json(service.workflows_status())).into_response()
+        }
         (Method::GET, "/v1/media/loras") => {
             (StatusCode::OK, Json(service.loras_status())).into_response()
         }

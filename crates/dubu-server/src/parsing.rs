@@ -327,7 +327,7 @@ pub(crate) fn validate_stops(stops: &[String]) -> std::result::Result<(), HttpEr
         return Err((
             StatusCode::BAD_REQUEST,
             Json(
-                json!({"error": {"message": format!("too many stop sequences (max {MAX_STOP_STRINGS})"), "type": "invalid_request_error"}}),
+                json!({"error": {"message": format!("too many stop sequences (max {MAX_STOP_STRINGS})"), "type": "invalid_request_error", "code": "invalid_stop"}}),
             ),
         ));
     }
@@ -335,7 +335,7 @@ pub(crate) fn validate_stops(stops: &[String]) -> std::result::Result<(), HttpEr
         return Err((
             StatusCode::BAD_REQUEST,
             Json(
-                json!({"error": {"message": format!("stop sequence exceeds max length {MAX_STOP_LEN} bytes"), "type": "invalid_request_error"}}),
+                json!({"error": {"message": format!("stop sequence exceeds max length {MAX_STOP_LEN} bytes"), "type": "invalid_request_error", "code": "invalid_stop"}}),
             ),
         ));
     }
@@ -492,6 +492,7 @@ impl SseStreamParser {
     }
 
     /// Push newly decoded text, returning `(reasoning_delta, content_delta, hit_stop)`.
+    #[cfg(any(test, feature = "realtime"))]
     pub(crate) fn push(&mut self, piece: &str, finished: bool) -> (String, String, bool) {
         let step = self.push_step(piece, finished);
         (step.reasoning, step.content, step.hit_stop)

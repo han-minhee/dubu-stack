@@ -250,9 +250,15 @@ impl MediaService {
                 &config.lock_path,
                 serde_json::to_vec(&assets["models.json"])?,
             )?;
-            for (key, val) in assets.as_object().unwrap() {
+            let obj = assets
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("embedded media-defaults.json must be an object"))?;
+            for (key, val) in obj {
                 if key.starts_with("workflows/") {
-                    std::fs::write(dir.path().join(key), val.as_str().unwrap())?;
+                    let text = val.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("embedded workflow '{key}' must be a JSON string")
+                    })?;
+                    std::fs::write(dir.path().join(key), text)?;
                 }
             }
             Some(Arc::new(dir))
@@ -428,6 +434,18 @@ impl MediaService {
                     .iter()
                     .all(|f| self.artifact_present(&f.target, f.size));
                 let disabled = self.config.disabled_models.contains(id);
+                let speed_quant = self
+                    .speed_quants
+                    .as_deref()
+                    .and_then(|sq| sq.models.get(id))
+                    .map(|sq| {
+                        json!({
+                            "unet_format": sq.unet.as_ref().map(|u| u.format.as_str()),
+                            "text_encoder_format": sq.text_encoder.as_ref().map(|t| t.format.as_str()),
+                            "fast_steps": sq.fast_steps,
+                            "comfy_quant_schema_version": 1,
+                        })
+                    });
                 json!({
                     "id": id,
                     "object": "model",
@@ -437,9 +455,59 @@ impl MediaService {
                     "ready": ready && !disabled,
                     "disabled": disabled,
                     "revision": entry.revision,
+                    "comfy_quant_schema_version": 1,
+                    "speed_quant": speed_quant,
                 })
             })
             .collect()
+    }
+
+    /// List available ComfyUI workflow templates aligned with `comfy_quant` schema v1.
+    pub fn workflows_status(&self) -> Value {
+        let mut items = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.config.workflows_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+                    continue;
+                };
+                let id = file.strip_suffix(".json").unwrap_or(file);
+                let Ok(raw) = std::fs::read(&path) else {
+                    continue;
+                };
+                let sha256 = crate::media::workflows::sha256_bytes(&raw);
+                let node_count = serde_json::from_slice::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("prompt")
+                            .and_then(Value::as_object)
+                            .or_else(|| v.as_object())
+                            .map(|m| m.len())
+                    })
+                    .unwrap_or(0);
+                items.push(json!({
+                    "id": id,
+                    "file": file,
+                    "sha256": sha256,
+                    "node_count": node_count,
+                    "comfy_quant_schema_version": 1,
+                    "supported_comfy_quant_formats": [
+                        "int8_tensorwise",
+                        "float8_e4m3fn",
+                        "svdquant_w4a4"
+                    ],
+                }));
+            }
+        }
+        json!({
+            "object": "list",
+            "comfy_quant_schema_version": 1,
+            "data": items,
+        })
     }
 
     pub fn voices_status(&self) -> Value {

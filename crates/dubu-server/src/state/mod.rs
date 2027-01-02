@@ -208,16 +208,12 @@ pub(crate) enum GenerationCallError {
 }
 
 pub(crate) fn timeout_error_response() -> Response {
-    (
+    crate::error::openai_error(
         StatusCode::GATEWAY_TIMEOUT,
-        Json(json!({
-            "error": {
-                "message": "request timed out",
-                "type": "timeout_error",
-            }
-        })),
+        "timeout_error",
+        "request_timeout",
+        "request timed out",
     )
-        .into_response()
 }
 
 pub(super) async fn run_generation_with_timeout<F>(
@@ -432,7 +428,7 @@ pub(crate) fn validate_sampling_params(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(
-                json!({"error": {"message": "temperature must be a finite number >= 0", "type": "invalid_request_error"}}),
+                json!({"error": {"message": "temperature must be a finite number >= 0", "type": "invalid_request_error", "code": "invalid_temperature"}}),
             ),
         ));
     }
@@ -440,7 +436,7 @@ pub(crate) fn validate_sampling_params(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(
-                json!({"error": {"message": "top_p must be a finite number in [0, 1]", "type": "invalid_request_error"}}),
+                json!({"error": {"message": "top_p must be a finite number in [0, 1]", "type": "invalid_request_error", "code": "invalid_top_p"}}),
             ),
         ));
     }
@@ -1462,6 +1458,7 @@ mod tests {
             allreduce_calls: 0,
             kv_compactions: 0,
             kv_tokens_evicted: 0,
+            kv_compression_ratio: None,
             npu: None,
         }
     }

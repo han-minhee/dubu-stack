@@ -538,7 +538,10 @@ impl TextEncoderPinCache {
         worker_idx: usize,
     ) -> bool {
         let key = Self::prompt_cache_key(model_id, prompt, negative);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.pinned_worker.insert(model_id.to_owned(), worker_idx);
         if let Some((_, prev_worker)) = g.entries.get(&key)
             && *prev_worker == worker_idx
@@ -563,14 +566,17 @@ impl TextEncoderPinCache {
     pub fn preferred_worker(&self, model_id: &str) -> Option<usize> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pinned_worker
             .get(model_id)
             .copied()
     }
 
     pub fn stats(&self) -> TextEncoderCacheStats {
-        let g = self.inner.lock().unwrap();
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         TextEncoderCacheStats {
             pinned_encoders: g.pinned_worker.len(),
             cached_prompts: g.entries.len(),

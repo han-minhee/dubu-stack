@@ -434,7 +434,14 @@ async fn infer(
                     .insert(rid.to_owned(), node.origin.clone());
             }
             drop(permit);
-            return response.body(Body::from(bytes)).expect("validated headers");
+            return response.body(Body::from(bytes)).unwrap_or_else(|_| {
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "response_build_failed",
+                    "failed to build upstream response",
+                )
+            });
         }
         if is_responses && status.is_success() && is_stream {
             let pool_sticky = Arc::clone(&pool);
@@ -471,7 +478,14 @@ async fn infer(
             );
             return response
                 .body(Body::from_stream(chunks))
-                .expect("validated headers");
+                .unwrap_or_else(|_| {
+                    openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "response_build_failed",
+                        "failed to build upstream stream response",
+                    )
+                });
         }
 
         let chunks = stream::unfold(
@@ -480,7 +494,14 @@ async fn infer(
         );
         return response
             .body(Body::from_stream(chunks))
-            .expect("validated headers");
+            .unwrap_or_else(|_| {
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "response_build_failed",
+                    "failed to build upstream stream response",
+                )
+            });
     }
     if unreachable {
         openai_error(
@@ -544,7 +565,14 @@ async fn sticky_response_proxy(
                 resp = resp.header(header::CONTENT_TYPE, ct);
             }
             resp.body(Body::from_stream(upstream.bytes_stream()))
-                .expect("validated headers")
+                .unwrap_or_else(|_| {
+                    openai_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "response_build_failed",
+                        "failed to build sticky upstream response",
+                    )
+                })
         }
         Err(_) => openai_error(
             StatusCode::BAD_GATEWAY,

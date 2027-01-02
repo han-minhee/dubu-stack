@@ -184,6 +184,7 @@ impl MetricsRegistry {
             .clone()
     }
 
+    #[cfg(feature = "realtime")]
     pub(crate) fn record_generation(
         &self,
         model_id: &str,

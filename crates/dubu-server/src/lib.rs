@@ -5,15 +5,19 @@ pub use crate::serving::{
     ServerStackConfig, SsdOffloadConfig, SsdOffloadMode,
 };
 
+mod anthropic;
 pub mod auth;
 mod compact;
 mod control;
+mod cors;
 pub mod error;
 #[cfg(feature = "gateway")]
 pub mod gateway;
 mod handlers;
 mod idle;
 mod metrics;
+mod ollama;
+mod openapi;
 mod parsing;
 #[cfg(feature = "realtime")]
 mod realtime;
@@ -36,6 +40,7 @@ pub use supervisor::{
 };
 
 pub(crate) use compact::{ReceiverStream, epoch_secs};
+#[cfg(feature = "realtime")]
 pub(crate) use parsing::SseStreamParser;
 #[cfg(test)]
 pub(crate) use parsing::{apply_stop_strings, parse_minimax_output};
