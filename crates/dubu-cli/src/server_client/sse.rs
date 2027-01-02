@@ -17,6 +17,7 @@ pub(crate) struct StreamUsage {
     pub prefill_tok_s: Option<f64>,
 }
 
+#[cfg(any(feature = "tui", test))]
 pub(crate) fn format_turn_stats(
     tokens: usize,
     elapsed_ms: u64,
@@ -66,8 +67,11 @@ pub(crate) enum ChatStreamEvent {
     Reasoning(String),
     Content(String),
     Done {
+        #[cfg_attr(not(feature = "tui"), allow(dead_code))]
         tokens: usize,
+        #[cfg_attr(not(feature = "tui"), allow(dead_code))]
         elapsed_ms: u64,
+        #[cfg_attr(not(feature = "tui"), allow(dead_code))]
         usage: Option<StreamUsage>,
     },
     Error(String),

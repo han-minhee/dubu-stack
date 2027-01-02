@@ -1,13 +1,24 @@
 //! First-run setup is scoped to the selected configuration, including read-only deployments.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Result;
+#[cfg(any(feature = "tui", test))]
+use anyhow::ensure;
+#[cfg(feature = "tui")]
+use anyhow::{Context, bail};
+#[cfg(feature = "tui")]
 use dubu_catalog::catalog::{
     ModelRegistry, ModelSpec, Paths, PullOptions, hub::discover_catalog, pull_model,
     recommend_model, resolve_selected_hub,
 };
-use dubu_core::core::{DubuConfig, MemoryBudget, MemoryTopology};
+use dubu_core::core::DubuConfig;
+#[cfg(feature = "tui")]
+use dubu_core::core::{MemoryBudget, MemoryTopology};
 use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+#[cfg(feature = "tui")]
+use std::io::{self, IsTerminal};
+use std::path::Path;
+#[cfg(feature = "tui")]
+use std::path::PathBuf;
 
 pub fn initialized(path: &Path) -> Result<bool> {
     if !path.try_exists()? {
@@ -45,6 +56,7 @@ pub(crate) fn save(path: &Path, doc: &toml::Table) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "tui")]
 fn ask(label: &str, default: &str) -> Result<String> {
     print!("  {label} [{default}]  ");
     io::stdout().flush()?;
@@ -57,6 +69,7 @@ fn ask(label: &str, default: &str) -> Result<String> {
     }
 }
 
+#[cfg(any(feature = "tui", test))]
 fn validate_backend(name: &str) -> Result<()> {
     use dubu::BackendPreference::*;
     let available = match dubu::BackendPreference::parse(name)? {
@@ -80,6 +93,7 @@ fn validate_backend(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "tui", test))]
 fn local_model_bytes(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     let size = |file: &Path| {
@@ -111,6 +125,7 @@ fn local_model_bytes(path: &Path) -> Option<u64> {
     size(path)
 }
 
+#[cfg(feature = "tui")]
 fn wizard(path: &Path) -> Result<DubuConfig> {
     let mut paths = Paths::resolve();
     paths.config_path = path.to_owned();
@@ -355,6 +370,7 @@ fn wizard(path: &Path) -> Result<DubuConfig> {
 /// Run interactive first-time setup only when launching the bare TUI in a terminal
 /// against an uninitialized config file. CLI subcommands, `--help`, and `--version`
 /// work immediately with hardware defaults.
+#[cfg(feature = "tui")]
 pub async fn first_run_tui(path: &Path) -> Result<Option<(String, Option<String>)>> {
     if initialized(path)? {
         return Ok(None);

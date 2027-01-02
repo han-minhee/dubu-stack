@@ -3,9 +3,10 @@ mod sse;
 mod tests;
 
 use self::sse::SseParsed;
+#[cfg(any(feature = "tui", test))]
+pub(crate) use self::sse::format_turn_stats;
 pub(crate) use self::sse::{
-    ChatStreamEvent, ChatTurn, StreamUsage, format_turn_stats, parse_sse_buffer_lines,
-    parse_sse_buffer_tail,
+    ChatStreamEvent, ChatTurn, StreamUsage, parse_sse_buffer_lines, parse_sse_buffer_tail,
 };
 
 use std::sync::Arc;
@@ -565,6 +566,7 @@ impl ServerClient {
         status
     }
 
+    #[cfg(feature = "tui")]
     pub(crate) async fn load_model(&self, model_id: &str) -> Result<()> {
         let url = format!("{}/admin/v1/models/{model_id}/load", self.base_url);
         let resp = self
@@ -583,6 +585,7 @@ impl ServerClient {
         Ok(())
     }
 
+    #[cfg(feature = "tui")]
     pub(crate) async fn unload_model(&self, model_id: &str) -> Result<()> {
         let url = format!("{}/admin/v1/models/{model_id}/unload", self.base_url);
         let resp = self
@@ -671,6 +674,7 @@ impl ServerClient {
         payload
     }
 
+    #[cfg(feature = "tui")]
     pub async fn stream_chat<F>(
         &self,
         model: &str,

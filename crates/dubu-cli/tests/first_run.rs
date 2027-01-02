@@ -13,14 +13,17 @@ fn cli_commands_work_without_prior_setup() {
             .output()
             .unwrap()
     };
-    for args in [
+    let commands: Vec<&[&str]> = [
         &["--help"][..],
         &["--version"][..],
         &["config", "keys"][..],
         &["config", "keys", "ssd"][..],
-        &["cluster", "--help"][..],
         &["doctor", "--json"][..],
-    ] {
+    ]
+    .into_iter()
+    .chain(cfg!(feature = "cluster").then_some(&["cluster", "--help"][..]))
+    .collect();
+    for args in commands {
         let output = run(args);
         assert!(
             output.status.success(),

@@ -24,6 +24,7 @@ impl ModelVariant {
         }
     }
 
+    #[cfg(feature = "tui")]
     pub(crate) fn short_label(self) -> &'static str {
         match self {
             Self::Standard => "std",

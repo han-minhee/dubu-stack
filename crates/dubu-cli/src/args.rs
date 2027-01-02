@@ -1,3 +1,4 @@
+#[cfg(feature = "cluster")]
 use std::ffi::OsString;
 use std::path::PathBuf;
 

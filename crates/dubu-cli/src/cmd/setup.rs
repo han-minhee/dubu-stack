@@ -2,10 +2,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+#[cfg(feature = "cluster")]
+use dubu_catalog::catalog::{ApplianceInitOptions, init_appliance};
 use dubu_catalog::catalog::{
-    ApplianceInitOptions, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL,
-    HubConfig, LocalInitOptions, ModelRegistry, ModelSpec, Paths, PullOptions, format_bytes,
-    hub::discover_catalog, init_appliance, init_local, pull_model, recommend_model,
+    DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT, DEFAULT_STARTER_MODEL, HubConfig, LocalInitOptions,
+    ModelRegistry, ModelSpec, Paths, PullOptions, format_bytes, hub::discover_catalog, init_local,
+    pull_model, recommend_model,
 };
 use dubu_core::core::{DubuConfig, MemoryBudget, MemoryTopology};
 use dubu_kernels::kernels::{BackendPreference, Device};
@@ -291,6 +293,7 @@ pub fn resolve_run_target(
     Ok((model, prompt))
 }
 
+#[cfg(feature = "cluster")]
 pub fn run_appliance_init(
     args: ApplianceInitArgs,
     config: Option<&Path>,
@@ -1021,6 +1024,8 @@ pub async fn run_models(
                         );
                     }
                 }
+                #[cfg(all(feature = "serve", feature = "media"))]
+                return Ok(());
                 #[cfg(not(all(feature = "serve", feature = "media")))]
                 {
                     let _ = (mroot, lock, models, modality);
@@ -1028,7 +1033,6 @@ pub async fn run_models(
                         "media root verification requires Cargo features `serve,media`; rebuild with --features serve,media"
                     );
                 }
-                return Ok(());
             }
             let report = dubu_catalog::catalog::verify_catalog(&root)?;
             if json {
@@ -1088,28 +1092,33 @@ pub async fn run_models(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{Cli, ClusterAction, Commands};
+    #[cfg(feature = "cluster")]
+    use crate::args::ClusterAction;
+    use crate::args::{Cli, Commands};
     use clap::Parser;
 
     #[test]
     fn canonical_setup_commands_parse_without_aliases() -> Result<()> {
-        let a = Cli::try_parse_from([
-            "dubu",
-            "cluster",
-            "init",
-            "--no-tls",
-            "--no-self-signed-tls",
-        ])?;
-        assert!(matches!(
-            a.command,
-            Some(Commands::Cluster {
-                action: ClusterAction::Init(ApplianceInitArgs {
-                    no_tls: true,
-                    no_self_signed_tls: true,
-                    ..
+        #[cfg(feature = "cluster")]
+        {
+            let a = Cli::try_parse_from([
+                "dubu",
+                "cluster",
+                "init",
+                "--no-tls",
+                "--no-self-signed-tls",
+            ])?;
+            assert!(matches!(
+                a.command,
+                Some(Commands::Cluster {
+                    action: ClusterAction::Init(ApplianceInitArgs {
+                        no_tls: true,
+                        no_self_signed_tls: true,
+                        ..
+                    })
                 })
-            })
-        ));
+            ));
+        }
         assert!(Cli::try_parse_from(["dubu", "setup"]).is_err());
         assert!(Cli::try_parse_from(["dubu", "start"]).is_err());
         assert!(Cli::try_parse_from(["dubu", "up"]).is_err());

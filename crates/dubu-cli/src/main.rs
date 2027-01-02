@@ -13,7 +13,9 @@ mod tui;
 use crate::cmd::bench_media;
 #[cfg(feature = "bench")]
 use crate::cmd::eval;
-use crate::cmd::{admin, info, run, serve, setup};
+#[cfg(feature = "serve")]
+use crate::cmd::serve;
+use crate::cmd::{admin, info, run, setup};
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -254,7 +256,9 @@ mod macos_alloc {
 #[global_allocator]
 static ALLOC: macos_alloc::MmapLargeAlloc = macos_alloc::MmapLargeAlloc;
 
-use anyhow::{Context, Result, bail};
+#[cfg(feature = "bench")]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
 use dubu_kernels::kernels::{BackendPreference, Device};
 #[cfg(feature = "serve")]
@@ -266,6 +270,7 @@ use args::ClusterAction;
 use args::{BenchAction, HardwareSuiteArg, SnapshotKindArg};
 use args::{Cli, Commands, ConfigAction};
 pub(crate) use cmd::info::resolve_stack_config;
+#[cfg(any(feature = "serve", feature = "cluster"))]
 pub(crate) use cmd::run::run_if_worker_rank;
 
 #[cfg(feature = "quantize")]

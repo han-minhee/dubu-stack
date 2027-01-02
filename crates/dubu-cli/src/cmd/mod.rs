@@ -3,6 +3,7 @@
 pub(crate) mod admin;
 #[cfg(all(feature = "bench", feature = "diffusion"))]
 pub(crate) mod bench_media;
+#[cfg(feature = "cluster")]
 pub(crate) mod cluster;
 #[cfg(feature = "bench")]
 pub(crate) mod eval;
