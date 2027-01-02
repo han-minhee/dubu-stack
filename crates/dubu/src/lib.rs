@@ -1,17 +1,42 @@
 //! Local inference SDK for GGUF and native `.dubu` models.
 //!
 //! Use [`Model::load`] for default settings, [`Model::builder`] for explicit backend, context,
-//! KV cache, or execution-recipe tuning, and enable the `research` feature for low-level tensor,
-//! activation, adapter, and distributed access (e.g. `dubu-jjigae`).
+//! KV cache, execution recipe, NPU offload, or SSD offload configuration, and enable the
+//! `research` feature for low-level tensor, activation, adapter, and distributed access.
+//!
+//! # Quick Start
+//!
+//! ```no_run
+//! use dubu::{BackendPreference, ChatMessage, GenerateParams, KvDType, Model};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let model = Model::builder("path/to/model.gguf")
+//!     .backend(BackendPreference::Auto)
+//!     .max_context_len(8192)
+//!     .kv_dtype(KvDType::Q8)
+//!     .load()?;
+//!
+//! let reply = model.chat(
+//!     &[ChatMessage {
+//!         role: "user".to_owned(),
+//!         content: "Summarize Rust ownership in one sentence.".to_owned(),
+//!     }],
+//!     &GenerateParams::default(),
+//! )?;
+//! println!("{reply}");
+//! # Ok(())
+//! # }
+//! ```
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dubu_core::core::KvDType;
+pub use dubu_core::core::{KvDType, NpuMode, SsdOffloadConfig};
 use dubu_engine::engine::{Engine, EngineConfig};
 pub use dubu_engine::engine::{GenerateParams, GenerationStats, TokenEvent};
 pub use dubu_kernels::kernels::BackendPreference;
 use dubu_kernels::kernels::Device;
+pub use dubu_tokenizer::tokenizer::ChatMessage;
 
 /// A loaded model with a reusable inference session.
 pub struct Model {
@@ -50,12 +75,31 @@ impl ModelBuilder {
     /// Override KV cache dtype (`f16`, `q8`, `q4`, `k4v3`, `k4v2`).
     pub fn kv_dtype(mut self, kv_dtype: KvDType) -> Self {
         self.config.kv_dtype = kv_dtype;
+        self.config.kv_dtype_explicit = true;
         self
     }
 
-    /// Override maximum prefill/batch scratch size.
+    /// Override maximum prefill/batch scratch size in tokens.
     pub fn max_batch(mut self, max_batch: usize) -> Self {
         self.config.max_batch = max_batch;
+        self
+    }
+
+    /// Select an execution recipe (e.g. `"auto"`, `"uma"`, `"discrete"`).
+    pub fn recipe(mut self, recipe: impl Into<String>) -> Self {
+        self.config.recipe = recipe.into();
+        self
+    }
+
+    /// Configure the NPU offload mode (e.g. `NpuMode::Off`, `NpuMode::Auto`).
+    pub fn npu_mode(mut self, mode: NpuMode) -> Self {
+        self.config.npu_offload.mode = mode;
+        self
+    }
+
+    /// Configure SSD weight/KV offload settings for large models.
+    pub fn ssd_offload(mut self, ssd_offload: SsdOffloadConfig) -> Self {
+        self.config.load_options.ssd_offload = ssd_offload;
         self
     }
 
@@ -82,9 +126,30 @@ impl Model {
         Self::builder(path).load()
     }
 
-    /// Generate a completion for a prompt.
+    /// Generate a completion for a raw prompt.
     pub fn generate(&self, prompt: &str, params: &GenerateParams) -> anyhow::Result<String> {
         Ok(self.engine.generate_text(prompt, params)?.0)
+    }
+
+    /// Format a conversation with the model's chat template and generate a reply.
+    pub fn chat(
+        &self,
+        messages: &[ChatMessage],
+        params: &GenerateParams,
+    ) -> anyhow::Result<String> {
+        let prompt = self.engine.format_chat(messages);
+        self.generate(&prompt, params)
+    }
+
+    /// Format a conversation with explicit reasoning toggle and generate a reply.
+    pub fn chat_with_reasoning(
+        &self,
+        messages: &[ChatMessage],
+        reasoning: bool,
+        params: &GenerateParams,
+    ) -> anyhow::Result<String> {
+        let prompt = self.engine.format_chat_with_reasoning(messages, reasoning);
+        self.generate(&prompt, params)
     }
 
     /// Stream generated tokens into an unbounded channel.
