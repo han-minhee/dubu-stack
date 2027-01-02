@@ -517,7 +517,7 @@ pub(in crate::models::arch::nemochonk) fn gpu_forward_nemochonk_routed_moe(
         };
         select_packed_moe_supertile_route(
             moe::qwen4_supertile_level(),
-            moe::moe_streamk_enabled(),
+            false,
             batch,
             in_dim,
             d_ff,

@@ -55,6 +55,8 @@ pub(super) fn gpu_forward_muse_glimmer_core(
     let muse_graph_enabled =
         dubu_kernels::kernels::env::env_bool("DUBU_MUSE_GPU_GRAPH", dev.recipe_gpu_graph());
     let batch_sync_stride = dev.effective_periodic_batch_sync_stride();
+    let mut iogpu_pacer = (batch > 1 && dev.uses_iogpu_pacer()).then(|| dev.iogpu_pacer());
+    let mut pacer_pending = false;
     let h = cfg.hidden_size;
     let eps = cfg.rms_norm_eps;
     let post_eps = if cfg.frontier.post_norm_eps > 0.0 {
@@ -1909,11 +1911,21 @@ pub(super) fn gpu_forward_muse_glimmer_core(
             ffn_ms = mark(t_ffn);
         }
 
-        if batch > 1
-            && let Some(stride) = batch_sync_stride
-            && (local_l_idx + 1).is_multiple_of(stride)
-        {
-            let _ = dev.sync();
+        if batch > 1 {
+            if let Some(pacer) = iogpu_pacer.as_mut() {
+                let action = pacer.record_and_advance(layer_t0.elapsed());
+                if action.requires_wait() {
+                    dev.sync()?;
+                    pacer.reset();
+                    pacer_pending = false;
+                } else {
+                    pacer_pending = true;
+                }
+            } else if let Some(stride) = batch_sync_stride
+                && (local_l_idx + 1).is_multiple_of(stride)
+            {
+                let _ = dev.sync();
+            }
         }
         if let Some(sc) = scoped.as_deref_mut() {
             if sc.opts.sync_profile {
@@ -1948,6 +1960,13 @@ pub(super) fn gpu_forward_muse_glimmer_core(
                     .push((l_idx, row[start..start + h].to_vec()));
             }
         }
+    }
+
+    if let Some(pacer) = iogpu_pacer.as_ref() {
+        if pacer_pending || pacer.in_flight() > 0 {
+            dev.sync()?;
+        }
+        pacer.emit_profile_if_enabled();
     }
 
     seq.seq_len = start_pos + batch;

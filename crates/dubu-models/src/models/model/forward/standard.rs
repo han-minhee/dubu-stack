@@ -827,6 +827,10 @@ impl TransformerModel {
                     // pacing cadence; propagate any backend sync error and clear RAII flag.
                     if action.requires_wait() {
                         self.dev.sync()?;
+                        // CubeCL exposes full-stream `Device::sync()` rather than per-slot Metal
+                        // events, so a wait drains all in-flight layers; reset pacer accounting
+                        // so subsequent layers do not re-trigger blocking waits every layer.
+                        pacer.reset();
                         pacer_drain.pending = false;
                     } else {
                         pacer_drain.pending = true;

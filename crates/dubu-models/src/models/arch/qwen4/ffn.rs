@@ -1629,7 +1629,22 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                         #[cfg(not(all(feature = "hip", target_os = "linux")))]
                         let handled_i8_st = false;
                         let handled = handled_i8_st
-                            || if moe::qwen4_supertile_level() >= 1 {
+                            || if crate::models::arch::select_packed_moe_supertile_route(
+                                moe::qwen4_supertile_level(),
+                                false,
+                                batch,
+                                h,
+                                d_ff,
+                                k_used,
+                                eff_n_exp,
+                                2,
+                                crate::models::arch::SupertileMoeProjFormat::UProg24,
+                                crate::models::arch::SupertileMoeProjFormat::UProg24,
+                                crate::models::arch::SupertileMoeProjFormat::UProg24,
+                                false,
+                            )
+                            .use_supertile
+                            {
                                 moe::qwen4_dq4_moe_forward_supertile(
                                     dev,
                                     g_hi,
@@ -1697,7 +1712,21 @@ pub(super) fn gpu_run_qwen4_ffn_into_scratch_with_scope(
                         }
                     } else if same_idx
                         && batch > 1
-                        && moe::qwen4_supertile_level() >= 1
+                        && crate::models::arch::select_packed_moe_supertile_route(
+                            moe::qwen4_supertile_level(),
+                            false,
+                            batch,
+                            h,
+                            d_ff,
+                            k_used,
+                            eff_n_exp,
+                            2,
+                            crate::models::arch::SupertileMoeProjFormat::UProg24,
+                            crate::models::arch::SupertileMoeProjFormat::UProg24,
+                            crate::models::arch::SupertileMoeProjFormat::U3Sliced,
+                            false,
+                        )
+                        .use_supertile
                         && let (
                             PackedMoeProj::UProg24 {
                                 plane_hi: g_hi,
