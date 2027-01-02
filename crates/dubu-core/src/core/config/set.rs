@@ -371,6 +371,12 @@ pub const CONFIG_KEYS: &[ConfigKeyDoc] = cfg_keys![
         "Enable chat reasoning output by default (opt-in)"
     ),
     (
+        "server.cors_origins",
+        "DUBU_SERVER__CORS_ORIGINS",
+        "list",
+        "Comma-separated allowed CORS origins (empty allows loopback dev origins)"
+    ),
+    (
         "admission.enabled",
         "DUBU_ADMISSION__ENABLED",
         "bool",
@@ -718,6 +724,14 @@ impl DubuConfig {
             "server.tls_cert" => self.server.tls_cert = opt_path(val),
             "server.tls_key" => self.server.tls_key = opt_path(val),
             "server.reasoning" => self.server.reasoning = parse_bool(key, val)?,
+            "server.cors_origins" => {
+                self.server.cors_origins = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
             "admission.enabled" => self.admission.enabled = parse_bool(key, val)?,
             "admission.os_reserve_gib" => self.admission.os_reserve_gib = parse_num(key, val)?,
             "admission.max_junction_c" => self.admission.max_junction_c = parse_num(key, val)?,

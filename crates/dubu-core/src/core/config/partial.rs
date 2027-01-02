@@ -117,6 +117,7 @@ pub struct PartialServerConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub reasoning: Option<bool>,
+    pub cors_origins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -615,6 +616,13 @@ impl DubuConfig {
                 sv.reasoning,
                 prov,
                 "server.reasoning",
+                src
+            );
+            apply_opt!(
+                self.server.cors_origins,
+                sv.cors_origins,
+                prov,
+                "server.cors_origins",
                 src
             );
         }

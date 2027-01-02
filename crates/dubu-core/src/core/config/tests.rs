@@ -302,6 +302,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
         ("server.tls_cert", "/tmp/tls.crt"),
         ("server.tls_key", "/tmp/tls.key"),
         ("server.reasoning", "true"),
+        ("server.cors_origins", "http://localhost:3000"),
         ("admission.enabled", "true"),
         ("admission.os_reserve_gib", "16"),
         ("admission.max_junction_c", "95.0"),
@@ -346,6 +347,7 @@ fn all_config_keys_roundtrip_via_set_and_toml_patch() {
     for &(key, raw_val) in samples {
         cfg.apply_set(&format!("{key}={raw_val}"), None).unwrap();
         let val = match key {
+            "server.cors_origins" => toml::Value::try_from(&cfg.server.cors_origins).unwrap(),
             "media.extra_comfy_urls" => toml::Value::try_from(&cfg.media.extra_comfy_urls).unwrap(),
             "media.disabled_models" => toml::Value::try_from(&cfg.media.disabled_models).unwrap(),
             "cluster.layer_split" => {

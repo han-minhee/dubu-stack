@@ -266,6 +266,8 @@ pub struct ServerStackConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub reasoning: bool,
+    /// Allowed browser CORS origins. Empty defaults to loopback dev origins (`localhost`, `127.0.0.1`, `[::1]`).
+    pub cors_origins: Vec<String>,
 }
 
 impl Default for ServerStackConfig {
@@ -283,6 +285,7 @@ impl Default for ServerStackConfig {
             tls_cert: None,
             tls_key: None,
             reasoning: false,
+            cors_origins: Vec::new(),
         }
     }
 }
@@ -945,6 +948,9 @@ impl DubuConfig {
         }
         if self.server.reasoning != srv_def.reasoning {
             out.push_str(&format!("reasoning = {}\n", self.server.reasoning));
+        }
+        if !self.server.cors_origins.is_empty() {
+            out.push_str(&format!("cors_origins = {:?}\n", self.server.cors_origins));
         }
         if let Some(p) = &self.server.api_key_file {
             out.push_str(&format!(
