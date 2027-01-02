@@ -642,6 +642,13 @@ pub fn try_gemm_w8a8_per_row_xmx_or_tiled(
     rows: usize,
     cols: usize,
 ) -> bool {
+    if dev.profile.backend_name == "cuda"
+        && crate::kernels::cuda::try_gemm_w8a8_per_row_cp_async_wmma_cuda(
+            dev, w_packed, scales, x, out, batch, rows, cols,
+        )
+    {
+        return true;
+    }
     try_launch_packed_b8_xmx_or_tiled(
         dev, w_packed, scales, x, out, batch, rows, cols, true, false,
     )

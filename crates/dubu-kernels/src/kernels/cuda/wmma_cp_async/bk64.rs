@@ -5,8 +5,8 @@ use super::half_cp_async::{
     stage_x_f32_to_half, stage_x_f32_to_half_128t, wmma_step_64x64, wmma_step_128x128,
 };
 use super::{
-    decode_f8_e4m3_pair_f16_scaled_cuda, store_wmma_tile_cuda, store_wmma_tile_row_scaled_cuda,
-    swizzled_tile_coords_cuda,
+    decode_f8_e4m3_pair_f16_scaled_cuda, decode_i8_pair_f16_cuda, store_wmma_tile_cuda,
+    store_wmma_tile_row_scaled_cuda, swizzled_tile_coords_cuda,
 };
 use crate::kernels::fp16_util::{unpack_f16_hi, unpack_f16_lo};
 use cubecl::prelude::cmma::{self, MatrixIdent, MatrixLayout};
@@ -606,6 +606,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel(
     cols: u32,
     #[comptime] stride: usize,
     #[comptime] has_row_scale: bool,
+    #[comptime] is_fp8: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
@@ -675,14 +676,20 @@ pub fn gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel(
                 for wi in 0..4usize {
                     let packed = wv.extract(wi);
                     let d = dst + wi * 4usize;
-                    let p0 = decode_f8_e4m3_pair_f16_scaled_cuda(
-                        packed & 0xFFu32,
-                        (packed >> 8u32) & 0xFFu32,
-                    );
-                    let p1 = decode_f8_e4m3_pair_f16_scaled_cuda(
-                        (packed >> 16u32) & 0xFFu32,
-                        (packed >> 24u32) & 0xFFu32,
-                    );
+                    let b0 = packed & 0xFFu32;
+                    let b1 = (packed >> 8u32) & 0xFFu32;
+                    let b2 = (packed >> 16u32) & 0xFFu32;
+                    let b3 = (packed >> 24u32) & 0xFFu32;
+                    let p0 = if comptime!(is_fp8) {
+                        decode_f8_e4m3_pair_f16_scaled_cuda(b0, b1)
+                    } else {
+                        decode_i8_pair_f16_cuda(b0, b1)
+                    };
+                    let p1 = if comptime!(is_fp8) {
+                        decode_f8_e4m3_pair_f16_scaled_cuda(b2, b3)
+                    } else {
+                        decode_i8_pair_f16_cuda(b2, b3)
+                    };
                     sh_w[d] = p0.extract(0usize);
                     sh_w[d + 1usize] = p0.extract(1usize);
                     sh_w[d + 2usize] = p1.extract(0usize);
@@ -718,7 +725,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel(
         rn,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -732,7 +739,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel(
         rn + 16usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -746,7 +753,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel(
         rn,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -760,7 +767,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_64x64_f16_cuda_kernel(
         rn + 16usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
 }
@@ -780,6 +787,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
     cols: u32,
     #[comptime] stride: usize,
     #[comptime] has_row_scale: bool,
+    #[comptime] is_fp8: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let p = tid / 32usize;
@@ -881,14 +889,20 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
                 for wi in 0..4usize {
                     let packed = wv.extract(wi);
                     let d = dst + wi * 4usize;
-                    let p0 = decode_f8_e4m3_pair_f16_scaled_cuda(
-                        packed & 0xFFu32,
-                        (packed >> 8u32) & 0xFFu32,
-                    );
-                    let p1 = decode_f8_e4m3_pair_f16_scaled_cuda(
-                        (packed >> 16u32) & 0xFFu32,
-                        (packed >> 24u32) & 0xFFu32,
-                    );
+                    let b0 = packed & 0xFFu32;
+                    let b1 = (packed >> 8u32) & 0xFFu32;
+                    let b2 = (packed >> 16u32) & 0xFFu32;
+                    let b3 = (packed >> 24u32) & 0xFFu32;
+                    let p0 = if comptime!(is_fp8) {
+                        decode_f8_e4m3_pair_f16_scaled_cuda(b0, b1)
+                    } else {
+                        decode_i8_pair_f16_cuda(b0, b1)
+                    };
+                    let p1 = if comptime!(is_fp8) {
+                        decode_f8_e4m3_pair_f16_scaled_cuda(b2, b3)
+                    } else {
+                        decode_i8_pair_f16_cuda(b2, b3)
+                    };
                     sh_w[d] = p0.extract(0usize);
                     sh_w[d + 1usize] = p0.extract(1usize);
                     sh_w[d + 2usize] = p1.extract(0usize);
@@ -926,7 +940,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -940,7 +954,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn + 16usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -954,7 +968,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn + 32usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -968,7 +982,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn + 48usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     let bm1 = bm + 16usize;
@@ -983,7 +997,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -997,7 +1011,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn + 16usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -1011,7 +1025,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn + 32usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
     store_wmma_tile_row_scaled_cuda(
@@ -1025,7 +1039,7 @@ pub fn gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel(
         rn + 48usize,
         batch_u,
         rows_u,
-        256.0f32,
+        if comptime!(is_fp8) { 256.0f32 } else { 1.0f32 },
         has_row_scale,
     );
 }

@@ -32,7 +32,7 @@ pub use graph::{
 pub use wmma_cp_async::{
     gemm_f8_e4m3_cp_async_wmma_cuda, try_gemm_bf16_cp_async_wmma_cuda,
     try_gemm_f16_cp_async_wmma_cuda, try_gemm_q4k_direct_wmma_64x64_cuda,
-    try_gemm_q8_0_cp_async_wmma_cuda,
+    try_gemm_q8_0_cp_async_wmma_cuda, try_gemm_w8a8_per_row_cp_async_wmma_cuda,
 };
 
 use crate::kernels::backend::Device;

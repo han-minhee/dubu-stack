@@ -337,18 +337,17 @@ pub fn try_gemm_f16_cp_async_wmma_cuda(
     false
 }
 
-/// Capability-gated CUDA `cp.async` double-buffered FP8 (`F8_E4M3`) WMMA prefill GEMM (`sm_80+`,
-/// native FP8 tensor-core tier on `sm_89+`).
 #[allow(clippy::too_many_arguments)]
-pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
+fn launch_packed_b8_cp_async_wmma_cuda(
     dev: &Device,
-    w_fp8_u32: &GpuBuffer,
+    w_packed_u32: &GpuBuffer,
     w_scales: Option<&GpuBuffer>,
     x: &GpuBuffer,
     out: &GpuBuffer,
     batch: usize,
     rows: usize,
     cols: usize,
+    is_fp8: bool,
 ) -> bool {
     let Some(caps) = CudaCapabilities::from_device(dev) else {
         return false;
@@ -360,7 +359,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
         || cols < 32
         || !cols.is_multiple_of(32)
         || !x.len.is_multiple_of(4)
-        || !w_fp8_u32.len.is_multiple_of(4)
+        || !w_packed_u32.len.is_multiple_of(4)
     {
         return false;
     }
@@ -376,7 +375,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                 &dev.client,
                 count,
                 CubeDim::new_1d(128),
-                w_fp8_u32.as_arg(),
+                w_packed_u32.as_arg(),
                 scales_buf.as_arg(),
                 x.as_vec4_arg(),
                 out.as_arg(),
@@ -386,6 +385,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                 cfg.tile_k,
                 cfg.smem_stride_elems,
                 has_row_scale,
+                is_fp8,
             );
         }
         dev.record_launch();
@@ -400,7 +400,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                     &dev.client,
                     count,
                     dim,
-                    w_fp8_u32.as_arg(),
+                    w_packed_u32.as_arg(),
                     scales_buf.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
@@ -410,13 +410,14 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                     cfg.tile_k,
                     cfg.smem_stride_elems,
                     has_row_scale,
+                    is_fp8,
                 );
             } else {
                 gemm_f8_e4m3_cp_async_wmma_128x128_cuda_kernel::launch_unchecked::<f16>(
                     &dev.client,
                     count,
                     dim,
-                    w_fp8_u32.as_arg(),
+                    w_packed_u32.as_arg(),
                     scales_buf.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
@@ -426,6 +427,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                     cfg.tile_k,
                     cfg.smem_stride_elems,
                     has_row_scale,
+                    is_fp8,
                 );
             }
         }
@@ -449,7 +451,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                     &dev.client,
                     count64,
                     CubeDim::new_1d(128),
-                    w_fp8_u32.as_vec4_arg(),
+                    w_packed_u32.as_vec4_arg(),
                     scales_buf.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
@@ -458,13 +460,14 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                     cols as u32,
                     72,
                     has_row_scale,
+                    is_fp8,
                 );
             } else {
                 gemm_f8_e4m3_bk64_wmma_128x128_cuda_kernel::launch_unchecked(
                     &dev.client,
                     count,
                     dim,
-                    w_fp8_u32.as_vec4_arg(),
+                    w_packed_u32.as_vec4_arg(),
                     scales_buf.as_arg(),
                     x.as_vec4_arg(),
                     out.as_arg(),
@@ -473,6 +476,7 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
                     cols as u32,
                     72,
                     has_row_scale,
+                    is_fp8,
                 );
             }
         }
@@ -480,6 +484,51 @@ pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
         return true;
     }
     false
+}
+
+/// Capability-gated CUDA `cp.async` double-buffered FP8 (`F8_E4M3`) WMMA prefill GEMM (`sm_80+`,
+/// native FP8 tensor-core tier on `sm_89+`).
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_f8_e4m3_cp_async_wmma_cuda(
+    dev: &Device,
+    w_fp8_u32: &GpuBuffer,
+    w_scales: Option<&GpuBuffer>,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    launch_packed_b8_cp_async_wmma_cuda(dev, w_fp8_u32, w_scales, x, out, batch, rows, cols, true)
+}
+
+/// Capability-gated CUDA `cp.async` double-buffered `W8A8` per-row signed `INT8` WMMA prefill
+/// GEMM (`sm_80+`, optimal on `sm_89+`), hoisting per-row scales to the epilogue.
+#[allow(clippy::too_many_arguments)]
+pub fn try_gemm_w8a8_per_row_cp_async_wmma_cuda(
+    dev: &Device,
+    w_i8_u32: &GpuBuffer,
+    w_scales: &GpuBuffer,
+    x: &GpuBuffer,
+    out: &GpuBuffer,
+    batch: usize,
+    rows: usize,
+    cols: usize,
+) -> bool {
+    if w_scales.len < rows || batch.checked_mul(rows).is_none_or(|min| out.len < min) {
+        return false;
+    }
+    launch_packed_b8_cp_async_wmma_cuda(
+        dev,
+        w_i8_u32,
+        Some(w_scales),
+        x,
+        out,
+        batch,
+        rows,
+        cols,
+        false,
+    )
 }
 
 /// Capability-gated CUDA `cp.async` double-buffered `Q8_0 SoA` BF16 WMMA prefill GEMM (`sm_80+`).

@@ -207,9 +207,16 @@ fn geglu_ref(g: f32, u: f32) -> f32 {
     0.5f32 * g * (1.0f32 + inner.tanh()) * u
 }
 
-fn try_cuda_device() -> Option<Device> {
+fn try_cuda_device() -> Option<(Device, std::sync::MutexGuard<'static, ()>)> {
+    // All CUDA unit tests share the process-wide cached CubeCL stream (`StreamId::current()`).
+    // Serialize GPU tests so parallel `cargo test` threads cannot invalidate an active
+    // `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` graph capture via `read_f32`/`create_f32`/`sync`.
+    static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = CUDA_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match Device::init(BackendPreference::Cuda) {
-        Ok(dev) if dev.profile.backend_name == "cuda" => Some(dev),
+        Ok(dev) if dev.profile.backend_name == "cuda" => Some((dev, guard)),
         Ok(dev) => {
             if std::env::var("DUBU_REQUIRE_GPU_TESTS").as_deref() == Ok("1") {
                 panic!(
@@ -230,7 +237,7 @@ fn try_cuda_device() -> Option<Device> {
 
 #[test]
 fn cuda_fused_dp4a_q4k_q6k_uprog24_gate_up_act_parity() {
-    let Some(dev) = try_cuda_device() else {
+    let Some((dev, _cuda_lock)) = try_cuda_device() else {
         eprintln!("skipping cuda_fused_dp4a_q4k_q6k_uprog24_gate_up_act_parity (no CUDA device)");
         return;
     };
@@ -431,7 +438,7 @@ fn cuda_fused_dp4a_q4k_q6k_uprog24_gate_up_act_parity() {
 
 #[test]
 fn cuda_cp_async_bf16_and_fp8_wmma_parity() {
-    let Some(dev) = try_cuda_device() else {
+    let Some((dev, _cuda_lock)) = try_cuda_device() else {
         eprintln!("skipping cuda_cp_async_bf16_and_fp8_wmma_parity (no CUDA device)");
         return;
     };
@@ -604,7 +611,7 @@ fn cuda_cp_async_bf16_and_fp8_wmma_parity() {
 
 #[test]
 fn cuda_graph_capture_and_replay_fused_dp4a_decode_parity() {
-    let Some(dev) = try_cuda_device() else {
+    let Some((dev, _cuda_lock)) = try_cuda_device() else {
         eprintln!(
             "skipping cuda_graph_capture_and_replay_fused_dp4a_decode_parity (no CUDA device)"
         );
@@ -662,8 +669,9 @@ fn cuda_graph_capture_and_replay_fused_dp4a_decode_parity() {
     run_step();
     let expected0 = dev.read_f32(&out_buf).unwrap();
 
-    // Capture graph.
+    // Capture graph (drain prior staging/warmup work cleanly before preparing).
     let _guard = dev.lock_graph_capture();
+    dev.sync().expect("pre-capture sync");
     dev.graph_prepare().expect("graph_prepare");
     for iter in 0..4 {
         if iter > 0 {
@@ -717,7 +725,7 @@ fn cuda_peak_a_b_microbench() {
     if std::env::var("DUBU_CUDA_BENCH").ok().as_deref() != Some("1") {
         return;
     }
-    let Some(dev) = try_cuda_device() else {
+    let Some((dev, _cuda_lock)) = try_cuda_device() else {
         return;
     };
 
@@ -929,6 +937,7 @@ fn cuda_peak_a_b_microbench() {
     };
     let ms_eager = bench_median_ms(&dev, 15, run_32_layers);
     let _guard = dev.lock_graph_capture();
+    dev.sync().expect("pre-capture sync");
     dev.graph_prepare().expect("graph_prepare");
     for iter in 0..4 {
         if iter > 0 {
@@ -1015,7 +1024,7 @@ fn cuda_peak_a_b_microbench() {
 
 #[test]
 fn cuda_batched_dp4a_and_q4k_64x64_wmma_parity() {
-    let Some(dev) = try_cuda_device() else {
+    let Some((dev, _cuda_lock)) = try_cuda_device() else {
         eprintln!("skipping cuda_batched_dp4a_and_q4k_64x64_wmma_parity (no CUDA device)");
         return;
     };
@@ -1192,6 +1201,7 @@ fn cuda_batched_dp4a_and_q4k_64x64_wmma_parity() {
         let ref_v = dev.read_f32(&out_eager).unwrap();
 
         let _guard = dev.lock_graph_capture();
+        dev.sync().expect("pre-capture sync");
         dev.graph_prepare().expect("graph_prepare");
         for iter in 0..4 {
             if iter > 0 {
@@ -1217,5 +1227,64 @@ fn cuda_batched_dp4a_and_q4k_64x64_wmma_parity() {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-5, "CUDA batched B=4 Graph replay diff={diff}");
+    }
+}
+
+#[test]
+fn cuda_w8a8_cp_async_wmma_parity() {
+    let Some((dev, _cuda_lock)) = try_cuda_device() else {
+        eprintln!("skipping cuda_w8a8_cp_async_wmma_parity (no CUDA device)");
+        return;
+    };
+    let Some(caps) = CudaCapabilities::from_device(&dev) else {
+        return;
+    };
+    if !caps.has_bf16_wmma {
+        return;
+    }
+    for batch in [128usize, 256usize] {
+        let rows = 256usize;
+        let cols = 256usize;
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (((i * 11 + 3) % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let w_i8: Vec<i8> = (0..rows * cols)
+            .map(|i| (((i * 29 + 7) % 255) as i32 - 128) as i8)
+            .collect();
+        let w_packed: Vec<u32> = w_i8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                (c[0] as u8 as u32)
+                    | ((c[1] as u8 as u32) << 8)
+                    | ((c[2] as u8 as u32) << 16)
+                    | ((c[3] as u8 as u32) << 24)
+            })
+            .collect();
+        let scales: Vec<f32> = (0..rows).map(|r| 0.005 + (r % 17) as f32 * 0.001).collect();
+        let gx = dev.create_f32(&x);
+        let gw = dev.create_u32(&w_packed);
+        let gs = dev.create_f32(&scales);
+        let gout = dev.empty_f32(batch * rows);
+        assert!(try_gemm_w8a8_per_row_cp_async_wmma_cuda(
+            &dev, &gw, &gs, &gx, &gout, batch, rows, cols
+        ));
+        let got = dev.read_f32(&gout).unwrap();
+        let mut max_err = 0.0f32;
+        for b in 0..batch {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += (w_i8[r * cols + c] as f32) * x[b * cols + c];
+                }
+                let ref_v = acc * scales[r];
+                max_err = max_err.max((got[b * rows + r] - ref_v).abs());
+            }
+        }
+        assert!(
+            max_err < 0.15,
+            "CUDA W8A8 cp.async WMMA mismatch (batch={batch}): max_err={max_err}"
+        );
     }
 }

@@ -19,8 +19,24 @@ mod quant_cp_async;
 pub use dispatch::{
     gemm_f8_e4m3_cp_async_wmma_cuda, try_gemm_bf16_cp_async_wmma_cuda,
     try_gemm_f16_cp_async_wmma_cuda, try_gemm_q4k_direct_wmma_64x64_cuda,
-    try_gemm_q8_0_cp_async_wmma_cuda,
+    try_gemm_q8_0_cp_async_wmma_cuda, try_gemm_w8a8_per_row_cp_async_wmma_cuda,
 };
+
+/// Exact signed INT8 byte-pair (`-128..=127`) -> IEEE `f16` pair (`Vector<f16, 2>`).
+/// Every signed INT8 value is represented bit-exactly in IEEE `f16` with no epilogue rescale.
+#[cube]
+pub(super) fn decode_i8_pair_f16_cuda(b0: u32, b1: u32) -> Vector<f16, Const<2>> {
+    let mut out = Vector::<f16, Const<2>>::empty();
+    out.insert(
+        0usize,
+        f16::cast_from(crate::kernels::fp16_util::sign_extend_i8(b0)),
+    );
+    out.insert(
+        1usize,
+        f16::cast_from(crate::kernels::fp16_util::sign_extend_i8(b1)),
+    );
+    out
+}
 
 /// Bit-exact branchless OCP FP8 E4M3FN byte-pair -> `2^-8 * IEEE FP16` (`Vector<f16, 2>`).
 ///
