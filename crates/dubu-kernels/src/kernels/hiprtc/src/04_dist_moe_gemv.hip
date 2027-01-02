@@ -2825,7 +2825,7 @@ deltanet_wy_recur_c32_w32(
         // 1 & 2 fused K-slices (2 x BK=64): compute BOTH c_ws = W @ S AND c_qs = Q @ S sharing sB = S^T!
         f32x8_t c_ws = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
         f32x8_t c_qs = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
+#pragma clang loop unroll(disable)
         for (int khalf = 0; khalf < 2; ++khalf) {
             const int k0 = khalf * 64;
 #pragma unroll
@@ -2929,7 +2929,7 @@ deltanet_wy_recur_c32_w32(
         }
         lds_barrier();
 
-#pragma unroll
+#pragma clang loop unroll(disable)
         for (int khalf = 0; khalf < 2; ++khalf) {
             const int k0 = khalf * 64;
             const float dec_t = sDecay[lane];
