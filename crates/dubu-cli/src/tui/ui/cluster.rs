@@ -93,6 +93,14 @@ pub(super) fn render(frame: &mut Frame, app: &AppState, area: Rect) {
     if area.height >= 18 {
         topo_lines.push(Line::raw(""));
         topo_lines.push(Line::from(Span::styled(
+            "API: /v1/chat/completions · /v1/responses · /v1/models",
+            theme::badge_info(),
+        )));
+        topo_lines.push(Line::from(Span::styled(
+            "Media: /v1/{images,videos,3d}/generations · /v1/audio/*",
+            theme::label(),
+        )));
+        topo_lines.push(Line::from(Span::styled(
             "CLI: dubu cluster status | gateway | worker | init",
             theme::label(),
         )));
