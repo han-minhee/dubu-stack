@@ -18,6 +18,8 @@ fn cli_commands_work_without_prior_setup() {
         &["--version"][..],
         &["config", "keys"][..],
         &["config", "keys", "ssd"][..],
+        &["deps", "--json", "status"][..],
+        &["deps", "--json", "list"][..],
         &["doctor", "--json"][..],
     ]
     .into_iter()
@@ -38,6 +40,10 @@ fn cli_commands_work_without_prior_setup() {
     let doctor: serde_json::Value =
         serde_json::from_slice(&run(&["doctor", "--json"]).stdout).unwrap();
     assert!(doctor.is_object());
+    let deps: serde_json::Value =
+        serde_json::from_slice(&run(&["--json", "deps", "status"]).stdout).unwrap();
+    assert!(deps["report"].is_object());
+    assert!(deps["managed_artifacts"]["entries"].is_array());
 }
 
 #[test]

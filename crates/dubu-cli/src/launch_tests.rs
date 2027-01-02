@@ -256,6 +256,72 @@ fn parses_all_11_commands_and_rejects_retired_top_level_commands() -> Result<()>
             ..
         })
     ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "doctor", "--fix", "dxc"])?.command,
+        Some(Commands::Doctor {
+            fix: Some(args::DoctorFixArg::Dxc),
+            ..
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "doctor", "--fix", "rdma"])?.command,
+        Some(Commands::Doctor {
+            fix: Some(args::DoctorFixArg::Rdma),
+            ..
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "deps"])?.command,
+        Some(Commands::Deps { action: None })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "deps", "status"])?.command,
+        Some(Commands::Deps {
+            action: Some(args::DepsAction::Status { manifest: None })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "deps", "list", "--all"])?.command,
+        Some(Commands::Deps {
+            action: Some(args::DepsAction::List { all: true, .. })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "dubu",
+            "deps",
+            "install",
+            "dxc",
+            "--dry-run",
+            "--force",
+            "--mirror",
+            "https://mirror.example",
+            "--manifest",
+            "m.json"
+        ])?
+        .command,
+        Some(Commands::Deps {
+            action: Some(args::DepsAction::Install {
+                ref target,
+                dry_run: true,
+                force: true,
+                mirror: Some(ref mirror),
+                manifest: Some(ref manifest),
+            })
+        }) if target == "dxc" && mirror == "https://mirror.example" && manifest == &PathBuf::from("m.json")
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "deps", "verify"])?.command,
+        Some(Commands::Deps {
+            action: Some(args::DepsAction::Verify { manifest: None })
+        })
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["dubu", "deps", "clean", "--dry-run"])?.command,
+        Some(Commands::Deps {
+            action: Some(args::DepsAction::Clean { dry_run: true })
+        })
+    ));
     #[cfg(feature = "cluster")]
     {
         assert!(matches!(
@@ -438,7 +504,7 @@ fn quantize_size_and_output_defaults_work() -> Result<()> {
 fn cli_has_exact_command_count_and_no_legacy_flags() {
     let cmd = Cli::command();
     let names: Vec<&str> = cmd.get_subcommands().map(clap::Command::get_name).collect();
-    let expected = 9
+    let expected = 10
         + usize::from(cfg!(feature = "serve"))
         + usize::from(cfg!(feature = "quantize"))
         + usize::from(cfg!(feature = "bench"))
@@ -451,6 +517,7 @@ fn cli_has_exact_command_count_and_no_legacy_flags() {
     assert!(names.contains(&"server"));
     assert!(names.contains(&"models"));
     assert!(names.contains(&"chat"));
+    assert!(names.contains(&"deps"));
     assert!(names.contains(&"completions"));
     assert!(!names.contains(&"admin"));
     assert!(!names.contains(&"profile"));

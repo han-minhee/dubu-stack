@@ -81,6 +81,13 @@ dubu doctor                                     # hardware, runtime, and server 
 dubu doctor --fix                               # apply safe automatic host/runtime dependency fixes
 dubu doctor --fix deps                          # raise limits & install verified runtimes
 dubu doctor --fix npu                           # install verified NPU runtimes
+dubu doctor --fix dxc                           # install pinned Windows DXC (dxcompiler.dll + dxil.dll)
+dubu doctor --fix rdma                          # install pinned Windows USB4 RDMA (NDv2) runtime
+dubu deps status                                # inspect host/GPU/NPU/RDMA/media readiness & artifacts
+dubu deps list [--all]                          # list pinned/manifest runtime artifacts
+dubu deps install [all|npu|dxc|rdma]            # download, SHA-256-verify, and install runtimes (--dry-run/--force/--mirror/--manifest)
+dubu deps verify                                # verify installed marker files and SHA-256 records
+dubu deps clean [--dry-run]                     # remove leftover temporary download files
 dubu init --setup-npu                           # headless setup with NPU runtimes
 dubu completions bash                           # bash, zsh, fish, powershell (also: dubu config completions)
 ```
@@ -134,7 +141,9 @@ The [single-file index](../catalog/native-weights.json) tracks single-file `.dub
 | `DUBU_HUB__REVISION` | Catalog branch or commit SHA | `main` |
 | `DUBU_RUNTIME__AUTO_DEPS` | Auto-install verified runtimes (`DUBU_OFFLINE=1` disables) | `true` |
 | `DUBU_NPU_RUNTIME_DIR` | Override NPU runtime directory | unset |
-| `DUBU_NPU_MIRROR_URL` | Mirror URL for `dubu doctor --fix npu` | unset |
+| `DUBU_NPU_MIRROR_URL` | Legacy mirror URL for `dubu doctor --fix npu` | unset |
+| `DUBU_DEPS_MIRROR_URL` | Mirror base URL for `dubu deps install` (falls back to `DUBU_NPU_MIRROR_URL`) | unset |
+| `DUBU_DEPS_MANIFEST` | Path to JSON manifest extending/overriding pinned runtime artifacts | unset |
 | `HF_TOKEN_FILE` | Path to read-only Hub token file | unset |
 | `HF_TOKEN` | Bearer token for private repos | unset |
 

@@ -339,6 +339,7 @@ fn apply_serve_ttl_env_before_threads() {
 
 fn main() {
     apply_serve_ttl_env_before_threads();
+    dubu_npu::npu::activate_managed_runtime_env();
     // Windows defaults the main thread to a 1 MiB stack, which clap's unoptimized
     // debug Command builder can overflow; run on an 8 MiB stack matching Linux.
     let handle = std::thread::Builder::new()
@@ -906,6 +907,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 cli.verbose,
             )
             .await
+        }
+        Commands::Deps { action } => {
+            cmd::deps::cmd_deps(action, cli.config.as_deref(), &cli.sets, cli.json)
         }
         Commands::Server { action } => {
             admin::run_admin(

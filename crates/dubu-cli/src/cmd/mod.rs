@@ -5,6 +5,7 @@ pub(crate) mod admin;
 pub(crate) mod bench_media;
 #[cfg(feature = "cluster")]
 pub(crate) mod cluster;
+pub(crate) mod deps;
 #[cfg(feature = "bench")]
 pub(crate) mod eval;
 pub(crate) mod info;

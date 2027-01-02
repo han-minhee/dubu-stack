@@ -29,6 +29,7 @@ Models & Optimization:
 Operations & Diagnostics:
   dubu cluster status         Inspect USB4 links, topology, and live nodes
   dubu server status          Control live server (load/unload/sleep/wake/kv)
+  dubu deps status            Manage verified NPU/DXC/RDMA runtime dependencies
   dubu doctor [--fix]         Check hardware/runtime readiness and apply fixes
   dubu config show            Inspect or edit layered dubu.toml settings
   dubu completions bash       Generate shell completions (bash/zsh/fish/powershell)
@@ -203,10 +204,61 @@ pub(crate) enum SnapshotKindArg {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum DoctorFixArg {
     Auto,
+    Deps,
+    Npu,
+    Dxc,
+    Rdma,
     Wddm,
     Ttm,
-    Npu,
-    Deps,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum DepsAction {
+    /// Show probed host/GPU/NPU/RDMA/media readiness and managed artifacts
+    Status {
+        /// Optional JSON manifest extending or overriding pinned artifacts
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// List pinned and manifest runtime artifacts
+    List {
+        /// Optional JSON manifest extending or overriding pinned artifacts
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Show artifacts for all operating systems and architectures
+        #[arg(long, default_value_t = false)]
+        all: bool,
+    },
+    /// Download, SHA-256-verify, and install managed runtime dependencies
+    Install {
+        /// Target dependency group: all, npu, dxc, rdma (also accepts gpu, media, host)
+        #[arg(default_value = "all")]
+        target: String,
+        /// Plan actions without downloading or modifying files
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Re-download and overwrite artifacts even if already present
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Mirror base URL overriding upstream download URLs
+        #[arg(long)]
+        mirror: Option<String>,
+        /// Optional JSON manifest extending or overriding pinned artifacts
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Verify installed managed runtime artifacts against marker files and SHA-256 records
+    Verify {
+        /// Optional JSON manifest extending or overriding pinned artifacts
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Remove leftover temporary download files from the managed runtime directory
+    Clean {
+        /// Report reclaimable files and bytes without deleting them
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 #[cfg(feature = "bench")]
@@ -669,7 +721,7 @@ pub(crate) enum Commands {
     /// Show live server status, workspace summary, and GPU/RAM/NPU/USB4 readiness
     #[command(display_order = 11)]
     Doctor {
-        /// Apply host fix (`auto` when flag is passed without value, or `wddm`, `ttm`, `npu`, `deps`)
+        /// Apply host fix (`auto` when flag is passed without value, or `deps`, `npu`, `dxc`, `rdma`, `wddm`, `ttm`)
         #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "auto")]
         fix: Option<DoctorFixArg>,
         /// Target WDDM shared-memory commit percentage of physical RAM (50..=95)
@@ -688,14 +740,20 @@ pub(crate) enum Commands {
         #[arg(long)]
         topology: Option<PathBuf>,
     },
-    /// Inspect, validate, or edit dubu.toml configuration and generate completions
+    /// Inspect, install, verify, and clean managed NPU/DXC/RDMA runtime dependencies
     #[command(display_order = 12)]
+    Deps {
+        #[command(subcommand)]
+        action: Option<DepsAction>,
+    },
+    /// Inspect, validate, or edit dubu.toml configuration and generate completions
+    #[command(display_order = 13)]
     Config {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
     /// Generate shell completion scripts (bash, zsh, fish, powershell)
-    #[command(display_order = 13)]
+    #[command(display_order = 14)]
     Completions {
         /// Target shell
         #[arg(value_enum)]

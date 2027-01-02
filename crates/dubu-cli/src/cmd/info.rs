@@ -1053,6 +1053,27 @@ pub(crate) async fn cmd_doctor(
                 }
                 Ok(())
             }
+            DoctorFixArg::Dxc | DoctorFixArg::Rdma => {
+                let kind = if fix_kind == DoctorFixArg::Dxc {
+                    dubu_npu::npu::DependencyKind::Dxc
+                } else {
+                    dubu_npu::npu::DependencyKind::Rdma
+                };
+                let rep = dubu_npu::npu::install_stack_deps(&dubu_npu::npu::StackDepsOptions {
+                    filter: Some(kind),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                print!(
+                    "{}",
+                    crate::cmd::deps::render_plan_report(&rep, json, output::terminal_width())?
+                );
+                let failed = rep.actions.iter().filter(|a| a.status == "failed").count();
+                if failed > 0 {
+                    bail!("{failed} dependency install action(s) failed");
+                }
+                Ok(())
+            }
             DoctorFixArg::Auto | DoctorFixArg::Deps => {
                 if fix_kind == DoctorFixArg::Auto && !json {
                     println!("Applying safe automatic host & runtime dependency fixes...");
