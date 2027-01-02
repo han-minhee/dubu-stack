@@ -8,8 +8,37 @@ pub const XDNA_DMABUF_ROW_ALIGN_BYTES: usize = 64;
 pub const XDNA_PAGE_ALIGN_BYTES: usize = 4096;
 /// `bfp16ebs8` shared-exponent block size along K.
 pub const XDNA_BFP16_BLOCK: u32 = 8;
-/// Supported iGPU target for the XDNA 2 zero-copy path.
+/// Legacy canonical Strix Halo target identifier retained for callers.
 pub const XDNA_SUPPORTED_GFX_TARGET: &str = "gfx1151";
+
+/// Return `true` when `gfx_target` is an AMD APU generation with XDNA 2 / 3 SVA support
+/// (`gfx115x`, `gfx116x`, `gfx120x`, or future `gfx11[5-9]x` / `gfx1[2-9]xx` families).
+pub fn is_xdna_supported_gfx_target(gfx_target: &str) -> bool {
+    let g = gfx_target.trim().to_ascii_lowercase();
+    let Some(rest) = g.strip_prefix("gfx") else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return false;
+    }
+    let Ok(num) = digits.parse::<u32>() else {
+        return false;
+    };
+    // RDNA 3.5+ APUs (gfx1150, gfx1151, gfx1152, gfx1153, gfx116x+) and RDNA 4+ (gfx120x+).
+    // Exclude discrete gfx1100/gfx1101/gfx1102/gfx1103 without XDNA 2 SVA.
+    num >= 1150
+}
+
+/// Return `true` when `npu_arch` identifies an XDNA 2+ / AIE2P+ generation.
+pub fn is_xdna2_plus_arch(npu_arch: &str) -> bool {
+    let arch = normalize_arch(npu_arch);
+    arch.contains("xdna2")
+        || arch.contains("xdna3")
+        || arch.contains("aie2p")
+        || arch.contains("aie3")
+        || arch.contains("aie4")
+}
 
 /// Host NPU/GPU capability inputs checked before dispatch planning.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +56,21 @@ impl XdnaIronHardware {
             gfx_target: XDNA_SUPPORTED_GFX_TARGET.to_owned(),
             npu_arch: "XDNA2".to_owned(),
             npu_present: true,
+            sva_available,
+        }
+    }
+
+    /// Construct hardware capability inputs directly from probed GPU target and NPU capability.
+    pub fn from_probe(
+        gfx_target: impl Into<String>,
+        npu_arch: impl Into<String>,
+        npu_present: bool,
+        sva_available: bool,
+    ) -> Self {
+        Self {
+            gfx_target: gfx_target.into(),
+            npu_arch: npu_arch.into(),
+            npu_present,
             sva_available,
         }
     }
@@ -158,16 +202,10 @@ pub fn validate_xdna_iron_dispatch(
     if !hardware.npu_present {
         return Err(XdnaIronFallbackReason::HardwareUnavailable);
     }
-    if !hardware
-        .gfx_target
-        .trim()
-        .eq_ignore_ascii_case(XDNA_SUPPORTED_GFX_TARGET)
-    {
+    if !is_xdna_supported_gfx_target(&hardware.gfx_target) {
         return Err(XdnaIronFallbackReason::UnsupportedGpuTarget);
     }
-    let arch = normalize_arch(&hardware.npu_arch);
-    let is_xdna2 = arch.contains("xdna2") || arch.contains("aie2p");
-    if !is_xdna2 {
+    if !is_xdna2_plus_arch(&hardware.npu_arch) {
         return Err(XdnaIronFallbackReason::UnsupportedNpuGeneration);
     }
     if !hardware.sva_available {
@@ -426,5 +464,12 @@ mod tests {
                 .unwrap_err(),
             XdnaIronFallbackReason::UnsupportedGpuTarget
         );
+
+        let future_apu = XdnaIronHardware::from_probe("gfx1152", "XDNA3", true, true);
+        let contract =
+            validate_xdna_iron_dispatch(&future_apu, &valid_descriptor(), &valid_tile(), false)
+                .unwrap();
+        assert_eq!(contract.gfx_target, "gfx1152");
+        assert_eq!(contract.npu_arch, "XDNA3");
     }
 }

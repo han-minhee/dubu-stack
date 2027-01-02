@@ -37,19 +37,21 @@ pub use ffn::{
     try_ffn_npu_fused, try_ffn_npu_fused_with_act, try_ffn_npu_fused_with_act_ex,
 };
 pub use intel_l0::{
-    INTEL_L0_STATIC_TILE_LARGE, INTEL_L0_STATIC_TILE_SMALL, INTEL_L0_USM_PAGE_ALIGN_BYTES,
-    IntelL0CommandListSpec, IntelL0DirectGraphContract, IntelL0FallbackReason, IntelL0FenceSpec,
-    IntelL0StaticBucket, plan_intel_l0_direct_graph,
+    INTEL_L0_STATIC_TILE_DIRECT, INTEL_L0_STATIC_TILE_LARGE, INTEL_L0_STATIC_TILE_SMALL,
+    INTEL_L0_USM_PAGE_ALIGN_BYTES, IntelL0CommandListSpec, IntelL0DirectGraphContract,
+    IntelL0FallbackReason, IntelL0FenceSpec, IntelL0StaticBucket, plan_intel_l0_direct_graph,
+    plan_intel_l0_direct_graph_with_limit,
 };
 pub use metal_mpp::{
     METAL_MPP_CONTRACT_VERSION, METAL_MPP_STRIDE_ALIGNMENT_BYTES, MetalMppAvailability,
-    MetalMppCapability, MetalMppContractError, MetalMppFallbackReason, MetalMppFfiContract,
-    probe_metal4_mpp_capability,
+    MetalMppCapability, MetalMppContractError, MetalMppDType, MetalMppFallbackReason,
+    MetalMppFfiContract, probe_metal4_mpp_capability,
 };
 pub use xdna_iron::{
     XDNA_BFP16_BLOCK, XDNA_DMABUF_ROW_ALIGN_BYTES, XDNA_PAGE_ALIGN_BYTES,
     XDNA_SUPPORTED_GFX_TARGET, XdnaDmabufDescriptor, XdnaIronContract, XdnaIronFallbackReason,
-    XdnaIronHardware, XdnaTileSpec, validate_xdna_iron_dispatch,
+    XdnaIronHardware, XdnaTileSpec, is_xdna_supported_gfx_target, is_xdna2_plus_arch,
+    validate_xdna_iron_dispatch,
 };
 
 use dubu_core::core::fwht_blocks32;

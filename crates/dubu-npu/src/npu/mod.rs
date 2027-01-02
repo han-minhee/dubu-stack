@@ -1,5 +1,6 @@
 //! NPU probing, calibration, and hybrid prefill/draft offload backends.
 
+pub mod accel;
 pub mod backend;
 pub mod cache;
 pub mod deps;
@@ -15,6 +16,7 @@ pub mod subgraph;
 #[cfg(target_os = "windows")]
 mod win_dll;
 
+pub use accel::{AccelNativeDType, AcceleratorBackend, AcceleratorDescriptor};
 pub use backend::{
     DraftTokenSource, GemmExecutor, NpuSession, ZeroCopyGemmStatus, active_npu_power_profile,
     set_active_npu_power_profile,
@@ -41,10 +43,11 @@ pub use lane::{
     NpuLaneKind, NpuLaneSnapshot, NpuLaneTelemetry, can_dispatch_lane, try_gemm_on_lane,
 };
 pub use plugin::{
-    DUBU_ACCEL_ABI_VERSION, DUBU_ACCEL_PLUGINS_ENV, DUBU_ACCEL_V1_SYMBOL, DubuAccelV1GetOpsFn,
-    DubuAccelV1Info, DubuAccelV1Ops, DynamicPluginExecutor, DynamicPluginProvider,
-    default_plugin_dir, discover_plugin_paths, load_discovered_plugins, validate_v1_info,
-    validate_v1_ops,
+    DUBU_ACCEL_ABI_VERSION, DUBU_ACCEL_EXT_ABI_VERSION, DUBU_ACCEL_PLUGINS_ENV,
+    DUBU_ACCEL_V1_EXT_SYMBOL, DUBU_ACCEL_V1_SYMBOL, DubuAccelExtInfo, DubuAccelV1GetExtInfoFn,
+    DubuAccelV1GetOpsFn, DubuAccelV1Info, DubuAccelV1Ops, DynamicPluginExecutor,
+    DynamicPluginProvider, default_plugin_dir, discover_plugin_paths, load_discovered_plugins,
+    validate_ext_info, validate_v1_info, validate_v1_ops,
 };
 pub use power_governor::{
     AdaptiveBackoff, BackoffTier, LinuxSysfsAmdReader, PPT_SAMPLE_INTERVAL_DEFAULT_MS,

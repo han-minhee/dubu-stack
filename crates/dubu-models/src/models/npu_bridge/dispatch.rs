@@ -615,6 +615,8 @@ pub fn linear_pair_gpu_npu(
 ) {
     if let Some(session) = npu
         && session.supports_f16_gemm()
+        && !session.is_circuit_open()
+        && !session.is_weight_rejected(weight_cache_key(w_b))
         && (session.should_parallel_split_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
             || session.should_offload_prefill_gemm(DType::F16, batch, w_b.rows(), w_b.cols()))
     {
@@ -628,9 +630,39 @@ pub fn linear_pair_gpu_npu(
             return;
         }
         let cal = session.calibration_snapshot();
+        // Predict overlap wall time vs sequential GPU-only so slow host round-trips
+        // (e.g. non-zero-copy ANE/QNN on small prompts) never regress prefill throughput.
+        let can_zero_copy_pair = !(x_is_pre_fwht && w_b.expects_fwht_input())
+            && session.capability.zero_copy != NpuZeroCopyKind::None;
+        let flop_b = 2.0 * (batch as f64) * (w_b.rows() as f64) * (w_b.cols() as f64);
+        let flop_a = 2.0 * (batch as f64) * (w_a.rows() as f64) * (w_a.cols() as f64);
+        let t_gpu_pair_us = if cal.gpu_prefill_gflops > 0.0 {
+            (flop_a + flop_b) / (cal.gpu_prefill_gflops * 1.0e3)
+        } else {
+            0.0
+        };
+        let t_npu_branch_us = if cal.npu_prefill_gflops > 0.0 {
+            let handoff_us = if can_zero_copy_pair {
+                20.0
+            } else {
+                let x_mb = ((batch * w_b.cols() * 4) as f64) / (1024.0 * 1024.0);
+                cal.handoff_overhead_us.max(0.0) + x_mb * 40.0
+            };
+            flop_b / (cal.npu_prefill_gflops * 1.0e3) + handoff_us
+        } else {
+            f64::INFINITY
+        };
+        let t_gpu_branch_us = if cal.gpu_prefill_gflops > 0.0 {
+            flop_a / (cal.gpu_prefill_gflops * 1.0e3)
+        } else {
+            f64::INFINITY
+        };
+        let overlap_beats_gpu =
+            t_gpu_pair_us > 0.0 && t_gpu_branch_us.max(t_npu_branch_us) * 1.04 <= t_gpu_pair_us;
         let gpu_competitive = session.config.parallel_split
             && session.should_parallel_split_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
-            && cal.gpu_prefill_gflops >= cal.npu_prefill_gflops * 0.30;
+            && cal.gpu_prefill_gflops >= cal.npu_prefill_gflops * 0.30
+            && overlap_beats_gpu;
 
         if gpu_competitive {
             if let Some(wb_kn) = get_cached_kn_f16(dev, session, w_b) {
@@ -744,7 +776,8 @@ pub fn linear_pair_gpu_npu(
                     return;
                 }
             }
-        } else if w_a.rows() == w_b.rows()
+        } else if session.should_offload_prefill_gemm(DType::F16, batch, w_b.rows(), w_b.cols())
+            && w_a.rows() == w_b.rows()
             && w_a.cols() == w_b.cols()
             && w_a.expects_fwht_input() == w_b.expects_fwht_input()
             && let Some(wa_kn) = get_cached_kn_f16(dev, session, w_a)

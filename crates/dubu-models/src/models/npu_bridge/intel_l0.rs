@@ -6,6 +6,8 @@
 pub const INTEL_L0_STATIC_TILE_SMALL: usize = 2048;
 /// Canonical large static K/N slice bucket matching U7 tiling.
 pub const INTEL_L0_STATIC_TILE_LARGE: usize = 4096;
+/// Verified direct static K/N slice limit matching OpenVINO `INTEL_MAX_DIRECT_DIM = 5376`.
+pub const INTEL_L0_STATIC_TILE_DIRECT: usize = 5376;
 /// Required page alignment for Level Zero USM allocations.
 pub const INTEL_L0_USM_PAGE_ALIGN_BYTES: usize = 4096;
 
@@ -16,6 +18,10 @@ pub enum IntelL0StaticBucket {
     B2048,
     /// 4096-dimension static slice.
     B4096,
+    /// 5376-dimension direct slice (avoids 2x tiling overhead on Panther Lake / NPU 5000).
+    B5376,
+    /// Driver-probed custom direct static dimension.
+    Direct(usize),
 }
 
 impl IntelL0StaticBucket {
@@ -24,6 +30,8 @@ impl IntelL0StaticBucket {
         match self {
             Self::B2048 => INTEL_L0_STATIC_TILE_SMALL,
             Self::B4096 => INTEL_L0_STATIC_TILE_LARGE,
+            Self::B5376 => INTEL_L0_STATIC_TILE_DIRECT,
+            Self::Direct(d) => d,
         }
     }
 
@@ -32,6 +40,7 @@ impl IntelL0StaticBucket {
         match dim {
             INTEL_L0_STATIC_TILE_SMALL => Some(Self::B2048),
             INTEL_L0_STATIC_TILE_LARGE => Some(Self::B4096),
+            INTEL_L0_STATIC_TILE_DIRECT => Some(Self::B5376),
             _ => None,
         }
     }
@@ -39,13 +48,23 @@ impl IntelL0StaticBucket {
     /// Select the smallest canonical static bucket that covers `slice_len` (`> 0`).
     #[inline]
     pub const fn from_slice_len(slice_len: usize) -> Option<Self> {
-        if slice_len == 0 || slice_len > INTEL_L0_STATIC_TILE_LARGE {
+        Self::from_slice_len_with_max(slice_len, INTEL_L0_STATIC_TILE_DIRECT)
+    }
+
+    /// Select the smallest static bucket covering `slice_len` up to driver-probed `max_direct_dim`.
+    #[inline]
+    pub const fn from_slice_len_with_max(slice_len: usize, max_direct_dim: usize) -> Option<Self> {
+        if slice_len == 0 || slice_len > max_direct_dim {
             return None;
         }
         if slice_len <= INTEL_L0_STATIC_TILE_SMALL {
             Some(Self::B2048)
-        } else {
+        } else if slice_len <= INTEL_L0_STATIC_TILE_LARGE {
             Some(Self::B4096)
+        } else if slice_len <= INTEL_L0_STATIC_TILE_DIRECT {
+            Some(Self::B5376)
+        } else {
+            Some(Self::Direct(max_direct_dim))
         }
     }
 
@@ -166,24 +185,45 @@ fn checked_slice_sum(axis: &'static str, slices: &[usize]) -> Result<usize, Inte
 fn map_buckets(
     axis: &'static str,
     slices: &[usize],
+    max_direct_dim: usize,
 ) -> Result<Vec<IntelL0StaticBucket>, IntelL0FallbackReason> {
     slices
         .iter()
         .map(|&slice_len| {
-            IntelL0StaticBucket::from_slice_len(slice_len)
+            IntelL0StaticBucket::from_slice_len_with_max(slice_len, max_direct_dim)
                 .ok_or(IntelL0FallbackReason::UnsupportedStaticTile { axis, slice_len })
         })
         .collect()
 }
 
-/// Plan a Level Zero direct graph with canonical 2048/4096 tiles, USM page alignment,
-/// and monotonic fence ordering. Returns an explicit wrapper fallback reason on failure.
+/// Plan a Level Zero direct graph using the default verified direct-slice cap (`5376`),
+/// USM page alignment, and monotonic fence ordering.
 pub fn plan_intel_l0_direct_graph(
     k_dim: usize,
     n_dim: usize,
     command_list: &IntelL0CommandListSpec,
     fence: &IntelL0FenceSpec,
     l0_available: bool,
+) -> Result<IntelL0DirectGraphContract, IntelL0FallbackReason> {
+    plan_intel_l0_direct_graph_with_limit(
+        k_dim,
+        n_dim,
+        command_list,
+        fence,
+        l0_available,
+        INTEL_L0_STATIC_TILE_DIRECT,
+    )
+}
+
+/// Plan a Level Zero direct graph parameterized by driver-probed `max_direct_dim`.
+/// Returns an explicit wrapper fallback reason on failure.
+pub fn plan_intel_l0_direct_graph_with_limit(
+    k_dim: usize,
+    n_dim: usize,
+    command_list: &IntelL0CommandListSpec,
+    fence: &IntelL0FenceSpec,
+    l0_available: bool,
+    max_direct_dim: usize,
 ) -> Result<IntelL0DirectGraphContract, IntelL0FallbackReason> {
     if !l0_available {
         return Err(IntelL0FallbackReason::L0DirectGraphUnavailable);
@@ -211,8 +251,8 @@ pub fn plan_intel_l0_direct_graph(
             sum: n_sum,
         });
     }
-    let k_buckets = map_buckets("k", &command_list.k_slices)?;
-    let n_buckets = map_buckets("n", &command_list.n_slices)?;
+    let k_buckets = map_buckets("k", &command_list.k_slices, max_direct_dim)?;
+    let n_buckets = map_buckets("n", &command_list.n_slices, max_direct_dim)?;
 
     if command_list.usm_address == 0
         || !command_list
@@ -425,9 +465,13 @@ mod tests {
             IntelL0StaticBucket::parse(4096),
             Some(IntelL0StaticBucket::B4096)
         );
-        assert_eq!(IntelL0StaticBucket::parse(5376), None);
+        assert_eq!(
+            IntelL0StaticBucket::parse(5376),
+            Some(IntelL0StaticBucket::B5376)
+        );
         assert_eq!(IntelL0StaticBucket::B2048.dim(), 2048);
         assert_eq!(IntelL0StaticBucket::B4096.dim(), 4096);
+        assert_eq!(IntelL0StaticBucket::B5376.dim(), 5376);
         assert_eq!(
             IntelL0StaticBucket::from_slice_len(1280),
             Some(IntelL0StaticBucket::B2048)
@@ -437,10 +481,18 @@ mod tests {
             Some(IntelL0StaticBucket::B4096)
         );
         assert_eq!(
+            IntelL0StaticBucket::from_slice_len(5376),
+            Some(IntelL0StaticBucket::B5376)
+        );
+        assert_eq!(
             IntelL0StaticBucket::select_for_dim(4096),
             Some(IntelL0StaticBucket::B4096)
         );
         assert_eq!(IntelL0StaticBucket::from_slice_len(0), None);
-        assert_eq!(IntelL0StaticBucket::from_slice_len(4097), None);
+        assert_eq!(IntelL0StaticBucket::from_slice_len(5377), None);
+        assert_eq!(
+            IntelL0StaticBucket::from_slice_len_with_max(8192, 8192),
+            Some(IntelL0StaticBucket::Direct(8192))
+        );
     }
 }

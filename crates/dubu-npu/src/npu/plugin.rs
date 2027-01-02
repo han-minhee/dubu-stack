@@ -116,6 +116,72 @@ pub struct DubuAccelV1Ops {
     >,
 }
 
+/// Optional extended capability ABI version (`DUBU_ACCEL_V1_EXT_SYMBOL`).
+pub const DUBU_ACCEL_EXT_ABI_VERSION: u32 = 2;
+
+/// Optional exported symbol allowing plugins to advertise extended scheduling metadata
+/// (`native_dtypes`, `max_direct_gemm_dim`, `vtcm_bytes`, `dma-buf`/`USM`, `P1_audio`).
+pub const DUBU_ACCEL_V1_EXT_SYMBOL: &CStr = c"dubu_accel_v1_get_ext_info";
+
+/// Optional extended capability descriptor queried without breaking `DUBU_ACCEL_ABI_V1` layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DubuAccelExtInfo {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    /// Bitmask of `AccelNativeDType::BIT_*` flags.
+    pub native_dtype_mask: u32,
+    /// Maximum single-dispatch static GEMM dimension (`0` = unbounded).
+    pub max_direct_gemm_dim: u32,
+    /// On-die VTCM/scratchpad capacity in bytes (`0` = unknown / UMA).
+    pub vtcm_bytes: u64,
+    pub supports_zero_copy_dmabuf: u8,
+    pub supports_usm: u8,
+    pub persistent_audio_session: u8,
+    pub _reserved: u8,
+    pub recommended_align_m: u32,
+    pub max_chunk_m: u32,
+}
+
+impl Default for DubuAccelExtInfo {
+    fn default() -> Self {
+        Self {
+            abi_version: DUBU_ACCEL_EXT_ABI_VERSION,
+            struct_size: std::mem::size_of::<Self>() as u32,
+            native_dtype_mask: 0,
+            max_direct_gemm_dim: 0,
+            vtcm_bytes: 0,
+            supports_zero_copy_dmabuf: 0,
+            supports_usm: 0,
+            persistent_audio_session: 0,
+            _reserved: 0,
+            recommended_align_m: 16,
+            max_chunk_m: 0,
+        }
+    }
+}
+
+/// Optional entrypoint function signature exported as `dubu_accel_v1_get_ext_info`.
+pub type DubuAccelV1GetExtInfoFn = unsafe extern "C" fn(out_ext: *mut DubuAccelExtInfo) -> i32;
+
+/// Validate `DubuAccelExtInfo` header version and minimum struct size.
+pub fn validate_ext_info(ext: &DubuAccelExtInfo) -> Result<()> {
+    if ext.abi_version != DUBU_ACCEL_EXT_ABI_VERSION {
+        return Err(NpuError::RuntimeLoad(format!(
+            "plugin ext info ABI version mismatch: expected {DUBU_ACCEL_EXT_ABI_VERSION}, got {}",
+            ext.abi_version
+        )));
+    }
+    let min_size = std::mem::size_of::<DubuAccelExtInfo>();
+    if (ext.struct_size as usize) < min_size {
+        return Err(NpuError::RuntimeLoad(format!(
+            "plugin DubuAccelExtInfo struct_size too small: expected >= {min_size}, got {}",
+            ext.struct_size
+        )));
+    }
+    Ok(())
+}
+
 /// Entrypoint function signature exported as `dubu_accel_v1_get_ops`.
 pub type DubuAccelV1GetOpsFn = unsafe extern "C" fn() -> *const DubuAccelV1Ops;
 
@@ -362,6 +428,7 @@ struct LoadedPlugin {
     path: PathBuf,
     ops: DubuAccelV1Ops,
     info: DubuAccelV1Info,
+    ext: Option<DubuAccelExtInfo>,
     name: String,
     vendor_tag: String,
     arch_id: String,
@@ -400,6 +467,18 @@ impl LoadedPlugin {
         }
         validate_v1_info(&info)?;
 
+        let ext = lib.symbol(DUBU_ACCEL_V1_EXT_SYMBOL).and_then(|sym| {
+            // SAFETY: Optional symbol matches `DubuAccelV1GetExtInfoFn` by contract.
+            let get_ext: DubuAccelV1GetExtInfoFn = unsafe { std::mem::transmute(sym) };
+            let mut ext_info = DubuAccelExtInfo::default();
+            let ext_rc = unsafe { get_ext(&mut ext_info) };
+            if ext_rc == 0 && validate_ext_info(&ext_info).is_ok() {
+                Some(ext_info)
+            } else {
+                None
+            }
+        });
+
         let name = cbuf_to_string(&info.name);
         let vendor_tag = cbuf_to_string(&info.vendor_tag);
         let arch_id = cbuf_to_string(&info.arch_id);
@@ -408,6 +487,7 @@ impl LoadedPlugin {
             path: path.to_path_buf(),
             ops,
             info,
+            ext,
             name: if name.is_empty() {
                 path.file_stem()
                     .and_then(|s| s.to_str())
@@ -425,17 +505,95 @@ impl LoadedPlugin {
 /// `Provider` implementation wrapping a dynamically loaded `DUBU_ACCEL_ABI_V1` plugin.
 pub struct DynamicPluginProvider {
     plugin: Arc<LoadedPlugin>,
+    descriptor: crate::npu::accel::AcceleratorDescriptor,
 }
 
 impl DynamicPluginProvider {
     pub fn load(path: &Path) -> Result<Self> {
-        Ok(Self {
-            plugin: Arc::new(LoadedPlugin::load(path)?),
-        })
+        let plugin = Arc::new(LoadedPlugin::load(path)?);
+        let descriptor = build_plugin_descriptor(&plugin);
+        Ok(Self { plugin, descriptor })
     }
 
     pub fn plugin_path(&self) -> &Path {
         &self.plugin.path
+    }
+
+    /// Return the capability-driven [`crate::npu::AcceleratorDescriptor`] derived from V1 + optional ext info.
+    pub fn accelerator_descriptor(&self) -> &crate::npu::accel::AcceleratorDescriptor {
+        &self.descriptor
+    }
+}
+
+impl crate::npu::accel::AcceleratorBackend for DynamicPluginProvider {
+    fn descriptor(&self) -> &crate::npu::accel::AcceleratorDescriptor {
+        &self.descriptor
+    }
+
+    fn gemm_executor(&self) -> Option<Arc<dyn GemmExecutor>> {
+        let cap = self.probe()?;
+        self.create_gemm_executor(&cap)
+    }
+}
+
+fn build_plugin_descriptor(plugin: &LoadedPlugin) -> crate::npu::accel::AcceleratorDescriptor {
+    use crate::npu::accel::{AccelNativeDType, AcceleratorDescriptor};
+    let mut dtypes = Vec::new();
+    if let Some(ext) = plugin.ext {
+        dtypes = AccelNativeDType::from_mask(ext.native_dtype_mask);
+    }
+    if dtypes.is_empty() {
+        if plugin.info.supports_f16 != 0 {
+            dtypes.push(AccelNativeDType::F16);
+        }
+        if plugin.info.supports_q4 != 0 {
+            dtypes.push(AccelNativeDType::Q4_0);
+        }
+        if plugin.info.supports_q8 != 0 {
+            dtypes.push(AccelNativeDType::Q8_0);
+        }
+    }
+    let tops = if plugin.info.estimated_tops.is_finite() && plugin.info.estimated_tops > 0.0 {
+        f64::from(plugin.info.estimated_tops)
+    } else {
+        0.0
+    };
+    let (
+        max_direct_gemm_dim,
+        vtcm_bytes,
+        supports_dmabuf,
+        supports_usm,
+        persistent_audio,
+        align_m,
+        max_chunk_m,
+    ) = if let Some(ext) = plugin.ext {
+        (
+            ext.max_direct_gemm_dim as usize,
+            ext.vtcm_bytes as usize,
+            ext.supports_zero_copy_dmabuf != 0 || plugin.info.supports_dmabuf != 0,
+            ext.supports_usm != 0,
+            ext.persistent_audio_session != 0,
+            (ext.recommended_align_m as usize).max(1),
+            ext.max_chunk_m as usize,
+        )
+    } else {
+        (0, 0, plugin.info.supports_dmabuf != 0, false, false, 16, 0)
+    };
+    AcceleratorDescriptor {
+        backend_id: plugin.name.clone(),
+        vendor_tag: plugin.vendor_tag.clone(),
+        arch_id: plugin.arch_id.clone(),
+        estimated_tops: tops,
+        native_dtypes: dtypes,
+        max_direct_gemm_dim,
+        supports_zero_copy_dmabuf: supports_dmabuf,
+        supports_usm,
+        vtcm_bytes,
+        persistent_audio_session: persistent_audio,
+        recommended_align_m: align_m,
+        large_batch_align_m: align_m,
+        max_chunk_m,
+        ..AcceleratorDescriptor::default()
     }
 }
 

@@ -259,6 +259,55 @@ impl MetalMppContractError {
     }
 }
 
+/// Supported element encodings for Metal 4 MPP cooperative tensor descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetalMppDType {
+    F32,
+    F16,
+    Bf16,
+    Fp8E4M3,
+    Int8,
+    Fp4E2M1,
+    Int4,
+}
+
+impl MetalMppDType {
+    /// Element storage width in bits (`4`, `8`, `16`, or `32`).
+    #[inline]
+    pub const fn bits(self) -> usize {
+        match self {
+            Self::F32 => 32,
+            Self::F16 | Self::Bf16 => 16,
+            Self::Fp8E4M3 | Self::Int8 => 8,
+            Self::Fp4E2M1 | Self::Int4 => 4,
+        }
+    }
+
+    #[inline]
+    pub const fn is_sub_byte(self) -> bool {
+        self.bits() < 8
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Bf16 => "bf16",
+            Self::Fp8E4M3 => "fp8_e4m3",
+            Self::Int8 => "int8",
+            Self::Fp4E2M1 => "fp4_e2m1",
+            Self::Int4 => "int4",
+        }
+    }
+
+    #[inline]
+    pub fn row_min_bytes(self, elems: usize) -> Option<usize> {
+        let bits = elems.checked_mul(self.bits())?;
+        Some(bits.div_ceil(8))
+    }
+}
+
 /// Versioned Metal 4 MPP FFI dispatch descriptor contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetalMppFfiContract {
@@ -268,6 +317,11 @@ pub struct MetalMppFfiContract {
     pub k: u32,
     pub tile_shape: [u32; 3],
     pub dtype_bytes: usize,
+    pub dtype: MetalMppDType,
+    /// Optional MX/NV block scale size (`16` or `32`) for sub-byte or FP8/INT8 tensors.
+    pub mx_block_size: Option<u32>,
+    /// Row stride in bytes of the auxiliary scale plane (0 when unscaled).
+    pub scale_row_stride_bytes: usize,
     pub a_row_stride_bytes: usize,
     pub b_row_stride_bytes: usize,
     pub c_row_stride_bytes: usize,
@@ -374,6 +428,141 @@ impl MetalMppFfiContract {
             k,
             tile_shape,
             dtype_bytes,
+            dtype: if dtype_bytes == 4 {
+                MetalMppDType::F32
+            } else {
+                MetalMppDType::F16
+            },
+            mx_block_size: None,
+            scale_row_stride_bytes: 0,
+            a_row_stride_bytes,
+            b_row_stride_bytes,
+            c_row_stride_bytes,
+            workspace_bytes,
+        })
+    }
+
+    /// Build a version-1 Metal 4 MPP contract for packed sub-byte / FP8 / INT8 operands
+    /// with optional MX/NV scale plane (`mx_block_size ∈ {16, 32}`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_packed(
+        m: u32,
+        n: u32,
+        k: u32,
+        tile_shape: [u32; 3],
+        dtype: MetalMppDType,
+        mx_block_size: Option<u32>,
+        a_row_stride_bytes: usize,
+        b_row_stride_bytes: usize,
+        c_row_stride_bytes: usize,
+        scale_row_stride_bytes: usize,
+    ) -> Result<Self, MetalMppContractError> {
+        if m == 0 {
+            return Err(MetalMppContractError::ZeroDimension { axis: "m" });
+        }
+        if n == 0 {
+            return Err(MetalMppContractError::ZeroDimension { axis: "n" });
+        }
+        if k == 0 {
+            return Err(MetalMppContractError::ZeroDimension { axis: "k" });
+        }
+        for tile in tile_shape {
+            if tile == 0 || tile > METAL_MPP_MAX_TILE_DIM {
+                return Err(MetalMppContractError::InvalidTileShape {
+                    reason: "tile dimensions must be in 1..=METAL_MPP_MAX_TILE_DIM",
+                });
+            }
+            if !tile.is_multiple_of(METAL_MPP_TILE_ALIGNMENT) {
+                return Err(MetalMppContractError::InvalidTileShape {
+                    reason: "tile dimensions must be multiples of 8",
+                });
+            }
+        }
+        if let Some(bs) = mx_block_size
+            && !matches!(bs, 16 | 32)
+        {
+            return Err(MetalMppContractError::InvalidTileShape {
+                reason: "mx_block_size must be 16 or 32",
+            });
+        }
+        let min_a = dtype
+            .row_min_bytes(k as usize)
+            .ok_or(MetalMppContractError::DimensionOverflow)?;
+        let min_b = dtype
+            .row_min_bytes(n as usize)
+            .ok_or(MetalMppContractError::DimensionOverflow)?;
+        let min_c = MetalMppDType::F16
+            .row_min_bytes(n as usize)
+            .ok_or(MetalMppContractError::DimensionOverflow)?;
+        for (buffer, stride_bytes, min_bytes) in [
+            ("a", a_row_stride_bytes, min_a),
+            ("b", b_row_stride_bytes, min_b),
+            ("c", c_row_stride_bytes, min_c),
+        ] {
+            if stride_bytes < min_bytes {
+                return Err(MetalMppContractError::StrideTooSmall {
+                    buffer,
+                    stride_bytes,
+                    min_bytes,
+                });
+            }
+            if !stride_bytes.is_multiple_of(METAL_MPP_STRIDE_ALIGNMENT_BYTES) {
+                return Err(MetalMppContractError::MisalignedStride {
+                    buffer,
+                    stride_bytes,
+                    alignment: METAL_MPP_STRIDE_ALIGNMENT_BYTES,
+                });
+            }
+        }
+        if let Some(bs) = mx_block_size {
+            let min_scale = (k as usize).div_ceil(bs as usize);
+            if scale_row_stride_bytes < min_scale {
+                return Err(MetalMppContractError::StrideTooSmall {
+                    buffer: "scale",
+                    stride_bytes: scale_row_stride_bytes,
+                    min_bytes: min_scale,
+                });
+            }
+            if !scale_row_stride_bytes.is_multiple_of(METAL_MPP_STRIDE_ALIGNMENT_BYTES) {
+                return Err(MetalMppContractError::MisalignedStride {
+                    buffer: "scale",
+                    stride_bytes: scale_row_stride_bytes,
+                    alignment: METAL_MPP_STRIDE_ALIGNMENT_BYTES,
+                });
+            }
+        }
+        let a_bytes = (m as usize)
+            .checked_mul(a_row_stride_bytes)
+            .ok_or(MetalMppContractError::WorkspaceOverflow)?;
+        let b_bytes = (k as usize)
+            .checked_mul(b_row_stride_bytes)
+            .ok_or(MetalMppContractError::WorkspaceOverflow)?;
+        let c_bytes = (m as usize)
+            .checked_mul(c_row_stride_bytes)
+            .ok_or(MetalMppContractError::WorkspaceOverflow)?;
+        let scale_bytes = if mx_block_size.is_some() {
+            (n as usize)
+                .checked_mul(scale_row_stride_bytes)
+                .ok_or(MetalMppContractError::WorkspaceOverflow)?
+        } else {
+            0
+        };
+        let raw_workspace = a_bytes
+            .checked_add(b_bytes)
+            .and_then(|v| v.checked_add(c_bytes))
+            .and_then(|v| v.checked_add(scale_bytes))
+            .ok_or(MetalMppContractError::WorkspaceOverflow)?;
+        let workspace_bytes = align_up_checked(raw_workspace, METAL_MPP_STRIDE_ALIGNMENT_BYTES)?;
+        Ok(Self {
+            version: METAL_MPP_CONTRACT_VERSION,
+            m,
+            n,
+            k,
+            tile_shape,
+            dtype_bytes: dtype.bits().div_ceil(8),
+            dtype,
+            mx_block_size,
+            scale_row_stride_bytes,
             a_row_stride_bytes,
             b_row_stride_bytes,
             c_row_stride_bytes,
@@ -522,5 +711,72 @@ mod tests {
             overflow,
             MetalMppContractError::DimensionOverflow | MetalMppContractError::WorkspaceOverflow
         ));
+    }
+
+    #[test]
+    fn packed_fp4_and_fp8_contracts_validate_mx_scale_planes() {
+        let fp4 = MetalMppFfiContract::build_packed(
+            128,
+            256,
+            128,
+            [32, 32, 16],
+            MetalMppDType::Fp4E2M1,
+            Some(32),
+            64,
+            128,
+            512,
+            64,
+        )
+        .unwrap();
+        assert_eq!(fp4.dtype, MetalMppDType::Fp4E2M1);
+        assert_eq!(fp4.mx_block_size, Some(32));
+        assert_eq!(fp4.scale_row_stride_bytes, 64);
+        assert!(fp4.dtype.is_sub_byte());
+        assert_eq!(
+            fp4.workspace_bytes,
+            (128 * 64 + 128 * 128 + 128 * 512 + 256 * 64)
+        );
+
+        let bad_bs = MetalMppFfiContract::build_packed(
+            64,
+            64,
+            64,
+            [16, 16, 16],
+            MetalMppDType::Fp8E4M3,
+            Some(64),
+            64,
+            64,
+            128,
+            64,
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_bs,
+            MetalMppContractError::InvalidTileShape {
+                reason: "mx_block_size must be 16 or 32",
+            }
+        );
+
+        let bad_scale_align = MetalMppFfiContract::build_packed(
+            64,
+            64,
+            64,
+            [16, 16, 16],
+            MetalMppDType::Int8,
+            Some(16),
+            64,
+            64,
+            128,
+            8,
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_scale_align,
+            MetalMppContractError::MisalignedStride {
+                buffer: "scale",
+                stride_bytes: 8,
+                alignment: 64,
+            }
+        );
     }
 }
