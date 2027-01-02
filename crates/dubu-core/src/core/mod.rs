@@ -55,6 +55,7 @@ pub use config::{
     SpeculativeConfig,
 };
 pub use dtype::{CoreError, DType, QuantFormatTier, Result, align_up};
+pub use ext::{QuantCodecRegistry, builtin_quant_codecs};
 pub use gsq::{
     GsqConfig, gsq_optimize_block32, gsq_quantize_fwht_codes_hessian, quantize_u2_i8_64_gsq,
     quantize_u2_i8_gsq, quantize_u2_i8_gsq_hessian, quantize_u3_sliced_gsq,

@@ -18,10 +18,14 @@ pub enum CoreError {
 pub type Result<T> = std::result::Result<T, CoreError>;
 
 /// Lifecycle and support tier for tensor and quantization formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Defaults to [`Self::Experimental`] so unspecified custom or legacy codec entries
+/// are never implicitly promoted to [`Self::Production`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QuantFormatTier {
     Floating,
     Production,
+    #[default]
     Experimental,
     LegacyGguf,
 }

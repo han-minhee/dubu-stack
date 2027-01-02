@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::dtype::{DType, QuantFormatTier};
+use crate::core::media_quant::{DEFAULT_CONVROT_GROUP_SIZE, MediaQuantFormat};
 use crate::core::profile::{ExecutionRecipeOverride, TargetFamily};
+use crate::core::shard::DUBU_FORMAT_VERSION;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptTarget {
@@ -149,6 +152,117 @@ pub struct QuantCodec {
     pub group_alignment: usize,
     pub supports_gpu_gemv: bool,
     pub supports_cpu_simd: bool,
+    /// Lifecycle tier; defaults to [`QuantFormatTier::Experimental`] when omitted in JSON.
+    #[serde(default)]
+    pub tier: QuantFormatTier,
+    /// Codec wire-format schema version (`0` when unspecified in legacy JSON).
+    #[serde(default)]
+    pub format_version: u32,
+    /// Whether this codec targets compute-native diffusion/media checkpoints (`comfy_quant`).
+    #[serde(default)]
+    pub media_compatible: bool,
+}
+
+/// Registry of built-in and custom quantization codecs across LLM and media workloads.
+#[derive(Debug, Clone, Default)]
+pub struct QuantCodecRegistry {
+    codecs: Vec<QuantCodec>,
+}
+
+impl QuantCodecRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_builtins() -> Self {
+        builtin_quant_codecs()
+    }
+
+    pub fn register(&mut self, codec: QuantCodec) {
+        if let Some(existing) = self.codecs.iter_mut().find(|c| c.name == codec.name) {
+            *existing = codec;
+        } else {
+            self.codecs.push(codec);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&QuantCodec> {
+        self.codecs.iter().find(|c| c.name == name)
+    }
+
+    pub fn all(&self) -> &[QuantCodec] {
+        &self.codecs
+    }
+
+    pub fn by_tier(&self, tier: QuantFormatTier) -> Vec<&QuantCodec> {
+        self.codecs.iter().filter(|c| c.tier == tier).collect()
+    }
+}
+
+/// Return a [`QuantCodecRegistry`] pre-populated with canonical LLM, FP4, and media codecs.
+pub fn builtin_quant_codecs() -> QuantCodecRegistry {
+    let mut reg = QuantCodecRegistry::new();
+    let llm_dtypes = [
+        DType::DQ2,
+        DType::DQ4,
+        DType::DQ6,
+        DType::DQ8,
+        DType::DQ2_64,
+        DType::DQ3,
+        DType::DQ3X,
+        DType::DQ4R,
+        DType::DQ5,
+        DType::Q8_0,
+        DType::MXFP4,
+        DType::NVFP4,
+    ];
+    for dt in llm_dtypes {
+        let is_fp4 = matches!(dt, DType::MXFP4 | DType::NVFP4);
+        reg.register(QuantCodec {
+            name: dt.name().into(),
+            bits_per_weight: dt.bits_per_weight() as f32,
+            block_size: dt.block_size(),
+            group_alignment: dt.block_size(),
+            supports_gpu_gemv: true,
+            supports_cpu_simd: !is_fp4,
+            tier: dt.quant_tier(),
+            format_version: DUBU_FORMAT_VERSION,
+            media_compatible: false,
+        });
+    }
+    let media_specs = [
+        (
+            MediaQuantFormat::W8A8Int8ConvRot {
+                group_size: DEFAULT_CONVROT_GROUP_SIZE,
+            },
+            "w8a8-int8-convrot",
+            8.0f32,
+            DEFAULT_CONVROT_GROUP_SIZE,
+            DEFAULT_CONVROT_GROUP_SIZE,
+        ),
+        (MediaQuantFormat::Fp8E4M3Scaled, "fp8-e4m3", 8.0f32, 1, 4),
+        (
+            MediaQuantFormat::SvdQuantW4A4 { rank: 32 },
+            "svdquant-w4a4",
+            4.0f32,
+            32,
+            32,
+        ),
+    ];
+    for (fmt, name, bpw, block_size, group_alignment) in media_specs {
+        reg.register(QuantCodec {
+            name: name.into(),
+            bits_per_weight: bpw,
+            block_size,
+            group_alignment,
+            supports_gpu_gemv: true,
+            supports_cpu_simd: true,
+            tier: fmt.tier(),
+            format_version: 1,
+            media_compatible: true,
+        });
+    }
+    reg
 }
 
 #[cfg(test)]
@@ -224,9 +338,112 @@ mod tests {
             group_alignment: 128,
             supports_gpu_gemv: true,
             supports_cpu_simd: true,
+            tier: QuantFormatTier::Production,
+            format_version: DUBU_FORMAT_VERSION,
+            media_compatible: false,
         };
         let json = serde_json::to_string(&spec).unwrap();
         let back: QuantCodec = serde_json::from_str(&json).unwrap();
         assert_eq!(spec, back);
+
+        // Legacy JSON omitting tier/format_version/media_compatible still deserializes cleanly.
+        let legacy = r#"{
+            "name": "legacy_q4",
+            "bits_per_weight": 4.25,
+            "block_size": 32,
+            "group_alignment": 32,
+            "supports_gpu_gemv": true,
+            "supports_cpu_simd": false
+        }"#;
+        let parsed: QuantCodec = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.tier, QuantFormatTier::Experimental);
+        assert_eq!(parsed.format_version, 0);
+        assert!(!parsed.media_compatible);
+    }
+
+    #[test]
+    fn builtin_quant_codec_registry_covers_tiers_and_custom_registration() {
+        let mut reg = builtin_quant_codecs();
+        assert_eq!(
+            reg.all().len(),
+            QuantCodecRegistry::with_builtins().all().len()
+        );
+
+        let prod_names: Vec<&str> = reg
+            .by_tier(QuantFormatTier::Production)
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        for name in [
+            "dq2",
+            "dq4",
+            "dq6",
+            "dq8",
+            "q8_0",
+            "w8a8-int8-convrot",
+            "fp8-e4m3",
+        ] {
+            assert!(
+                prod_names.contains(&name),
+                "missing production codec {name} in {prod_names:?}"
+            );
+        }
+
+        let exp_names: Vec<&str> = reg
+            .by_tier(QuantFormatTier::Experimental)
+            .into_iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        for name in [
+            "dq2_64",
+            "dq3",
+            "dq3x",
+            "dq4r",
+            "dq5",
+            "mxfp4",
+            "nvfp4",
+            "svdquant-w4a4",
+        ] {
+            assert!(
+                exp_names.contains(&name),
+                "missing experimental codec {name} in {exp_names:?}"
+            );
+        }
+
+        assert!(reg.get("w8a8-int8-convrot").unwrap().media_compatible);
+        assert!(reg.get("fp8-e4m3").unwrap().media_compatible);
+        assert!(reg.get("svdquant-w4a4").unwrap().media_compatible);
+        assert!(!reg.get("dq4").unwrap().media_compatible);
+        assert_eq!(reg.get("dq4").unwrap().format_version, DUBU_FORMAT_VERSION);
+        assert!(reg.get("does-not-exist").is_none());
+
+        reg.register(QuantCodec {
+            name: "custom-iq2".into(),
+            bits_per_weight: 2.5,
+            block_size: 64,
+            group_alignment: 64,
+            supports_gpu_gemv: true,
+            supports_cpu_simd: false,
+            tier: QuantFormatTier::Experimental,
+            format_version: 1,
+            media_compatible: false,
+        });
+        assert_eq!(reg.get("custom-iq2").unwrap().block_size, 64);
+
+        // Re-registering by name replaces in place rather than duplicating.
+        let count_before = reg.all().len();
+        reg.register(QuantCodec {
+            name: "custom-iq2".into(),
+            bits_per_weight: 2.75,
+            block_size: 64,
+            group_alignment: 64,
+            supports_gpu_gemv: true,
+            supports_cpu_simd: true,
+            tier: QuantFormatTier::Experimental,
+            format_version: 2,
+            media_compatible: false,
+        });
+        assert_eq!(reg.all().len(), count_before);
+        assert_eq!(reg.get("custom-iq2").unwrap().format_version, 2);
     }
 }
